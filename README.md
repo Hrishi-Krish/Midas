@@ -140,6 +140,8 @@ An example with two repositories in one folder:
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
+**Appearance**, at the bottom of the sidebar (or ⌘, on macOS, Ctrl+, elsewhere), has five themes, each light and dark: Midas, Graphite, Verdigris, Aubergine and High contrast. It follows the system's light or dark setting unless you pick one, and has a compact spacing. The choice is kept in the window, not in the project.
+
 **Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 
 ## Built with
