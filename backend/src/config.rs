@@ -16,10 +16,11 @@ const PAGE: &str = include_str!("../../ui/index.html");
 const ICON: &[u8] = include_bytes!("../../ui/midas.png");
 const BROWSER: &str = include_str!("../browser.mjs");
 const SETTINGS: &str = include_str!("../default-config.json");
-const PROMPTS: [(&str, &str); 8] = [
+const PROMPTS: [(&str, &str); 9] = [
     ("build", include_str!("../prompts/build.md")),
     ("commit", include_str!("../prompts/commit.md")),
     ("explain", include_str!("../prompts/explain.md")),
+    ("ideas", include_str!("../prompts/ideas.md")),
     ("plan", include_str!("../prompts/plan.md")),
     ("rules", include_str!("../prompts/rules.md")),
     ("spec", include_str!("../prompts/spec.md")),

@@ -157,6 +157,15 @@ An example with two repositories in one folder:
 
 **Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 
+### Auto mode
+
+*Settings*, above *Appearance* in the side bar, holds what Midas may do while you are away. Auto mode is off until you turn it on.
+
+- **Decisions:** the brainstorm needs no OK, and a question gets the answer the agent recommends. A question that is unsafe to guess sets its task aside for you, and waits you set yourself on a task stay.
+- **When the queue is empty** it takes the backlog, then makes one task of the new findings under *Worth improving* on the Usage page, then has an agent think of up to five new tasks. Each has its own switch.
+- **Limits:** it adds no more tasks once 10 of its own are not merged or deleted yet (you can change the number). The usage limit, the budgets and the stop after three failures in a row work as always.
+- It never approves, commits, pushes or merges a result.
+
 ## Built with
 
 - **Backend**: one Rust program in `backend/`. It is the loop, the local web server, the window and the guard.

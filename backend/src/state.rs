@@ -26,6 +26,8 @@ pub struct State {
     /// Carry on with the backlog when the queue is empty.
     #[serde(default = "yes")]
     pub auto: bool,
+    #[serde(default)]
+    pub auto_mode: AutoMode,
     #[serde(default = "yes")]
     pub alerts: bool,
     /// The task the user's own services run from.
@@ -42,6 +44,47 @@ pub struct State {
 
 fn yes() -> bool {
     true
+}
+
+/// What Midas does by itself while the user is away. The backlog has a switch of its own, `State::auto`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a switch of its own on the settings page"
+)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoMode {
+    /// The main switch. The others count only while it is on.
+    pub on: bool,
+    /// Go on after the brainstorm without an OK, and take the recommended answer to questions.
+    pub decide: bool,
+    /// Make a task of what the usage page finds worth improving.
+    pub findings: bool,
+    /// Think of new tasks when nothing else is left.
+    pub ideas: bool,
+    /// How many tasks of its own may be there before the user has dealt with them.
+    pub most: usize,
+    /// The findings that have had their task.
+    pub raised: Vec<String>,
+}
+
+impl Default for AutoMode {
+    fn default() -> Self {
+        AutoMode {
+            on: false,
+            decide: true,
+            findings: true,
+            ideas: true,
+            most: 10,
+            raised: vec![],
+        }
+    }
+}
+
+impl AutoMode {
+    pub fn decides(&self) -> bool {
+        self.on && self.decide
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -122,6 +165,9 @@ pub struct Feature {
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub now: bool,
+    /// Midas added it by itself, out of its "findings" or its "ideas".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<String>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -317,6 +363,13 @@ pub struct Question {
     pub state: String,
 }
 
+impl Question {
+    /// Whether the agent may go on with its own recommendation if nobody answers.
+    pub fn can_guess(&self) -> bool {
+        self.on_timeout != "skip" && !self.recommended.is_empty()
+    }
+}
+
 impl Feature {
     pub fn new(id: &str, title: &str, tier: &str, line: &str, stops: &[String]) -> Feature {
         Feature {
@@ -362,6 +415,7 @@ impl Feature {
             was: None,
             before: None,
             now: false,
+            made: None,
             other: Map::new(),
         }
     }
@@ -414,6 +468,7 @@ impl State {
             baseline: IndexMap::new(),
             limit: Limit::default(),
             auto: true,
+            auto_mode: AutoMode::default(),
             alerts: true,
             active: None,
             triage: None,
@@ -443,7 +498,7 @@ pub fn slugify(id: &str, title: &str) -> String {
 
 /// Which step a stage belongs to.
 pub fn stage_step(text: &str) -> &'static str {
-    let steps: [(&regex::Regex, &str); 10] = [
+    let steps: [(&regex::Regex, &str); 11] = [
         (re!(r"^setting up"), "setup"),
         (re!(r"^waiting for your OK"), "you"),
         (re!(r"^(re)?(working the )?brainstorm"), "brainstorm"),
@@ -454,6 +509,7 @@ pub fn stage_step(text: &str) -> &'static str {
         (re!(r"^running lint"), "checks"),
         (re!(r"^fixing"), "fix"),
         (re!(r"^ordering"), "triage"),
+        (re!(r"^thinking of"), "ideas"),
     ];
     steps
         .iter()

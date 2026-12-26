@@ -611,7 +611,9 @@ impl Runner {
                     .iter()
                     .filter(|q| ids.contains(&q.id))
                     .collect::<Vec<_>>();
-            if first.iter().any(|q| q.state == "open") {
+            // in auto mode most answers come at once, so there is nothing to tell the user
+            let alone = c.s.auto_mode.decides() && first.iter().all(|q| q.can_guess());
+            if !alone && first.iter().any(|q| q.state == "open") {
                 let asks = format!(
                     "{fid}: the {} asks: {}",
                     panel::title(&self.ctx.project, agent),
@@ -628,15 +630,14 @@ impl Runner {
         loop {
             self.gate(Some(fid))?;
             let mut c = self.lock();
-            for q in
-                c.s.questions
-                    .iter_mut()
-                    .filter(|q| ids.contains(&q.id) && q.state == "open" && now() > q.deadline)
-            {
-                if q.on_timeout == "skip" || q.recommended.is_empty() {
-                    q.state = "parked".into();
-                } else {
+            let alone = c.s.auto_mode.decides(); // nobody is there to wait for
+            for q in c.s.questions.iter_mut().filter(|q| {
+                ids.contains(&q.id) && q.state == "open" && (alone || now() > q.deadline)
+            }) {
+                if q.can_guess() {
                     (q.state, q.answer) = ("auto".into(), Some(q.recommended.clone()));
+                } else {
+                    q.state = "parked".into();
                 }
             }
             if !c
