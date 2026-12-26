@@ -1,0 +1,141 @@
+{
+  "name": "Mimir",
+  "base": "origin/development",
+  "requirements": "docs/mimir-v2-requirements.md",
+  "repos": [
+    {
+      "key": "mimir-backend",
+      "id": "BE",
+      "name": "Backend",
+      "copy": [
+        ".venv"
+      ],
+      "checks": [
+        {
+          "name": "install",
+          "run": ".venv/bin/python -m pip install -q -r requirements.txt",
+          "when": "requirements.txt",
+          "first": true
+        },
+        {
+          "name": "migrations",
+          "run": "python3 \"{profile}/mimir.py\" migrate",
+          "first": true
+        },
+        {
+          "name": "ruff",
+          "run": "uvx --offline ruff check app/ --output-format concise",
+          "pick": "^.*:\\d+:\\d+:"
+        },
+        {
+          "name": "client names in roleplay code",
+          "run": "! grep -rniwE 'orient|orientbell|bajaj|tata' $(find app -type f -name '*roleplay*.py') app/roleplay_call_types tests/fixtures/roleplay tests/golden/roleplay --include=*.py --include=*.json 2>/dev/null"
+        },
+        {
+          "name": "pytest",
+          "run": ".venv/bin/python -m pytest -q -p no:cacheprovider",
+          "pick": "^(FAILED|ERROR) "
+        }
+      ]
+    },
+    {
+      "key": "mimir-frontend",
+      "id": "FE",
+      "name": "Frontend",
+      "copy": [
+        "node_modules"
+      ],
+      "checks": [
+        {
+          "name": "install",
+          "run": "npm install --no-audit --no-fund",
+          "when": "package.json",
+          "first": true
+        },
+        {
+          "name": "eslint",
+          "run": "node_modules/.bin/eslint . --max-warnings 0"
+        },
+        {
+          "name": "tsc",
+          "run": "node_modules/.bin/tsc -b",
+          "pick": "^.*error TS"
+        },
+        {
+          "name": "vitest",
+          "run": "node_modules/.bin/vitest run",
+          "pick": "^(FAIL|×) "
+        },
+        {
+          "name": "build",
+          "run": "node_modules/.bin/vite build"
+        }
+      ]
+    }
+  ],
+  "needs": [
+    "redis-cli",
+    "psql"
+  ],
+  "work_item": "CLAUDE_PROJECT_DIR=\"{root}\" bash \"{root}/.claude/skills/mimir-build/scripts/new_work_item.sh\" feature {slug}",
+  "prepare": [
+    "python3 \"{profile}/mimir.py\" prepare"
+  ],
+  "remove": [
+    "python3 \"{profile}/mimir.py\" remove"
+  ],
+  "before_services": [
+    "python3 \"{profile}/mimir.py\" flush"
+  ],
+  "services": [
+    {
+      "id": "celery",
+      "name": "Celery worker",
+      "repo": "mimir-backend",
+      "run": "python3 \"{profile}/mimir.py\" run celery",
+      "start": "python3 \"{profile}/mimir.py\" own start celery",
+      "stop": "python3 \"{profile}/mimir.py\" own stop celery",
+      "pid": ".run/celery.pid",
+      "log": "logs/celery.log"
+    },
+    {
+      "id": "api",
+      "name": "Backend API",
+      "repo": "mimir-backend",
+      "run": "python3 \"{profile}/mimir.py\" run api",
+      "port": 8001,
+      "ready": "/openapi.json",
+      "start": "python3 \"{profile}/mimir.py\" own start api",
+      "stop": "python3 \"{profile}/mimir.py\" own stop api",
+      "pid": ".run/api.pid",
+      "log": "logs/api.log"
+    },
+    {
+      "id": "web",
+      "name": "Frontend",
+      "repo": "mimir-frontend",
+      "run": "python3 \"{profile}/mimir.py\" run web",
+      "port": 3000,
+      "ready": "/",
+      "start": "python3 \"{profile}/mimir.py\" own start web",
+      "stop": "python3 \"{profile}/mimir.py\" own stop web",
+      "pid": ".run/web.pid",
+      "log": "logs/web.log"
+    }
+  ],
+  "open": "web",
+  "spent": "python3 \"{profile}/mimir.py\" spent",
+  "accounts": "python3 \"{profile}/mimir.py\" accounts",
+  "sign_in": "python3 \"{profile}/mimir.py\" sign-in",
+  "actions": [
+    {
+      "id": "upgrade",
+      "name": "Upgrade Alembic head",
+      "run": "python3 \"{profile}/mimir.py\" upgrade",
+      "ask": "The database of the branch your services use moves to that branch's newest migration."
+    }
+  ],
+  "off_limits": [
+    "mimir.sh"
+  ]
+}

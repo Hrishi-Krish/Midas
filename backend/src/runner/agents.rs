@@ -1,0 +1,756 @@
+//! Running agents: one process per turn, one conversation per agent, one result file per step.
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use indexmap::IndexSet;
+use serde_json::{Value, json};
+
+use super::{Go, Halt, Key, Runner, said};
+use crate::os;
+use crate::panel;
+use crate::process::{Proc, hold};
+use crate::re;
+use crate::state::{Agent, Pending, Question};
+use crate::util::{
+    field, fill, first, head, list, now, number, quoted, random_hex, strings, tail, text, truthy,
+    whole,
+};
+
+const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
+
+enum Outcome {
+    Ok,
+    Budget,
+    Auth,
+    Limit,
+    Error,
+}
+
+/// What a step asks of an agent.
+#[derive(Debug)]
+pub struct Job<'a> {
+    pub key: String,
+    pub agent: String,
+    pub opus: bool,
+    pub prompt: String,
+    /// Fields of the result besides the usual ones.
+    pub fields: &'a str,
+    pub budget: Option<f64>,
+    /// Questions go to the planner instead of the user.
+    pub decided: bool,
+}
+
+impl Job<'_> {
+    pub fn opus<'a>(key: &str, agent: &str, prompt: String, fields: &'a str) -> Job<'a> {
+        Job {
+            key: key.into(),
+            agent: agent.into(),
+            opus: true,
+            prompt,
+            fields,
+            budget: None,
+            decided: false,
+        }
+    }
+    pub fn builder(key: String, agent: String, prompt: String) -> Job<'static> {
+        Job {
+            key,
+            agent,
+            opus: false,
+            prompt,
+            fields: "",
+            budget: None,
+            decided: true,
+        }
+    }
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// The options every use of Claude shares.
+pub(super) fn claude(program: &str, model: &str) -> Command {
+    let mut c = Command::new(os::program(program));
+    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("CLAUDE")) {
+        c.env_remove(k);
+    }
+    c.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        model,
+        "--permission-prompts",
+        "none",
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config",
+    ]);
+    c.stdin(Stdio::piped());
+    c
+}
+
+/// Goes over each JSON line that Claude prints and copies everything to the log. Returns the end of what was not JSON.
+pub(super) fn follow(
+    pipe: impl std::io::Read,
+    raw: &mut fs::File,
+    mut each: impl FnMut(&Value),
+) -> String {
+    let (mut pipe, mut line, mut rest) = (BufReader::new(pipe), Vec::new(), String::new());
+    while pipe.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let _ = raw.write_all(&line);
+        match serde_json::from_slice::<Value>(&line) {
+            Ok(d) => each(&d),
+            Err(_) => rest = tail(&(rest + &String::from_utf8_lossy(&line)), 500).to_string(),
+        }
+        line.clear();
+    }
+    rest
+}
+
+impl Runner {
+    /// An agent's log, with a line that says what it is about to do. usage.rs reads this.
+    pub(super) fn open_log(
+        &self,
+        fid: &str,
+        name: &str,
+        mut mark: Value,
+    ) -> std::io::Result<fs::File> {
+        let dir = self
+            .read(fid, super::super::state::Feature::work)
+            .join("logs");
+        fs::create_dir_all(&dir)?;
+        let mut raw = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join(format!("{name}.jsonl")))?;
+        (mark["type"], mark["at"]) = (json!("autobuild"), json!(now()));
+        write!(raw, "\n{mark}\n")?;
+        Ok(raw)
+    }
+
+    /// Fills in a prompt from the prompts.
+    pub fn fill(&self, prompt: &str, fid: &str, more: &[(&str, String)]) -> Go<String> {
+        let mut all: Vec<(&str, String)> = self.read(fid, |f| {
+            let env = |x: fn(&crate::state::Env) -> &String| {
+                f.env
+                    .as_ref()
+                    .map_or_else(|| "None".into(), |e| x(e).clone())
+            };
+            vec![
+                ("id", f.id.clone()),
+                ("title", f.title.clone()),
+                ("line", f.line.clone()),
+                ("ws", env(|e| &e.ws)),
+                ("branch", env(|e| &e.branch)),
+                (
+                    "base",
+                    f.base.clone().unwrap_or_else(|| self.ctx.project.base()),
+                ),
+                ("work", f.work.clone().unwrap_or_default()),
+                (
+                    "note",
+                    if f.note.is_empty() {
+                        "none".into()
+                    } else {
+                        f.note.clone()
+                    },
+                ),
+            ]
+        });
+        all.extend([
+            ("root", self.ctx.root.display().to_string()),
+            ("browser", self.ctx.browser().display().to_string()),
+            ("name", self.ctx.project.name.clone()),
+            (
+                "requirements",
+                self.ctx.requirements().display().to_string(),
+            ),
+            ("repos", self.repos()),
+        ]);
+        all.extend(more.iter().cloned());
+        Ok(
+            fill(&self.ctx.prompt(prompt), &all)
+                .map_err(|e| format!("prompts/{prompt}.md: {e}"))?,
+        )
+    }
+
+    /// The repos as a list for the agents.
+    fn repos(&self) -> String {
+        let all = self.ctx.project.repos.iter();
+        let one = |r: &crate::project::Repo| {
+            format!(
+                "- `{}` ({}): lanes begin with `{}-`. The user's own checkout is `{}`.",
+                r.key,
+                r.name,
+                r.id,
+                self.ctx.repo(r).display()
+            )
+        };
+        all.map(one).collect::<Vec<_>>().join("\n")
+    }
+
+    /// What agents may read without asking, and what never. The user's own .env files may hold real passwords.
+    pub(super) fn may_read(&self) -> (Vec<String>, Vec<String>) {
+        let ctx = &self.ctx;
+        let rule = |at: &std::path::Path, more: &str| format!("Read(/{}{more})", os::rule_path(at));
+        let mut never: Vec<String> = ctx
+            .project
+            .repos
+            .iter()
+            .map(|r| rule(&ctx.repo(r).join(".env"), ""))
+            .collect();
+        never.push(rule(&ctx.url_file, ""));
+        let allowed = [rule(&ctx.root, "/**"), rule(&ctx.project.dir, "/**")];
+        (allowed.into(), never)
+    }
+
+    /// Run one turn of an agent's session, resuming it if it exists.
+    fn turn(
+        self: &Arc<Self>,
+        fid: &str,
+        name: &str,
+        mut msg: String,
+        budget: f64,
+        step: &str,
+    ) -> Go<()> {
+        let mut errors = 0;
+        loop {
+            self.gate(Some(fid))?;
+            let left = budget - self.read(fid, |f| f.agents[name].cost);
+            if left <= 0.02 {
+                return Err(Halt::Budget);
+            }
+            let r = self.launch(fid, name, &msg, left, step)?;
+            let mut c = self.lock();
+            c.halted_now(Some(fid))?;
+            match r {
+                Outcome::Ok => return Ok(()),
+                Outcome::Budget => return Err(Halt::Budget),
+                Outcome::Auth => c.pause(
+                    "Claude is signed out. Run `claude auth login`, then press Resume.",
+                    false,
+                ),
+                Outcome::Limit => {}
+                Outcome::Error => {
+                    errors += 1;
+                    if errors >= 4 {
+                        let why = c.f(fid).agents[name]
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "unknown error".into());
+                        return Err(Halt::Failed(format!("{name} could not run: {why}")));
+                    }
+                    let end = now() + 30.0 * f64::from(errors);
+                    while now() < end && c.halted_now(Some(fid)).is_ok() {
+                        c = self.nap(c, Duration::from_secs_f64((end - now()).max(0.01)));
+                    }
+                }
+            }
+            let sent = c.f(fid).pending.get(step).is_some_and(|p| p.sent);
+            let a = &mut c.fm(fid).agents[name];
+            if a.session.is_none() {
+                a.new_session = new_id();
+            } else if sent {
+                msg = CONTINUE.into();
+            }
+        }
+    }
+
+    fn launch(
+        self: &Arc<Self>,
+        fid: &str,
+        name: &str,
+        msg: &str,
+        left: f64,
+        step: &str,
+    ) -> Go<Outcome> {
+        let f = self.read(fid, Clone::clone);
+        let (a, work) = (&f.agents[name], f.work.clone().unwrap_or_default());
+        let env = f
+            .env
+            .as_ref()
+            .ok_or_else(|| "the task has no workspace".to_string())?;
+        let (ctx, (mut allow, deny)) = (&self.ctx, self.may_read());
+        allow.extend([
+            format!("Read(/{})", os::rule_path(&ctx.browser())),
+            "Read(~/.claude/skills/**)".into(),
+            "Read(~/.claude/project-context/**)".into(),
+        ]);
+        let settings = json!({
+            "permissions": {"allow": allow, "deny": deny},
+            "hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": format!("{} guard", quoted(&os::slashes(&ctx.program.to_string_lossy()))), "timeout": 10}]}]}});
+        let mut cmd = claude(&ctx.tools.claude, &a.model);
+        cmd.args([
+            "--permission-mode",
+            "auto",
+            "--settings",
+            &settings.to_string(),
+            "--max-budget-usd",
+            &format!("{left:.2}"),
+            "--add-dir",
+            &work,
+        ]);
+        if ctx.project.of_agent(name).is_some() || name.starts_with("tester") {
+            cmd.args(["--disallowedTools", "Agent"]);
+        }
+        match &a.session {
+            Some(s) => cmd.args(["--resume", s]),
+            None => cmd.args(["--session-id", &a.new_session]),
+        };
+        cmd.current_dir(&env.ws)
+            .env(
+                "AUTOBUILD_WRITABLE",
+                std::env::join_paths([&env.ws, &work]).map_err(|e| e.to_string())?,
+            )
+            .env("AUTOBUILD_OFF_LIMITS", ctx.project.off_limits.join("\n"));
+        if let Some(chrome) = os::chrome() {
+            cmd.env("MIDAS_CHROME", chrome);
+        }
+        let mut raw = self.open_log(fid, name, json!({"step": step}))?;
+        let (p, pipe) = Proc::piped(cmd)?;
+        let key: Key = (fid.into(), name.into());
+        let stopped = {
+            let mut c = self.lock();
+            c.procs.insert(key.clone(), p.clone());
+            c.live.insert(key.clone(), true);
+            c.fm(fid).agents[name].status = "working".into();
+            c.halted_now(Some(fid)).is_err()
+        };
+        if stopped {
+            p.kill();
+        }
+        let heard = Arc::new(AtomicU64::new(whole(now()).unsigned_abs()));
+        self.watchdog(&key, &p, &heard);
+        self.lock().send(&key, msg);
+        let mut outcome = Outcome::Error;
+        let rest = follow(pipe, &mut raw, |d| {
+            heard.store(whole(now()).unsigned_abs(), Ordering::Relaxed);
+            self.hear(&key, step, d, &p, &mut outcome);
+        });
+        p.wait();
+        let mut c = self.lock();
+        c.procs.remove(&key);
+        c.live.remove(&key);
+        if let Some(a) = c.fm(fid).agents.get_mut(name) {
+            a.status = "idle".into();
+            if matches!(outcome, Outcome::Error) && !rest.is_empty() {
+                a.error = Some(rest);
+            }
+        }
+        c.save();
+        Ok(outcome)
+    }
+
+    /// Ends an agent that has said nothing for 45 minutes.
+    fn watchdog(self: &Arc<Self>, key: &Key, p: &Arc<Proc>, heard: &Arc<AtomicU64>) {
+        let (me, key, p, heard) = (self.clone(), key.clone(), p.clone(), heard.clone());
+        std::thread::spawn(move || {
+            while p.wait_for(Duration::from_secs(5)).is_none() {
+                if now() - heard.load(Ordering::Relaxed) as f64 > 45.0 * 60.0 {
+                    if let Some(a) = me.lock().fm(&key.0).agents.get_mut(&key.1) {
+                        a.error = Some("silent for 45 minutes".into());
+                    }
+                    p.kill();
+                }
+            }
+        });
+    }
+
+    /// One line of an agent's output.
+    fn hear(&self, key: &Key, step: &str, d: &Value, p: &Proc, outcome: &mut Outcome) {
+        let mut c = self.lock();
+        let (fid, name) = (&key.0, &key.1);
+        match d["type"].as_str().unwrap_or("") {
+            "system" if d["subtype"] == "init" => {
+                if let Some(a) = c.fm(fid).agents.get_mut(name) {
+                    a.session = d["session_id"].as_str().map(String::from);
+                }
+                c.save();
+            }
+            "assistant" => {
+                if let Some(pend) = c.fm(fid).pending.get_mut(step).filter(|x| !x.sent) {
+                    pend.sent = true;
+                    c.save();
+                }
+                for x in list(&d["message"], "content") {
+                    if x["type"] == "text" && !field(x, "text").trim().is_empty() {
+                        c.log(key, head(field(x, "text").trim(), 1500).into());
+                    } else if x["type"] == "tool_use" {
+                        let what = first(
+                            &x["input"],
+                            &["description", "file_path", "pattern", "query"],
+                        );
+                        c.log(key, format!("· {} {}", field(x, "name"), head(&what, 140)));
+                    }
+                }
+            }
+            "rate_limit_event" => {
+                if c.note_limit(&d["rate_limit_info"]) {
+                    *outcome = Outcome::Limit;
+                }
+            }
+            "result" => {
+                let said = first(d, &["result", "errors"]);
+                let mut error = None;
+                *outcome = if field(d, "subtype").contains("budget") {
+                    Outcome::Budget
+                } else if !truthy(d.get("is_error")) {
+                    Outcome::Ok
+                } else if re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached")
+                    .is_match(&said)
+                {
+                    if c.s.limit.until() < now() {
+                        c.s.limit.until = Some(now() + 1800.0);
+                    }
+                    Outcome::Limit
+                } else if re!(r"(?i)log ?in|authenticat|oauth").is_match(&said) {
+                    Outcome::Auth
+                } else if matches!(outcome, Outcome::Limit) {
+                    Outcome::Limit
+                } else {
+                    error = Some(head(&said, 300).to_string());
+                    Outcome::Error
+                };
+                if let Some(a) = c.fm(fid).agents.get_mut(name) {
+                    a.cost = a.cost.max(number(d, "total_cost_usd"));
+                    a.error = error.or(a.error.take());
+                }
+                c.live.insert(key.clone(), false);
+                p.close();
+            }
+            _ => {}
+        }
+    }
+
+    /// Run an agent until its result file says done. Finished steps are remembered, so a restart skips them.
+    pub fn step(self: &Arc<Self>, fid: &str, job: Job) -> Go<Value> {
+        let Job {
+            key,
+            agent,
+            prompt,
+            fields,
+            ..
+        } = job;
+        let budget = job.budget.unwrap_or(self.ctx.cfg().agent_budget_usd);
+        let out_path: PathBuf = {
+            let mut c = self.lock();
+            if let Some(done) = c.f(fid).steps.get(&key) {
+                return Ok(done.clone());
+            }
+            let cfg = self.ctx.cfg();
+            let model = if job.opus { &cfg.opus } else { &cfg.sonnet };
+            let f = c.fm(fid);
+            f.agents.entry(agent.clone()).or_insert_with(|| Agent {
+                model: model.clone(),
+                session: None,
+                new_session: new_id(),
+                cost: 0.0,
+                status: "idle".into(),
+                error: None,
+            });
+            f.work().join("out").join(format!("{agent}.json"))
+        };
+        fs::create_dir_all(out_path.parent().unwrap_or(&out_path))?;
+        let read = || {
+            let o: Value = serde_json::from_slice(&fs::read(&out_path).ok()?).ok()?;
+            ["done", "question", "failed"]
+                .contains(&o["status"].as_str()?)
+                .then_some(o)
+        };
+        let turn = hold(&self.turns)
+            .entry((fid.into(), agent.clone()))
+            .or_default()
+            .clone();
+        let _mine = hold(&turn);
+        let (pend, session) = self.read(fid, |f| {
+            (
+                f.pending.get(&key).cloned(),
+                f.agents.get(&agent).is_some_and(|a| a.session.is_some()),
+            )
+        });
+        let mut out = None;
+        let mut msg = if let Some(p) = pend {
+            // restarted in the middle of this step
+            out = p.sent.then(read).flatten();
+            if p.sent && session {
+                CONTINUE.into()
+            } else {
+                p.msg
+            }
+        } else {
+            let _ = fs::remove_file(&out_path);
+            let prompt = prompt + &self.lock().by_hand(fid);
+            if session {
+                format!(
+                    "{prompt}\n\nWrite the result file again when done. Fields besides the usual ones: {}",
+                    if fields.is_empty() { "none" } else { fields }
+                )
+            } else {
+                self.fill(
+                    "rules",
+                    fid,
+                    &[
+                        ("out", out_path.display().to_string()),
+                        ("fields", fields.into()),
+                    ],
+                )? + "\n\n---\n\n"
+                    + &prompt
+            }
+        };
+        let mut misses = 0;
+        loop {
+            let done = if let Some(o) = out.take() {
+                o
+            } else {
+                {
+                    let mut c = self.lock();
+                    msg += &c.extras(fid, &key, &agent);
+                    c.fm(fid).pending.insert(
+                        key.clone(),
+                        Pending {
+                            msg: msg.clone(),
+                            sent: false,
+                        },
+                    );
+                    c.save();
+                }
+                let _ = fs::remove_file(&out_path);
+                self.turn(fid, &agent, msg.clone(), budget, &key)?;
+                let Some(o) = read() else {
+                    misses += 1;
+                    if misses > 2 {
+                        return Err(Halt::Failed(format!(
+                            "{agent} did not produce a valid result"
+                        )));
+                    }
+                    msg = format!(
+                        "Your turn ended without a valid result file. Write {} now, as valid JSON in the format given at the start.",
+                        out_path.display()
+                    );
+                    continue;
+                };
+                o
+            };
+            if done["status"] == "failed" {
+                return Err(Halt::Failed(format!(
+                    "{agent}: {}",
+                    Some(field(&done, "summary"))
+                        .filter(|x| !x.is_empty())
+                        .unwrap_or_else(|| "failed".into())
+                )));
+            }
+            if done["status"] == "question" {
+                let qs: Vec<Value> = list(&done, "questions")
+                    .iter()
+                    .filter(|q| !field(q, "question").is_empty())
+                    .cloned()
+                    .collect();
+                let answers = if job.decided {
+                    self.decide(fid, &qs)?
+                } else {
+                    self.ask(fid, &agent, &qs)?
+                };
+                msg = format!("Answers:\n{answers}\n\nCarry on, then write the result file again.");
+                continue;
+            }
+            let mut c = self.lock();
+            let f = c.fm(fid);
+            f.steps.insert(key.clone(), done.clone());
+            f.pending.shift_remove(&key);
+            f.decisions.extend(
+                strings(&done, "decisions")
+                    .iter()
+                    .map(|d| format!("{d} ({agent})")),
+            );
+            c.save();
+            return Ok(done);
+        }
+    }
+
+    /// Put questions to the user. No reply in time: use the recommendation, or park the feature.
+    fn ask(self: &Arc<Self>, fid: &str, agent: &str, qs: &[Value]) -> Go<String> {
+        let minutes = self.ctx.cfg().reply_minutes;
+        let mut ids: IndexSet<String> = IndexSet::new();
+        {
+            let mut c = self.lock();
+            let round = c.f(fid).round;
+            for q in qs {
+                let text_ = field(q, "question");
+                let id = crate::util::short_hash(&format!("{fid}{round}{agent}{text_}"), 10);
+                if !c.s.questions.iter().any(|x| x.id == id) {
+                    let deadline = c.reply_by();
+                    let on_timeout = Some(field(q, "on_timeout"))
+                        .filter(|x| !x.is_empty())
+                        .unwrap_or_else(|| "recommended".into());
+                    c.s.questions.push(Question {
+                        id: id.clone(),
+                        feature: fid.into(),
+                        agent: agent.into(),
+                        question: text_,
+                        why: field(q, "why"),
+                        options: list(q, "options").iter().map(|x| json!(text(x))).collect(),
+                        recommended: field(q, "recommended"),
+                        on_timeout,
+                        deadline,
+                        answer: None,
+                        state: "open".into(),
+                    });
+                }
+                ids.insert(id);
+            }
+            c.save();
+            let first =
+                c.s.questions
+                    .iter()
+                    .filter(|q| ids.contains(&q.id))
+                    .collect::<Vec<_>>();
+            if first.iter().any(|q| q.state == "open") {
+                let asks = format!(
+                    "{fid}: the {} asks: {}",
+                    panel::title(&self.ctx.project, agent),
+                    first[0].question
+                );
+                c.event(&format!(
+                    "{fid}: {} question(s) for you, {minutes} minutes to reply",
+                    ids.len()
+                ));
+                c.alert(&asks);
+            }
+            c.report();
+        }
+        loop {
+            self.gate(Some(fid))?;
+            let mut c = self.lock();
+            for q in
+                c.s.questions
+                    .iter_mut()
+                    .filter(|q| ids.contains(&q.id) && q.state == "open" && now() > q.deadline)
+            {
+                if q.on_timeout == "skip" || q.recommended.is_empty() {
+                    q.state = "parked".into();
+                } else {
+                    (q.state, q.answer) = ("auto".into(), Some(q.recommended.clone()));
+                }
+            }
+            if !c
+                .s
+                .questions
+                .iter()
+                .any(|q| ids.contains(&q.id) && q.state == "open")
+            {
+                c.save();
+                break;
+            }
+            drop(self.nap(c, Duration::from_secs(5)));
+        }
+        let c = self.lock();
+        let mine: Vec<&Question> = ids
+            .iter()
+            .filter_map(|id| c.s.questions.iter().find(|q| q.id == *id))
+            .collect();
+        if mine.iter().any(|q| q.state == "parked") {
+            return Err(Halt::Parked);
+        }
+        let line = |q: &&Question| {
+            let how = if q.state == "auto" {
+                "The user did not reply in time. Go with your recommendation: "
+            } else {
+                "The user says: "
+            };
+            format!(
+                "- {}\n  {how}{}",
+                q.question,
+                q.answer.as_deref().unwrap_or("")
+            )
+        };
+        Ok(mine.iter().map(line).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// A builder is stuck: the Opus planner settles it, and asks the user only if it must.
+    fn decide(self: &Arc<Self>, fid: &str, qs: &[Value]) -> Go<String> {
+        let lines: Vec<String> = qs
+            .iter()
+            .map(|q| {
+                format!(
+                    "- {} Options: {}. Builder recommends: {}",
+                    field(q, "question"),
+                    field(q, "options"),
+                    field(q, "recommended")
+                )
+            })
+            .collect();
+        let text = lines.join("\n");
+        let prompt = format!(
+            "A builder needs a decision. Settle it, update plan.md and decisions.md if they change, and put the full answer for the builder in `answer`.\n{text}"
+        );
+        let out = self.step(
+            fid,
+            Job::opus(
+                &format!("decide-{}", crate::util::short_hash(&text, 8)),
+                "planner",
+                prompt,
+                r#""answer": "...""#,
+            ),
+        )?;
+        Ok(Some(first(&out, &["answer", "summary"]))
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| "Use your recommendation.".into()))
+    }
+}
+
+impl super::Core {
+    /// What the user wants this agent to know: input placed before this step, and messages left while it was idle.
+    fn extras(&mut self, fid: &str, key: &str, agent: &str) -> String {
+        let kind = key.split('-').next().unwrap_or("");
+        let step = if kind == "spec" { "brainstorm" } else { kind };
+        let f = self.fm(fid);
+        let mut out = f.mail.shift_remove(agent).unwrap_or_default();
+        let round = f.round;
+        for x in f.inputs.iter_mut().filter(|x| x.before == step) {
+            if x.to.is_empty()
+                || step == "build" && x.round == round && !x.to.iter().any(|a| a == agent)
+            {
+                x.to.push(agent.into());
+                x.round = round;
+                out.push(x.text.clone());
+            }
+        }
+        if out.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n\nThe user added this for you. It takes precedence over the documents:\n{}",
+            out.iter()
+                .map(|x| format!("- {x}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    }
+
+    pub(super) fn add_input(&mut self, fid: &str, before: &str, text: &str) {
+        let f = self.fm(fid);
+        f.inputs.push(crate::state::Input {
+            id: random_hex(3),
+            before: before.into(),
+            text: text.into(),
+            at: now(),
+            to: vec![],
+            round: f.round,
+        });
+    }
+}
+
+/// The first line to a Claude that has just been started.
+pub(super) fn begin(p: &Proc, prompt: &str) -> bool {
+    p.write(&said(prompt))
+}

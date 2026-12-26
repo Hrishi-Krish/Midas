@@ -1,0 +1,975 @@
+//! The loop: takes tasks one at a time through brainstorm, plan, build, checks and testing.
+//!
+//! `Core` is everything that changes, behind one lock. Its methods never wait. `Runner` holds the lock only for short moments,
+//! so the page keeps answering while agents, checks and git are busy.
+mod actions;
+mod agents;
+mod build;
+mod choose;
+mod explain;
+mod marks;
+mod report;
+mod saving;
+
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tracing::{error, warn};
+
+use crate::config::{Ctx, TRY};
+use crate::envs::{Files, Services};
+use crate::panel;
+use crate::process::{EnvError, Proc, hold};
+use crate::re;
+use crate::state::{Feature, Question, State, Trail, stage_step};
+use crate::usage::{Found, Task, Usage};
+use crate::util::{self, clock, now, truthy};
+use crate::workspace::Workspace;
+
+pub const IDLE: &str = "Building is stopped";
+/// Steps the user can mark as done.
+pub const MARKS: [&str; 5] = ["brainstorm", "plan", "build", "checks", "test"];
+/// After these the program can wait for the user's OK.
+const STOPS: [&str; 4] = ["brainstorm", "plan", "build", "checks"];
+const NO_LANES: &str = "the plan has no lanes to build";
+
+/// Why a task did not go on.
+#[derive(Debug)]
+pub enum Halt {
+    /// The program is ending.
+    Stopped,
+    /// The user stopped this task.
+    Skipped,
+    /// It waits for the user; other work goes on.
+    Parked,
+    Budget,
+    Failed(String),
+}
+pub type Go<T> = Result<T, Halt>;
+
+impl From<EnvError> for Halt {
+    fn from(e: EnvError) -> Self {
+        Halt::Failed(e.0)
+    }
+}
+impl From<std::io::Error> for Halt {
+    fn from(e: std::io::Error) -> Self {
+        Halt::Failed(e.to_string())
+    }
+}
+impl From<String> for Halt {
+    fn from(e: String) -> Self {
+        Halt::Failed(e)
+    }
+}
+
+/// A task and one of its agents.
+pub type Key = (String, String);
+
+/// The user's own services: what is being done to them, and how the last thing went.
+#[derive(Default)]
+struct Dev {
+    busy: Option<String>,
+    last: Option<Value>,
+}
+
+pub struct Core {
+    ctx: Arc<Ctx>,
+    ws: Arc<dyn Workspace>,
+    wake: Arc<Condvar>,
+    pub s: State,
+    procs: HashMap<Key, Arc<Proc>>,
+    /// Agents that can hear a message now.
+    pub live: HashMap<Key, bool>,
+    pub logs: panel::Logs,
+    /// The process answering the user's question, or writing a draft, by task.
+    pub asking: HashMap<String, Option<Arc<Proc>>>,
+    stack: Option<Arc<dyn Services>>,
+    /// The task opened with Try it.
+    trying: Option<(String, Arc<dyn Services>)>,
+    pub stopping: bool,
+    pub relaunch: bool,
+    /// The task the loop is inside right now.
+    pub current: Option<String>,
+    dev: Dev,
+    pub phase: String,
+    built_now: usize,
+    fail_streak: usize,
+}
+
+pub struct Runner {
+    pub ctx: Arc<Ctx>,
+    ws: Arc<dyn Workspace>,
+    wake: Arc<Condvar>,
+    core: Mutex<Core>,
+    usage: Mutex<Usage>,
+    found: RwLock<Arc<Found>>,
+    /// An agent does one thing at a time.
+    turns: Mutex<HashMap<Key, Arc<Mutex<()>>>>,
+    pub token: String,
+}
+
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Core")
+            .field("phase", &self.phase)
+            .field("current", &self.current)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Runner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runner")
+            .field("ctx", &self.ctx)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Runner {
+    pub fn new(ctx: Arc<Ctx>, ws: Arc<dyn Workspace>, idle: bool) -> Result<Arc<Runner>, String> {
+        let file = ctx.state();
+        let s = match std::fs::read_to_string(&file) {
+            Ok(raw) => State::read(&raw, &ctx.cfg())
+                .map_err(|e| format!("{} cannot be read: {e}", file.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::empty(),
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        };
+        let wake = Arc::new(Condvar::new());
+        let mut core = Core {
+            ctx: ctx.clone(),
+            ws: ws.clone(),
+            wake: wake.clone(),
+            s,
+            procs: HashMap::new(),
+            live: HashMap::new(),
+            logs: HashMap::new(),
+            asking: HashMap::new(),
+            stack: None,
+            trying: None,
+            stopping: false,
+            relaunch: false,
+            current: None,
+            dev: Dev::default(),
+            phase: if idle { "stopped" } else { "starting" }.into(),
+            built_now: 0,
+            fail_streak: 0,
+        };
+        core.s.project = ctx.project.clone();
+        for env in core.s.features.values_mut().filter_map(|f| f.env.as_mut()) {
+            if env.from.is_empty() {
+                // written by an earlier version
+                let all = ctx.project.repos.iter();
+                env.from = all.map(|r| (r.key.clone(), r.base.clone())).collect();
+            }
+        }
+        core.s.paused = idle.then(|| IDLE.into());
+        core.recover();
+        // Stop starts the program again; open windows keep working with the same token.
+        let token = ctx
+            .token
+            .clone()
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| util::random_hex(16));
+        Ok(Arc::new(Runner {
+            usage: Mutex::new(Usage::new(ctx.project.clone())),
+            ctx,
+            ws,
+            wake,
+            core: Mutex::new(core),
+            found: RwLock::default(),
+            turns: Mutex::default(),
+            token,
+        }))
+    }
+
+    pub fn lock(&self) -> Held<'_> {
+        Held(hold(&self.core))
+    }
+
+    /// Look at one task.
+    pub fn read<T>(&self, fid: &str, f: impl FnOnce(&Feature) -> T) -> T {
+        f(self.lock().f(fid))
+    }
+
+    /// Wait until something changes, for at most this long.
+    fn nap<'a>(&self, c: Held<'a>, limit: Duration) -> Held<'a> {
+        Held(
+            self.wake
+                .wait_timeout(c.0, limit)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0,
+        )
+    }
+
+    /// Every agent turn passes here: stop, skip, pause and usage limits.
+    fn gate(&self, fid: Option<&str>) -> Go<()> {
+        let mut since = None;
+        let mut c = self.lock();
+        loop {
+            c.halted_now(fid)?;
+            if c.s.paused.is_none() && now() >= c.s.limit.until() {
+                if let (Some(since), Some(e)) = (since, fid.and_then(|x| c.fm(x).trail.last_mut()))
+                {
+                    let start = f64::max(since, e.at).max(e.held_to.unwrap_or(0.0));
+                    e.held = Some(e.held.unwrap_or(0.0) + (now() - start).max(0.0));
+                    e.held_to = Some(now());
+                }
+                return Ok(());
+            }
+            since.get_or_insert_with(now);
+            c = self.nap(c, Duration::from_secs(5));
+        }
+    }
+
+    fn cancelled(&self, fid: &str) -> bool {
+        self.lock().halted_now(Some(fid)).is_err()
+    }
+
+    // ---- main loop ----
+    pub fn run(self: &Arc<Self>) {
+        let why = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work())) {
+            Ok(Err(Halt::Stopped) | Ok(())) => return,
+            Ok(Err(Halt::Failed(e))) => e,
+            Ok(Err(e)) => format!("{e:?}"),
+            Err(p) => panicked(&*p),
+        };
+        error!(%why, "the loop ended");
+        self.lock().pause(
+            &format!(
+                "Midas hit a problem and stopped: {}. Restart it to continue.",
+                util::head(&why, 300)
+            ),
+            false,
+        );
+    }
+
+    fn work(self: &Arc<Self>) -> Go<()> {
+        self.gate(None)?;
+        if self
+            .lock()
+            .s
+            .triage
+            .as_ref()
+            .is_none_or(|t| t.steps.is_empty())
+        {
+            self.triage()?;
+        }
+        loop {
+            self.gate(None)?;
+            let mut c = self.lock();
+            let cap = self.ctx.cfg().max_features_per_run.filter(|x| *x > 0); // limits what the program picks itself, not what the user queued
+            let (full, auto) = (cap.is_some_and(|n| c.built_now >= n), c.s.auto);
+            if let Some(fid) = c.next_feature(auto && !full) {
+                drop(c);
+                self.one(&fid)?;
+                continue;
+            }
+            c.phase = if c.full() {
+                format!(
+                    "waiting: {} summaries need your OK before more tasks are brainstormed",
+                    c.undecided()
+                )
+            } else if full {
+                format!(
+                    "done: reached the limit of {} feature(s) for this run (max_features_per_run). Tasks you queue still run",
+                    cap.unwrap_or(0)
+                )
+            } else if !auto {
+                "waiting: the queue is empty and the backlog is set not to run by itself".into()
+            } else {
+                "waiting: nothing can be built until you review, merge or answer something".into()
+            };
+            c.report();
+            drop(self.nap(c, Duration::from_secs(10)));
+        }
+    }
+
+    fn one(self: &Arc<Self>, fid: &str) -> Go<()> {
+        {
+            let mut c = self.lock();
+            if !c.f(fid).is(&["ready", "building"]) {
+                return Ok(()); // moved by the user a moment ago
+            }
+            c.current = Some(fid.into());
+        }
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build(fid)))
+            .unwrap_or_else(|p| Err(Halt::Failed(panicked(&*p))));
+        let mut c = self.lock();
+        let mut out = Ok(());
+        match done {
+            Ok(()) => {
+                c.fail_streak = 0;
+                if c.f(fid).status == "built" {
+                    c.built_now += usize::from(!c.f(fid).queued);
+                    c.fm(fid).queued = false;
+                }
+            }
+            Err(Halt::Parked) => {
+                c.fm(fid).status = "waiting".into();
+                c.event(&format!("{fid}: set aside until you answer. Moving on."));
+            }
+            Err(Halt::Stopped) => out = Err(Halt::Stopped),
+            Err(Halt::Skipped) => c.halted(fid),
+            Err(_) if c.stopping => out = Err(Halt::Stopped),
+            Err(_) if c.f(fid).skip.is_some() => c.halted(fid), // it broke because it was being stopped
+            Err(e) => {
+                let note = match e {
+                    Halt::Budget => "stopped at its budget".to_string(),
+                    Halt::Failed(x) if !x.is_empty() => util::tail(&x, 600).into(),
+                    _ => "it stopped without a reason".into(),
+                };
+                let f = c.fm(fid);
+                (f.status, f.queued, f.note) = ("failed".into(), false, note);
+                let (stage, note, title) = (
+                    f.stage.clone(),
+                    util::head(&f.note, 200).to_string(),
+                    f.title.clone(),
+                );
+                c.event(&format!("{fid}: failed during {stage}. {note}"));
+                c.alert(&format!(
+                    "{fid} {title}: failed. Look at it and try again, or drop it."
+                ));
+                c.fail_streak += 1;
+                if c.fail_streak >= 3 {
+                    c.fail_streak = 0;
+                    c.pause(
+                        "Three features failed in a row. Look at the report, then press Resume.",
+                        false,
+                    );
+                }
+            }
+        }
+        if let Some(stack) = c.stack.take() {
+            drop(c);
+            stack.stop();
+            c = self.lock();
+        }
+        c.current = None;
+        let f = c.fm(fid);
+        close_trail(f);
+        if f.skip.take().as_deref() == Some("delete") {
+            f.was = Some(std::mem::replace(&mut f.status, "deleted".into())); // asked for just as it finished
+        }
+        if f.next_round && f.is(&["built", "failed"]) {
+            c.start_round(fid);
+        }
+        c.save();
+        c.report();
+        out
+    }
+
+    /// End everything this program started.
+    pub fn shutdown(&self) {
+        let (procs, stacks) = {
+            let mut c = self.lock();
+            if std::mem::replace(&mut c.stopping, true) {
+                return;
+            }
+            self.wake.notify_all();
+            let procs: Vec<Arc<Proc>> = c
+                .procs
+                .values()
+                .cloned()
+                .chain(c.asking.values().flatten().cloned())
+                .chain(self.ctx.checks_running())
+                .collect();
+            (
+                procs,
+                [c.stack.clone(), c.trying.as_ref().map(|t| t.1.clone())],
+            )
+        };
+        end_all(procs);
+        stacks.into_iter().flatten().for_each(|s| s.stop());
+    }
+
+    // ---- what the page reads ----
+    /// The task the user's services run (or None for their own checkouts), and the task opened with Try it.
+    pub fn running(&self) -> (Option<Feature>, Option<Feature>) {
+        let c = self.lock();
+        (
+            c.active().cloned(),
+            c.trying
+                .as_ref()
+                .and_then(|t| c.s.features.get(&t.0))
+                .cloned(),
+        )
+    }
+
+    fn found(&self) -> Arc<Found> {
+        self.found
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn view(&self) -> Value {
+        use crate::services;
+        let ctx = &self.ctx;
+        let cur = self.lock().active().cloned();
+        let dev = json!({"services": services::status(ctx, cur.as_ref()), "branches": services::branches(ctx, cur.as_ref()), "active": cur.as_ref().map(|f| &f.id), "folder": ctx.place(cur.as_ref())});
+        let (found, cfg) = (self.found(), ctx.cfg());
+        let c = self.lock();
+        let dev = util::merged(json!({"busy": c.dev.busy, "last": c.dev.last}), dev);
+        let fs: Vec<Value> = c
+            .ordered()
+            .map(|f| {
+                json!({"id": f.id, "title": f.title, "tier": f.tier, "status": f.status, "stage": f.stage, "note": f.note, "round": f.round, "result": f.result, "work": f.work, "queued": f.queued, "since": f.since,
+                    "stops": f.stops, "skips": f.skips, "git": {"busy": f.git.busy, "sum": f.git.sum, "failed": !f.git.error.is_empty()}, "text": panel::words(f), "stopping": f.skip.is_some(),
+                    "gate": f.gate.as_ref().map(|g| &g.step), "tokens": found.totals.get(&f.id).map_or(0, |t| t.tokens), "runnable": f.env.is_some() && services::runnable(ctx, f),
+                    "branch": f.env.as_ref().map(|e| &e.branch), "ws": f.env.as_ref().map(|e| &e.ws), "waits": if f.status == "ready" { c.unmet(f) } else { vec![] }, "cost": util::round(f.cost(), 2)})
+            })
+            .collect();
+        let cur =
+            c.s.features
+                .values()
+                .find(|f| f.status == "building")
+                .or_else(|| c.s.triage.as_ref().filter(|t| t.steps.is_empty()));
+        let cap = cfg
+            .max_features_per_run
+            .filter(|n| *n > 0 && c.built_now + usize::from(cur.is_some_and(|f| !f.queued)) >= *n);
+        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "tiers": cfg.tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
+            "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 7, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts,
+            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about()})
+    }
+
+    /// What the page needs to know about the project.
+    fn about(&self) -> Value {
+        let p = &self.ctx.project;
+        json!({"name": p.name, "root": self.ctx.root, "repos": p.repos.iter().map(|r| json!({"key": r.key, "id": r.id, "name": r.name})).collect::<Vec<_>>(), "base": p.base(),
+            "actions": p.actions.iter().map(|a| json!({"id": a.id, "name": a.name, "ask": a.ask})).collect::<Vec<_>>(), "open": p.front().map(|s| &s.name), "accounts": !p.accounts.is_empty(), "requirements": p.requirements})
+    }
+
+    /// Everything the task screen shows.
+    pub fn task(&self, fid: &str) -> Value {
+        let found = self.found();
+        let runs: Vec<_> = found.runs.iter().filter(|x| x.task == fid).collect();
+        let (mut out, git) = {
+            let c = self.lock();
+            let f = c.f(fid);
+            let mut out = panel::detail(f, &c.s, &c.logs, &runs);
+            let (why, can) = c.markable(fid);
+            out["mark"] = json!({"why": why, "can": can});
+            for x in out["steps"].as_array_mut().into_iter().flatten() {
+                let id = x["id"].as_str().unwrap_or("").to_string();
+                if let Some(m) = f.mark(&id) {
+                    (x["by"], x["said"], x["undo"]) =
+                        (json!("you"), json!(m.text), json!(c.unmarkable(fid, &id)));
+                }
+            }
+            (
+                out,
+                f.here() && !f.is(&["building", "ready", "merged", "deleted"]),
+            )
+        };
+        let repos = git.then(|| self.look(fid));
+        let c = self.lock();
+        let g = &c.f(fid).git;
+        out["git"] = repos.map_or(Value::Null, |r| json!({"repos": r, "why": c.busy_git(fid, false), "whyPush": c.busy_git(fid, true), "busy": g.busy, "error": g.error.get("push").map_or("", String::as_str)}));
+        out
+    }
+
+    pub fn usage_view(&self) -> Value {
+        let (program, found) = (panel::program_runs(&self.lock().s), self.found());
+        let mut steps = crate::usage::step_names();
+        steps.extend(
+            panel::PROGRAM
+                .iter()
+                .map(|(k, v)| (k.to_string(), json!(v))),
+        );
+        json!({"runs": found.runs.iter().chain(&program).collect::<Vec<_>>(), "tips": found.tips, "steps": steps, "home": self.ctx.home})
+    }
+
+    /// Read what the agents' logs say by now.
+    pub fn count(&self) {
+        let tasks: Vec<Task> = {
+            let c = self.lock();
+            c.s.features
+                .values()
+                .chain(&c.s.triage)
+                .filter(|f| f.work.is_some())
+                .map(|f| (f.id.clone(), f.work(), f.steps.keys().cloned().collect()))
+                .collect()
+        };
+        if let Some(new) = hold(&self.usage).refresh(&tasks) {
+            *self
+                .found
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(new);
+        }
+    }
+
+    /// Keeps the counters and the git figures fresh. Runs in a thread of its own.
+    pub fn watch(&self) {
+        let mut looked = 0.0;
+        while !self.lock().stopping {
+            if now() > looked + 60.0 {
+                looked = now(); // the user may also commit in an editor or a terminal
+                let ids: Vec<String> = self
+                    .lock()
+                    .s
+                    .features
+                    .values()
+                    .filter(|f| f.is(&["built", "approved"]) && !f.git.busy && f.here())
+                    .map(|f| f.id.clone())
+                    .collect();
+                for id in ids {
+                    self.look(&id);
+                }
+            }
+            self.count();
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
+}
+
+fn panicked(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            p.downcast_ref::<&str>()
+                .map(std::string::ToString::to_string)
+        })
+        .unwrap_or_else(|| "an internal error".into())
+}
+
+/// End several processes at the same time, and wait for it.
+fn end_all(procs: Vec<Arc<Proc>>) {
+    let all: Vec<_> = procs
+        .into_iter()
+        .map(|p| std::thread::spawn(move || p.kill()))
+        .collect();
+    for t in all {
+        drop(t.join());
+    }
+}
+
+fn close_trail(f: &mut Feature) {
+    if let Some(t) = f.trail.last_mut() {
+        t.end.get_or_insert_with(now);
+    }
+}
+
+/// The lock on `Core`, so that `drop` and waiting read plainly.
+pub struct Held<'a>(MutexGuard<'a, Core>);
+
+impl std::fmt::Debug for Held<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Deref for Held<'_> {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.0
+    }
+}
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Core {
+        &mut self.0
+    }
+}
+
+impl Core {
+    /// The task with this id, or the queue planner's own entry.
+    ///
+    /// # Panics
+    /// If there is no such task: callers have looked it up already.
+    #[expect(clippy::expect_used, reason = "a missing task here is a bug")]
+    pub fn f(&self, fid: &str) -> &Feature {
+        match fid {
+            "QUEUE" => self
+                .s
+                .triage
+                .as_ref()
+                .expect("the queue planner has started"),
+            _ => &self.s.features[fid],
+        }
+    }
+    /// The task with this id, or the queue planner's own entry.
+    ///
+    /// # Panics
+    /// If there is no such task: callers have looked it up already.
+    #[expect(clippy::expect_used, reason = "a missing task here is a bug")]
+    pub fn fm(&mut self, fid: &str) -> &mut Feature {
+        match fid {
+            "QUEUE" => self
+                .s
+                .triage
+                .as_mut()
+                .expect("the queue planner has started"),
+            _ => &mut self.s.features[fid],
+        }
+    }
+    fn ordered(&self) -> impl Iterator<Item = &Feature> {
+        self.s.order.iter().filter_map(|i| self.s.features.get(i))
+    }
+    /// The feature the user's services run from, or None for the user's checkouts.
+    fn active(&self) -> Option<&Feature> {
+        self.s
+            .active
+            .as_ref()
+            .and_then(|i| self.s.features.get(i))
+            .filter(|f| f.env.is_some())
+    }
+
+    fn halted_now(&self, fid: Option<&str>) -> Go<()> {
+        if self.stopping {
+            return Err(Halt::Stopped);
+        }
+        if fid.is_some_and(|x| self.f(x).skip.is_some()) {
+            return Err(Halt::Skipped);
+        }
+        Ok(())
+    }
+
+    /// What was going on when the program ended cannot go on: say so, and let the user try again.
+    fn recover(&mut self) {
+        for f in self.s.features.values_mut() {
+            for x in f.asks.iter_mut().filter(|x| x.state == "working") {
+                (x.state, x.error) = (
+                    "failed".into(),
+                    "The program was stopped before the answer came. Ask again.".into(),
+                );
+            }
+            if std::mem::take(&mut f.git.busy) {
+                f.git.error = [("push".to_string(), "The program was stopped during the push. Push again; what is already there is not sent twice.".to_string())].into();
+            }
+            if f.git.draft.as_ref().is_some_and(|d| d.state == "working") {
+                f.git.draft = None;
+            }
+        }
+        // An earlier version took a change that needs no code for a failure.
+        let empty = |f: &&Feature| {
+            f.status == "failed"
+                && f.note == NO_LANES
+                && f.round > 0
+                && f.result.is_some()
+                && f.plan(f.round)
+                    .is_some_and(|p| p["waves"].as_array().is_some_and(Vec::is_empty))
+        };
+        let ids: Vec<String> = self
+            .s
+            .features
+            .values()
+            .filter(empty)
+            .map(|f| f.id.clone())
+            .collect();
+        for id in ids {
+            self.unchanged(&id);
+        }
+        let end = self.reply_by(); // nobody could reply while the program was off
+        for q in self.s.questions.iter_mut().filter(|q| q.state == "open") {
+            q.deadline = q.deadline.max(end);
+        }
+    }
+
+    fn reply_by(&self) -> f64 {
+        now() + self.ctx.cfg().reply_minutes * 60.0
+    }
+
+    // ---- state ----
+    pub fn save(&mut self) {
+        for f in self.s.features.values_mut().filter(|f| f.seen != f.status) {
+            f.seen.clone_from(&f.status); // when each feature last changed status, for the board's order
+            f.since = Some(now());
+        }
+        let (file, tmp) = (self.ctx.state(), self.ctx.data.join("state.tmp"));
+        let written = serde_json::to_vec_pretty(&self.s)
+            .map_err(std::io::Error::from)
+            .and_then(|raw| std::fs::write(&tmp, raw))
+            .and_then(|()| std::fs::rename(&tmp, &file));
+        if let Err(e) = written {
+            error!(file = %file.display(), error = %e, "the task list was not saved");
+        }
+        self.wake.notify_all();
+    }
+
+    pub fn event(&mut self, text: &str) {
+        let line = format!("{}  {text}", clock());
+        println!("{line}");
+        self.s.events.push(line);
+        let extra = self.s.events.len().saturating_sub(200);
+        self.s.events.drain(..extra);
+        self.save();
+    }
+
+    /// An event that is also what the loop is doing now.
+    fn say(&mut self, text: &str) {
+        self.phase = text.into();
+        self.event(text);
+    }
+
+    /// A desktop notification, only for what cannot go on without the user.
+    fn alert(&self, text: &str) {
+        if !self.s.alerts {
+            return;
+        }
+        let n = panel::needs(&self.s)
+            .iter()
+            .filter(|x| x["now"] == true)
+            .count();
+        let text = if n > 1 {
+            format!("{text}\n{n} things need you in all.")
+        } else {
+            text.into()
+        };
+        let ws = self.ws.clone();
+        std::thread::spawn(move || ws.notify(&text));
+    }
+
+    /// `mine`: the user pressed Pause, so there is nothing to tell them.
+    pub fn pause(&mut self, why: &str, mine: bool) {
+        self.s.paused = Some(why.into());
+        self.event(&format!("Paused: {why}"));
+        if !mine {
+            self.alert(why);
+        }
+    }
+
+    /// Remember what Claude says about its limits. True if it refused.
+    pub fn note_limit(&mut self, info: &Value) -> bool {
+        let none = serde_json::Map::new();
+        let windows = info["unifiedWindows"].as_object().unwrap_or(&none);
+        self.s.limit.usage = Some(
+            windows
+                .iter()
+                .map(|(k, v)| (k.clone(), v["utilization"].as_f64()))
+                .collect(),
+        );
+        let at = self.ctx.cfg().pause_at_usage;
+        let full: Vec<&Value> = windows
+            .values()
+            .filter(|v| util::number(v, "utilization") >= at)
+            .collect();
+        let rejected = info["status"] == "rejected";
+        if !rejected && now() < self.s.limit.ignore_until.unwrap_or(0.0) {
+            return false;
+        }
+        if rejected || !full.is_empty() {
+            let resets = full
+                .iter()
+                .filter_map(|v| v["resetsAt"].as_f64())
+                .filter(|x| *x > 0.0)
+                .reduce(f64::max);
+            let until = resets
+                .or(info["resetsAt"].as_f64().filter(|x| *x > 0.0))
+                .unwrap_or_else(|| now() + 1800.0)
+                + 60.0;
+            if until > self.s.limit.until() + 60.0 {
+                self.s.limit.until = Some(until);
+                self.event(&format!(
+                    "Claude usage is {}. Continuing at {}.",
+                    if rejected {
+                        "used up"
+                    } else {
+                        "nearly used up"
+                    },
+                    util::local(until).format("%d %b %H:%M")
+                ));
+            }
+        }
+        rejected
+    }
+
+    pub fn log(&mut self, key: &Key, text: String) {
+        let all = self.logs.entry(key.clone()).or_default();
+        all.push(text);
+        let extra = all.len().saturating_sub(80);
+        all.drain(..extra);
+    }
+
+    /// Give a message to a running agent; it reads it at its next step.
+    pub fn send(&self, key: &Key, text: &str) -> bool {
+        self.live.get(key) == Some(&true)
+            && self.procs.get(key).is_some_and(|p| p.write(&said(text)))
+    }
+
+    fn stage(&mut self, fid: &str, text: &str) {
+        let f = self.fm(fid);
+        close_trail(f);
+        f.stage = text.into();
+        f.trail.push(Trail {
+            step: stage_step(text).into(),
+            text: text.into(),
+            at: now(),
+            end: None,
+            held: None,
+            held_to: None,
+            bad: None,
+        });
+        let extra = f.trail.len().saturating_sub(200);
+        f.trail.drain(..extra);
+        self.say(&format!("{fid}: {text}"));
+    }
+
+    /// Questions of a task that still need an answer.
+    fn open_questions<'a>(&'a mut self, fid: &'a str) -> impl Iterator<Item = &'a mut Question> {
+        self.s
+            .questions
+            .iter_mut()
+            .filter(move |q| q.feature == fid && panel::open(&q.state))
+    }
+
+    /// Before agents touch the task again: whatever is committed by now is where they start.
+    fn adopt(&mut self, fid: &str) {
+        let ws = self.ws.clone();
+        let f = self.fm(fid);
+        f.git.error.clear();
+        if let Some(Err(e)) = f.env.as_mut().map(|env| ws.adopt(env)) {
+            warn!(task = fid, error = %e, "commits made by hand were not taken over");
+        }
+    }
+
+    // ---- how a task ends ----
+    /// The user asked for a change and the planner found that no code has to change. The last results still hold; its answer goes to the user.
+    fn unchanged(&mut self, fid: &str) {
+        let f = self.fm(fid);
+        let answer = f
+            .plan(f.round)
+            .map(|p| util::first(p, &["reply", "summary"]))
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| "Nothing had to change.".into());
+        f.result = Some(util::merged(
+            f.result.take().unwrap_or_else(|| json!({})),
+            json!({"answer": answer}),
+        ));
+        (f.status, f.stage, f.note) = ("built".into(), String::new(), String::new());
+        self.event(&format!(
+            "{fid}: your change needed no code. Read the planner's answer, then review the task"
+        ));
+    }
+
+    /// Every step is behind it: write down how it went and hand it to the user.
+    fn finish(
+        &mut self,
+        fid: &str,
+        left: &crate::envs::Failures,
+        tested: &Value,
+        files: &Files,
+    ) -> Go<()> {
+        let (commit, ws) = (self.ctx.cfg().local_commits, self.ws.clone());
+        let f = self.fm(fid);
+        let by: Vec<&str> = ["checks", "test"]
+            .into_iter()
+            .filter(|s| f.mark(s).is_some())
+            .collect();
+        let checks: serde_json::Map<String, Value> = left
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(v[..v.len().min(5)])))
+            .collect();
+        let ok = left.is_empty()
+            && util::number(tested, "failed") <= 0.0
+            && !truthy(tested.get("incomplete"));
+        let mut result = json!({"checks": checks, "test": tested, "files": files, "finished": clock(), "by": by});
+        if by.contains(&"checks") || f.skips.iter().any(|x| x == "checks") {
+            result["unchecked"] = json!(true);
+        }
+        f.result = Some(result);
+        let title = f.title.clone();
+        if let Some(env) = f.env.as_mut().filter(|_| commit) {
+            ws.commit(
+                env,
+                &format!("feat: {title} ({fid})\n\nCo-Authored-By: Claude <noreply@anthropic.com>"),
+            )?;
+        }
+        (f.status, f.stage) = ("built".into(), String::new());
+        self.event(&format!(
+            "{fid} {title}: built{}. Ready for your review.",
+            if ok { "" } else { ", with open problems" }
+        ));
+        Ok(())
+    }
+
+    fn fresh_agents(&mut self, fid: &str) {
+        let f = self.fm(fid);
+        f.test_spent += f.tester_cost();
+        f.spent += f.agents.values().map(|a| a.cost).sum::<f64>();
+        f.agents.clear();
+        f.pending.clear();
+    }
+
+    fn start_round(&mut self, fid: &str) {
+        let f = self.fm(fid);
+        f.round += 1;
+        (f.next_round, f.queued, f.gate, f.status) = (false, true, None, "ready".into());
+        f.pending.clear();
+        f.from = Some(crate::state::From {
+            step: "plan".into(),
+            at: now(),
+        });
+        self.adopt(fid);
+        self.place(fid, Some(""));
+    }
+}
+
+/// The test result when no agent tested it.
+fn untested(f: &Feature) -> Value {
+    if f.mark("test").is_some() {
+        json!({})
+    } else {
+        json!({"incomplete": "you chose to skip testing"})
+    }
+}
+
+/// A message for Claude's input stream.
+fn said(text: &str) -> String {
+    json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}).to_string()
+}
+
+/// Do these records of a step belong to one of these names?
+fn belongs(key: &str, names: &[String]) -> bool {
+    names.iter().any(|n| {
+        key == n
+            || key
+                .strip_prefix(n.as_str())
+                .is_some_and(|x| x.starts_with('-'))
+    })
+}
+
+/// How the records of each step begin.
+fn records(step: &str, r: usize) -> Vec<String> {
+    match step {
+        "brainstorm" => vec!["spec".into()],
+        "plan" => vec![format!("plan-{r}")],
+        "build" => vec![
+            format!("build-{r}"),
+            format!("fix-{r}-change"),
+            format!("fix-{r}-input"),
+        ],
+        "checks" => vec![format!("fix-{r}-build"), format!("fix-{r}-end")],
+        _ => vec![
+            format!("test-{r}"),
+            format!("fix-{r}-test"),
+            format!("fix-{r}-start"),
+        ],
+    }
+}
+
+/// The user's requirement list as tasks: id, title, tier and line.
+fn requirements(text: &str, tiers: &[String]) -> Vec<[String; 4]> {
+    let (mut out, mut tier) = (vec![], None);
+    for line in text.lines() {
+        if line.starts_with("## ") {
+            tier = re!(r"^## (.+?)(?: \(\d+\))?$")
+                .captures(line)
+                .map(|m| m[1].to_string())
+                .filter(|t| tiers.contains(t));
+        } else if let (Some(t), Some(m)) = (
+            &tier,
+            re!(r"^- \*\*([A-Z][A-Z0-9]*-\d+) (.+?)\*\*").captures(line),
+        ) {
+            out.push([
+                m[1].into(),
+                m[2].into(),
+                t.clone(),
+                line.trim_start_matches("- ").into(),
+            ]);
+        }
+    }
+    out
+}
