@@ -1,4 +1,4 @@
-//! Committing, undoing, pushing and drafting messages, from the page.
+//! Committing, undoing, pushing (with the latest of the target branch merged in first) and drafting messages, from the page.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -209,12 +209,12 @@ impl Runner {
         look().unwrap_or_else(|e| json!({"error": tail(&e.0, 600)}))
     }
 
-    /// Send the commits the user confirmed to the task's branch on GitLab.
+    /// Send the commits the user confirmed to the task's branch on GitLab, after merging in the latest of the branch they are meant for.
     pub(super) fn push(self: &Arc<Self>, c: &mut Held, fid: &str, shas: &Value) -> Refused {
         if let Some(why) = c.refuse_git(fid, true) {
             return Some(why);
         }
-        let env = c.f(fid).env.clone()?;
+        let mut env = c.f(fid).env.clone()?;
         let shas: Vec<(String, String)> = shas
             .as_object()
             .into_iter()
@@ -249,7 +249,20 @@ impl Runner {
         let (me, fid) = (self.clone(), fid.to_string());
         std::thread::spawn(move || {
             for (repo, sha) in shas {
-                let done = saving::push(&env, &repo, &sha);
+                let pulled = saving::pull(&mut env, &repo, &sha);
+                if pulled.is_ok() {
+                    let mut c = me.lock();
+                    c.fm(&fid).env = Some(env.clone());
+                    if matches!(pulled, Ok(Some(_))) {
+                        c.event(&format!(
+                            "{fid}: merged the latest {} into its branch in {repo}, before the push",
+                            env.target(&repo)
+                        ));
+                    }
+                    c.save(); // the branch has moved, whatever comes of the push
+                }
+                let done = pulled
+                    .and_then(|new| saving::push(&env, &repo, new.as_deref().unwrap_or(&sha)));
                 let mut c = me.lock();
                 let g = &mut c.fm(&fid).git;
                 match done {
