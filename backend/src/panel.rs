@@ -11,11 +11,16 @@ use crate::state::{Feature, State};
 use crate::usage::{Row, Tokens};
 use crate::util::{count, field, first, head, list, merged, now, round, strings, whole};
 
-const ROLE: [(&str, &str, &str); 4] = [
+const ROLE: [(&str, &str, &str); 5] = [
     (
         "triage",
         "Queue planner",
         "Puts the features in a sensible build order",
+    ),
+    (
+        "ideas",
+        "Idea finder",
+        "Looks for the next things worth building, in auto mode",
     ),
     (
         "brainstorm",
@@ -192,6 +197,7 @@ fn owner(key: &str, fixers: &IndexMap<&str, String>, tester: &str) -> Option<Str
         "spec" => Some("brainstorm".into()),
         "plan" | "decide" => Some("planner".into()),
         "triage" => Some("triage".into()),
+        "ideas" => Some("ideas".into()),
         _ => None,
     }
 }
