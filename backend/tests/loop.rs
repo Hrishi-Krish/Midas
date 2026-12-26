@@ -1260,6 +1260,21 @@ fn auto_mode_frees_the_task_that_waits_right_now() {
 }
 
 #[test]
+fn auto_mode_does_not_set_aside_a_task_that_waited_too_long() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.stops = vec!["brainstorm".into()]);
+    w.go("the summary", World::gated);
+    w.ok("hold", json!({}));
+    w.go("on hold", |w| w.st(F) == "paused");
+    w.edit(|f| f.gate.as_mut().unwrap().since = 1.0);
+    alone(&w, json!({}));
+    w.ok("start", json!({}));
+    w.to(F, "built");
+    let c = w.r.lock();
+    assert!(!c.s.events.iter().any(|e| e.contains("set aside")));
+}
+
+#[test]
 fn auto_mode_still_waits_after_other_steps_the_user_chose() {
     let mut w = World::new();
     w.quiet();

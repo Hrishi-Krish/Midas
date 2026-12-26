@@ -221,13 +221,13 @@ impl Runner {
                 break (answer, g.text, g.n);
             }
             self.gate(Some(fid))?;
+            if self.lock().go_ahead(fid) {
+                continue; // auto mode was turned on meanwhile, however long it has waited
+            }
             if now() > g.since + self.ctx.cfg().reply_minutes * 60.0 {
                 return Err(Halt::Parked);
             }
-            let mut c = self.lock();
-            if c.go_ahead(fid) {
-                continue; // auto mode was turned on meanwhile
-            }
+            let c = self.lock();
             if c.f(fid).waiting().is_some() {
                 drop(self.nap(c, Duration::from_secs(5)));
             }
