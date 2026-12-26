@@ -1,0 +1,37 @@
+[package]
+name = "midas-window"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Midas as an app: a native window around the page that the midas program serves."
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+open = "5"
+tauri = { version = "2", features = ["macos-private-api"] }
+tauri-plugin-window-state = "2"
+
+# The same rules as in backend/Cargo.toml.
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+redundant_clone = "deny"
+string_slice = "deny"
+todo = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
