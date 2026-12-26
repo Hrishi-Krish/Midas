@@ -42,7 +42,17 @@ This project is indexed by GitNexus as **Midas** (1383 symbols, 3486 relationshi
 
 <!-- gitnexus:end -->
 
+## Branches
+
+Before working on a feature, always check the current branch (`git status -sb`, `git branch`). Every new feature is done on an appropriate branch, never directly on `dev` or `main`:
+
+- If an earlier branch is for the same piece of work, continue on it. Otherwise create a new one from `dev`, such as `feature/<short-name>`.
+- Before the first change, bring that branch up to date with the latest `dev`. If `dev` exists on the remote, fetch it and update the local `dev` first.
+- If there are uncommitted changes that you did not make, or the update gives conflicts you cannot settle safely, stop and ask the user. Do not discard or stash their work.
+
 ## Rust (everything in `backend/`)
+
+Always follow the Rust best practices and guidelines.
 
 Before writing, changing or reviewing any `.rs` file or `Cargo.toml` in `backend/`, load the `rust-best-practices` skill (`.claude/skills/rust-best-practices/SKILL.md`) and follow it. Put this rule in the prompt of every subagent that touches the backend.
 
