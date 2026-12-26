@@ -125,7 +125,13 @@ impl Runner {
             ("draft", Some(f)) => return Ok(self.draft(c, f, &d["repos"])),
             ("alerts", _) => c.s.alerts = truthy(d.get("on")),
             ("auto", _) => c.s.auto = truthy(d.get("on")),
-            ("revise", Some(f)) if !text.is_empty() => c.revise(f, &text),
+            ("revise", Some(f)) if !text.is_empty() => {
+                if c.f(f).git.busy {
+                    // a push may be merging in its folder
+                    return Ok(Some("It is being pushed. Wait a moment.".into()));
+                }
+                c.revise(f, &text);
+            }
             ("next", Some(f)) => return Ok(c.organise("queue", f, &json!({"after": ""}))),
             (
                 "start" | "queue" | "backlog" | "hold" | "delete" | "restore" | "approve"
