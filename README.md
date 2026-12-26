@@ -24,6 +24,14 @@ It opens as its own window (Chrome, Chromium, Brave or Edge; otherwise a tab in 
 - `midas app --install --project <folder>` adds it to your apps for that project: the app menu on Linux, `~/Applications` on macOS, the Start menu on Windows.
 - *Stop building* ends the agents and keeps the page open. *Close Midas completely* is at the bottom of the Services tab.
 
+**As a Mac app.** On macOS, Midas can also be an app of its own, without a browser. Building it needs Node (for `npx`) as well as Rust:
+
+```bash
+desktop/build.sh
+```
+
+That makes `desktop/target/release/bundle/macos/Midas.app`, with the `midas` program inside; move it to your Applications folder. It opens the project named in `config.json`, or goes back to it if it is already running. Closing the window leaves the program running here too. The app is signed for this Mac only, so macOS will warn about it on another one.
+
 **Which project?** The one named with `--project <folder>`, or else the one whose folder you are in, or else `project` in `config.json`.
 
 **Which system?** macOS, Linux and Windows. The tests have run on macOS only; on Linux and Windows the program has been compiled and checked by the compiler, but not yet run.
@@ -140,12 +148,15 @@ An example with two repositories in one folder:
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
+**Appearance**, at the bottom of the sidebar (or ⌘, on macOS, Ctrl+, elsewhere), has five themes, each light and dark: Midas, Graphite, Verdigris, Aubergine and High contrast. It follows the system's light or dark setting unless you pick one, and has a compact spacing. The choice is kept in the window, not in the project.
+
 **Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 
 ## Built with
 
 - **Backend**: one Rust program in `backend/`. It is the loop, the local web server, the window and the guard.
 - **UI**: one file, `ui/index.html`, in plain HTML, CSS and JavaScript. No framework and no build step.
+- **Mac app**: a small [Tauri](https://tauri.app) window in `desktop/` around the same page. It is a crate of its own, so the backend does not depend on it.
 - **Agents**: the Claude Code command line (`claude -p`), Opus for deciding and Sonnet for building. Their instructions are in `backend/prompts/`.
 
 | Folder or file | Does |
@@ -162,6 +173,7 @@ An example with two repositories in one folder:
 | `backend/src/saving.rs` | commit, undo and push |
 | `backend/src/services.rs`, `accounts.rs` | your own services; test accounts |
 | `backend/src/guard.rs` | blocks what agents must not do |
+| `desktop/` | the Mac app: its window, menu and start page |
 | `backend/prompts/` | the agents' instructions |
 | `backend/tests/` | the tests, with a stand-in for Claude |
 | `projects/` | project files kept outside their projects |
