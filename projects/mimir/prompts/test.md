@@ -1,0 +1,3 @@
+- The API's routes are under `/api/v1`. The database is a private copy (`DATABASE_URL` in `mimir-backend/.env`). Look up existing test accounts there. `test_cases.md` already holds a template; use it.
+- Older videos, images and documents point to files that were not copied, so they show as missing: that is not a bug in this feature.
+- Voice, email, HR and LMS access are switched off; mark those cases "manual".

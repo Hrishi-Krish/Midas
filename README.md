@@ -1,30 +1,102 @@
 # Midas
 
-The Mimir developer menu, formerly Mimir-Dev-Menu. A project of its own that works on the Mimir folder named in `config.json`.
+Midas builds a project's tasks one at a time with Claude agents. It plans, builds, checks and tests each task in a copy of its own, and asks you where a decision is yours.
 
-Builds the features in `docs/mimir-v2-requirements.md` one at a time and keeps going until nothing is left to build.
+It works on any project that is a git repository, or a folder that holds several. It knows nothing about yours in advance: it looks at what is there, and you can tell it more in one file.
 
 ## Start
 
-Open **Midas** from the app menu. It opens as its own window, and no agent runs until you press *Start building*. Closing the window leaves the program running; open the app again to get back to it.
+You need [git](https://git-scm.com) and [Claude Code](https://claude.com/claude-code), signed in. To build Midas once, and again after each update, you need [Rust](https://rustup.rs) 1.89 or later:
 
-- *Stop building* ends the agents and keeps the menu open. *Close Midas completely* is at the bottom of the Services tab.
-- To put it in the app menu again: `python3 app.py --install`. To remove it, delete `~/.local/share/applications/midas.desktop`.
-- From a terminal, `python3 run.py` starts building straight away and opens the page in your browser. Ctrl+C ends it.
+```bash
+cargo build --release --manifest-path backend/Cargo.toml
+```
 
-## What happens for each feature
+The program is `backend/target/release/midas`. It is one file with everything in it, so you can copy it anywhere on your computer. Then, in your project's folder:
+
+```bash
+midas
+```
+
+It opens as its own window (Chrome, Chromium, Brave or Edge; otherwise a tab in your browser), and no agent runs until you press *Start building*. Closing the window leaves the program running; start it again to get back to it.
+
+- `midas run` starts building straight away. `midas --help` lists the rest.
+- `midas app --install --project <folder>` adds it to your apps for that project: the app menu on Linux, `~/Applications` on macOS, the Start menu on Windows.
+- *Stop building* ends the agents and keeps the page open. *Close Midas completely* is at the bottom of the Services tab.
+
+**Which project?** The one named with `--project <folder>`, or else the one whose folder you are in, or else `project` in `config.json`.
+
+**Which system?** macOS, Linux and Windows. The tests have run on macOS only; on Linux and Windows the program has been compiled and checked by the compiler, but not yet run.
+
+## Plug in a project
+
+Without any set-up, Midas finds the repositories, the branch that new work starts from, and the usual checks for Node, Python, Rust, Go, Flutter, Maven and Gradle projects. You add tasks on the page.
+
+To change or add to that, run this in the project. It writes what was found to `midas.json`:
+
+```bash
+midas init
+```
+
+An example with two repositories in one folder:
+
+```json
+{
+  "name": "Shop",
+  "base": "origin/main",
+  "requirements": "docs/requirements.md",
+  "repos": [
+    {"key": "shop-api", "id": "API", "name": "Api", "copy": [".venv"],
+     "checks": [{"name": "pytest", "run": ".venv/bin/python -m pytest -q", "pick": "^FAILED "}]},
+    {"key": "shop-web", "id": "WEB", "name": "Web", "copy": ["node_modules"],
+     "checks": [{"name": "lint", "run": "npm run lint"}]}
+  ],
+  "prepare": ["createdb shop_{task}"],
+  "remove": ["dropdb shop_{task}"],
+  "env": {"DATABASE_URL": "postgresql://localhost/shop_{task}"},
+  "services": [
+    {"id": "api", "name": "Api", "repo": "shop-api", "port": 8000, "ready": "/health",
+     "run": ".venv/bin/python -m uvicorn main:app --port {port:api}"},
+    {"id": "web", "name": "Web", "repo": "shop-web", "port": 3000,
+     "run": "npm run dev -- --port {port:web}"}
+  ]
+}
+```
+
+| Field | Says |
+|---|---|
+| `base` | the branch that new work starts from; a repo can have its own |
+| `requirements` | a Markdown list to build from. Headings are the tiers (`## Must have`), and each item starts like `- **SHOP-12 Title** text` |
+| `repos` | `key` is the folder (`path` if it differs, `"."` for the project itself), `id` the capital letters of its agents, `copy` what git ignores and a copy needs |
+| `checks` | `run` in the repo's folder. `pick` is a pattern for the lines worth showing, `when` runs it only if that file changed, `first` runs it before the others |
+| `prepare`, `remove`, `before_services` | commands for a new copy, before an unused copy is removed, and before its services start |
+| `env` | variables for a task's copy. Your own checkout never gets them |
+| `services` | what *Services*, *Try it* and the test step start. `ready` is the address that answers once it is up |
+| `open` | the service whose page is opened; without it, the last one with a port |
+| `needs`, `off_limits` | programs that must be installed; words that agents must not use in a command |
+| `actions` | buttons of your own beside the services (`id`, `name`, `run`, and `ask` for a confirmation) |
+| `accounts`, `sign_in` | commands that list test accounts and print the address that signs in as `MIDAS_EMAIL` |
+| `spent`, `work_item` | a command that prints what the project's own AI calls cost; one that makes the folder for a task's documents |
+
+- Commands can use `{root}` (your project), `{ws}` (the copy), `{profile}` (the folder of the project file), `{task}`, `{slot}` and `{port:<id>}`, or the same as variables: `MIDAS_ROOT`, `MIDAS_WS`, `MIDAS_PORT_API` and so on.
+- Services in a task's copy get ports of their own: 100 higher for testing, 102 higher for *Try it*.
+- A `prompts/` folder beside the project file adds to the agents' instructions: `rules.md` for all of them, `spec.md`, `plan.md`, `build.md`, `test.md` and the others for one step.
+- Commands run through `sh` on macOS and Linux and `cmd` on Windows. Midas runs what this file says, so read it first in a project you did not write.
+- `projects/mimir/` is a full example with a database per task, accounts and buttons. It lives outside its project, so `config.json` names it as `profile`.
+
+## What happens for each task
 
 | Step | Who |
 |---|---|
-| Order the queue (first run only) | Opus |
-| New branch, copy of both repos, copy of the database | program |
+| Order the queue (first run only, if there is a requirements list) | Opus |
+| New branch and copy of each repo, then the project's `prepare` commands | program |
 | Brainstorm: `brief.md`, `decisions.md`, and a short summary | Opus |
 | **Your OK** on the summary | you |
 | Plan: `plan.md` | Opus |
-| Build, backend and frontend in parallel | Sonnet |
-| Lint, tests, builds; failures go back to the builder (2 rounds) | program, no AI cost |
+| Build, repos in parallel | Sonnet |
+| The project's checks; failures go back to the builder (2 rounds) | program, no AI cost |
 | `test_cases.md`, then testing on a local build | Sonnet, $2 cap |
-| Report, then the next feature | program |
+| Report, then the next task | program |
 
 ## On the page
 
@@ -48,67 +120,69 @@ Open **Midas** from the app menu. It opens as its own window, and no agent runs 
 - **Queue** holds your picks. They are built first, in the order shown. Tick tasks in the list and press *Add to queue*, or drag cards on the board.
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
 - **User approved** means finished. The card shows the next step: *Commit*, *Push*, then *Mark merged*. Only the last one moves it to Merged, and tasks that wait for it can start then.
-- **Switch to this branch** runs your own services (ports 8001 and 3000) from that task's folder, with its own copy of the database. Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
-- **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the requirements file.
+- **Switch to this branch** runs your own services from that task's folder, Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
+- **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
-- *Try it* starts a finished build at http://localhost:3102. 
+- *Try it* starts a finished build on ports of its own, so it does not disturb yours.
 
 **Saving the work**, on a task's page under *Save the work*
-- **Commit**: *Review and commit* shows every changed file with its changes. Untick what should stay out. Each repo gets its own message; *Draft with AI* writes both from the ticked changes with a small model (`draft_model`, at most `draft_budget_usd`, $0.25, per draft; usually well under a cent). What you see is exactly what is committed. If files change while the window is open, it asks you to look again.
+- **Commit**: *Review and commit* shows every changed file with its changes. Untick what should stay out. Each repo gets its own message; *Draft with AI* writes them from the ticked changes with a small model (`draft_model`, at most `draft_budget_usd`, $0.25, per draft; usually well under a cent). What you see is exactly what is committed. If files change while the window is open, it asks you to look again.
 - A commit stays on this computer. *Undo* takes back the last one made in Midas as long as it is not pushed; the changes and the message are kept. Tasks that are built, approved, paused or failed can be committed; not while agents work on them.
-- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. It goes to the task's own branch, never forces, and opens no merge request.
-- **Merge** happens on GitLab. After a push the card links to GitLab's page for a new merge request. Press *Mark merged* once it is in development.
+- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. It goes to the task's own branch, never forces, and opens no merge or pull request.
+- **Merge** happens on your git server. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged.
 - `.env` files, keys, `CLAUDE.md`, `AGENTS.md`, `.gitignore`, `.claude/` and `graphify-out/` are always left out.
-- Commits you make in VS Code or a terminal show up here too.
+- Commits you make in an editor or a terminal show up here too.
 
 **Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
 
 **Services**
-- The **Start** button at the top has *Start all*, *Restart all*, *Upgrade Alembic head* and *Stop all*. The tab adds each service on its own, the backend only, and the logs.
-- It uses `mimir.sh`, so the terminal menu and this page always agree about your own checkout. While you are switched to a task's branch, `./mimir.sh` in a terminal still shows your checkout.
+- *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
-**Help**
-
-- The test accounts of the copy of Mimir that is running, each with a *Sign in* button that opens your browser signed in. No password is needed. Beside each account is a console command that does the same on Mimir's login page (F12, Console), with a copy button. Microsoft sign-in does not work in a task's copy.
-- It uses the backend's sign-in by email alone (`POST /auth/login`). Once that is removed for release, this button stops working and test accounts need another way in.
-- Accounts are read from that copy's database: made-up addresses (`example.com`, `.local`, `.test`) and `admin@…`. Real colleagues are left out, and Midas refuses to sign in as them.
+**Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 
 ## Built with
 
-- **Program**: Python 3 using only its standard library, so there is nothing to install. `run.py` is the loop and the local web server.
-- **Page**: one file, `ui.html`, in plain HTML, CSS and JavaScript. No framework and no build step. `app.py` opens it in Chrome as a window of its own.
-- **Agents**: the Claude Code command line (`claude -p`), Opus for deciding and Sonnet for building. Their instructions are in `prompts/`.
-- **Tools it calls**: git worktrees (one folder per task), PostgreSQL and Redis (a database copy per task), Mimir's own `mimir.sh`, and Node for Mimir's frontend and `browser.mjs`.
+- **Backend**: one Rust program in `backend/`. It is the loop, the local web server, the window and the guard.
+- **UI**: one file, `ui/index.html`, in plain HTML, CSS and JavaScript. No framework and no build step.
+- **Agents**: the Claude Code command line (`claude -p`), Opus for deciding and Sonnet for building. Their instructions are in `backend/prompts/`.
 
-| File | Does |
+| Folder or file | Does |
 |---|---|
-| `run.py` | the loop, the tasks, the web server |
-| `envs.py` | a task's folder, branch, database and test services |
-| `panel.py`, `usage.py` | what the page shows; costs and findings |
-| `saving.py` | commit, undo and push |
-| `services.py`, `accounts.py` | your own services; test accounts |
-| `guard.py` | blocks what agents must not do |
-
-## Folders
-
-- `mimir` in `config.json` is the project Midas works on. `data` holds `state.json`, `REPORT.md`, `queue/` and `features/`. Do not move `features/`: git remembers where each task's folder is.
-- Only one Midas can run on the same `data` folder.
+| `ui/` | the page (`index.html`) and the icons |
+| `backend/src/main.rs`, `app.rs` | the `midas` command; the window |
+| `backend/src/project.rs` | what a project is: its file, or what is found out about it |
+| `backend/src/os.rs` | everything that differs between macOS, Linux and Windows |
+| `backend/src/runner/` | the loop, the tasks and what you can do with them |
+| `backend/src/server.rs` | the web server between the page and the runner |
+| `backend/src/envs.rs`, `workspace.rs` | a task's folder, branch, checks and test services |
+| `backend/src/state.rs` | what is kept in `state.json`, also from earlier versions |
+| `backend/src/panel.rs`, `usage.rs` | what the page shows; costs and findings |
+| `backend/src/saving.rs` | commit, undo and push |
+| `backend/src/services.rs`, `accounts.rs` | your own services; test accounts |
+| `backend/src/guard.rs` | blocks what agents must not do |
+| `backend/prompts/` | the agents' instructions |
+| `backend/tests/` | the tests, with a stand-in for Claude |
+| `projects/` | project files kept outside their projects |
 
 ## Where things are
 
+Each project has a folder of its own for Midas: `~/Library/Application Support/Midas/projects/` on macOS, `~/.local/share/midas/projects/` on Linux, `%LOCALAPPDATA%\Midas\projects\` on Windows. `data` in `config.json` puts it elsewhere for the project named there.
+
 - `REPORT.md`: what was built, what was decided without you, what needs you.
-- `features/<ID>/`: the code, on branch `feat/mv2-...`. Your own checkouts and database are not touched.
-- `.mimir/work/<date>-mv2-.../`: documents, test cases and agent logs.
-- `config.json`: models, reply time, budgets, tiers. Changes apply at the next start.
+- `features/<ID>/`: the code, on its own `feat/...` branch. Your own checkouts are not touched. Do not move this folder: git remembers where each copy is.
+- `work/`: documents, test cases and agent logs, unless the project has a `work_item` command.
+- `config.json`, in Midas's own folder: models, reply time, budgets, tiers. Without that file the built-in settings are used. Changes apply at the next start.
+
+Only one Midas can run per project. Several projects can run at the same time; the second gets another port.
 
 ## Good to know
 
-- Agents leave their work uncommitted; you commit it. A feature that needs an unmerged one waits for you to merge it. Set `local_commits` to `true` to let the program commit on its own branches and build on top of them. It never pushes by itself.
+- Agents leave their work uncommitted; you commit it. A task that needs an unmerged one waits for you to merge it. Set `local_commits` to `true` to let the program commit on its own branches and build on top of them. It never pushes by itself.
+- Your `.env` files are not copied, and agents may not read them. Give a copy what it needs with `env` or `prepare`.
 - When Claude usage reaches 90% of a limit, it waits for the reset and then carries on.
-- Test builds cannot send email or reach HR, Moodle, Azure or the voice services. Mark those cases off yourself.
-- The $2 testing cap covers a feature in total, including later change rounds. Older videos and files do not play in test builds; they are not copied.
-- Two features built separately may both add a database migration. Whoever merges second re-points theirs.
+- Building pauses when less than `min_free_disk_gb` is free.
+- The $2 testing cap covers a task in total, including later change rounds.
 - `max_features_per_run` limits what the program picks from the backlog. Tasks you queue or start yourself are not counted.
-- Test the program itself, free: `sh tests/run.sh`
+- Test the program itself, free: `cargo test --manifest-path backend/Cargo.toml`

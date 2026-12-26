@@ -1,0 +1,2 @@
+- Read "Conflicts in the source to confirm" in the requirements too, and `{root}/.mimir/decision-register.md` and `{root}/.mimir/work/*/state.md`.
+- Known: MV2-072 is being built by the user on `feat/assign-by-prompt`.

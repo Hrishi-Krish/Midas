@@ -1,0 +1,604 @@
+//! What Midas remembers between runs: state.json. Fields this version does not know are kept.
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::config::Config;
+use crate::project::Project;
+use crate::re;
+use crate::util::parse_clock;
+
+pub type Texts = IndexMap<String, String>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct State {
+    pub features: IndexMap<String, Feature>,
+    pub order: Vec<String>,
+    pub questions: Vec<Question>,
+    pub paused: Option<String>,
+    pub events: Vec<String>,
+    /// What already failed on development, by the commits it was checked at.
+    pub baseline: IndexMap<String, IndexMap<String, Vec<String>>>,
+    pub limit: Limit,
+    /// Carry on with the backlog when the queue is empty.
+    #[serde(default = "yes")]
+    pub auto: bool,
+    #[serde(default = "yes")]
+    pub alerts: bool,
+    /// The task the user's own services run from.
+    #[serde(default)]
+    pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<Feature>,
+    /// The project these tasks belong to. Not kept here; its own file says what it is.
+    #[serde(skip)]
+    pub project: Arc<Project>,
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Limit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<IndexMap<String, Option<f64>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_until: Option<f64>,
+}
+
+impl Limit {
+    pub fn until(&self) -> f64 {
+        self.until.unwrap_or(0.0)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Feature {
+    pub id: String,
+    pub title: String,
+    pub tier: String,
+    pub line: String,
+    pub slug: String,
+    pub status: String,
+    pub stage: String,
+    pub depends_on: Vec<String>,
+    pub note: String,
+    pub round: usize,
+    pub feedback: Vec<String>,
+    /// The result file of every finished step, as the agent wrote it.
+    pub steps: IndexMap<String, Value>,
+    pub pending: IndexMap<String, Pending>,
+    pub agents: IndexMap<String, Agent>,
+    pub decisions: Vec<String>,
+    pub app_spend: f64,
+    pub spent: f64,
+    pub test_spent: f64,
+    pub work: Option<String>,
+    pub env: Option<Env>,
+    pub result: Option<Value>,
+    pub queued: bool,
+    pub seen: String,
+    pub since: Option<f64>,
+    /// Steps to wait after.
+    pub stops: Vec<String>,
+    /// Waits already OK'd.
+    pub passed: Vec<String>,
+    pub gate: Option<Gate>,
+    /// What the user adds between steps.
+    pub inputs: Vec<Input>,
+    pub mail: IndexMap<String, Vec<String>>,
+    pub skips: Vec<String>,
+    pub trail: Vec<Trail>,
+    pub asks: Vec<Ask>,
+    pub git: Git,
+    /// Steps the user did, by "round-step".
+    pub marked: IndexMap<String, Mark>,
+    /// Where the task stands since it was last moved by hand.
+    pub from: Option<From>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_key: Option<String>,
+    #[serde(default)]
+    pub next_round: bool,
+    /// Why it is being stopped right now: hold, delete or skip.
+    #[serde(
+        default,
+        deserialize_with = "text_or_nothing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub skip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub now: bool,
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+fn text_or_nothing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(d)?
+        .as_str()
+        .filter(|x| !x.is_empty())
+        .map(String::from))
+}
+/// Tells "not there" from null.
+fn there<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Env {
+    pub ws: String,
+    pub branch: String,
+    /// What each repo's branch began from, such as `origin/main`.
+    #[serde(default)]
+    pub from: Texts,
+    /// Where each repo stands now, and where the task began. They move apart once something is committed.
+    #[serde(default)]
+    pub bases: Texts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Texts>,
+}
+
+impl Env {
+    pub fn repo(&self, repo: &str) -> PathBuf {
+        PathBuf::from(&self.ws).join(repo)
+    }
+    pub fn start(&self, repo: &str) -> String {
+        self.start
+            .as_ref()
+            .unwrap_or(&self.bases)
+            .get(repo)
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// The branch this work is meant for.
+    pub fn target(&self, repo: &str) -> &str {
+        self.from.get(repo).map_or("origin/HEAD", |x| x)
+    }
+    pub fn exists(&self) -> bool {
+        PathBuf::from(&self.ws).exists()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pending {
+    pub msg: String,
+    pub sent: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Agent {
+    pub model: String,
+    pub session: Option<String>,
+    pub new_session: String,
+    pub cost: f64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Gate {
+    pub key: String,
+    pub step: String,
+    pub since: f64,
+    pub answer: Option<String>,
+    pub text: String,
+    pub n: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Input {
+    pub id: String,
+    pub before: String,
+    pub text: String,
+    pub at: f64,
+    pub to: Vec<String>,
+    pub round: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Trail {
+    pub step: String,
+    pub text: String,
+    pub at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
+    /// Time spent held up is not the step's own time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_to: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bad: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Ask {
+    pub id: String,
+    pub agent: String,
+    pub who: String,
+    pub q: String,
+    pub a: String,
+    pub at: f64,
+    pub round: usize,
+    pub src: Option<String>,
+    pub session: Option<String>,
+    pub state: String,
+    pub error: String,
+    pub cost: f64,
+    pub total: f64,
+    pub ms: i64,
+    pub seen: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Git {
+    pub busy: bool,
+    pub error: Texts,
+    pub links: Texts,
+    /// Commits made from the page.
+    pub mine: Vec<String>,
+    /// Texts of undone ones.
+    pub msg: Texts,
+    pub draft: Option<Draft>,
+    pub sum: Option<Tally>,
+    pub at: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Draft {
+    pub state: String,
+    pub text: Texts,
+    pub error: String,
+    pub cost: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tally {
+    pub left: usize,
+    pub local: usize,
+    pub pushed: usize,
+    #[serde(default)]
+    pub links: Texts,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Mark {
+    pub at: f64,
+    pub text: String,
+    pub passed: bool,
+    /// The step's result before it was marked, if marking changed it.
+    #[serde(
+        default,
+        deserialize_with = "there",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub old: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Before>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Before {
+    pub was: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct From {
+    pub step: String,
+    pub at: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Question {
+    pub id: String,
+    pub feature: String,
+    pub agent: String,
+    pub question: String,
+    pub why: String,
+    pub options: Vec<Value>,
+    pub recommended: String,
+    pub on_timeout: String,
+    pub deadline: f64,
+    pub answer: Option<String>,
+    pub state: String,
+}
+
+impl Feature {
+    pub fn new(id: &str, title: &str, tier: &str, line: &str, stops: &[String]) -> Feature {
+        Feature {
+            id: id.into(),
+            title: title.into(),
+            tier: tier.into(),
+            line: line.into(),
+            slug: slugify(id, title),
+            status: "ready".into(),
+            seen: "ready".into(),
+            since: Some(crate::util::now()),
+            stops: stops.to_vec(),
+            stage: String::new(),
+            depends_on: vec![],
+            note: String::new(),
+            round: 0,
+            feedback: vec![],
+            steps: IndexMap::new(),
+            pending: IndexMap::new(),
+            agents: IndexMap::new(),
+            decisions: vec![],
+            app_spend: 0.0,
+            spent: 0.0,
+            test_spent: 0.0,
+            work: None,
+            env: None,
+            result: None,
+            queued: false,
+            passed: vec![],
+            gate: None,
+            inputs: vec![],
+            mail: IndexMap::new(),
+            skips: vec![],
+            trail: vec![],
+            asks: vec![],
+            git: Git::default(),
+            marked: IndexMap::new(),
+            from: None,
+            base: None,
+            baseline_key: None,
+            next_round: false,
+            skip: None,
+            was: None,
+            before: None,
+            now: false,
+            other: Map::new(),
+        }
+    }
+    pub fn is(&self, statuses: &[&str]) -> bool {
+        statuses.contains(&self.status.as_str())
+    }
+    /// The wait that has no answer yet.
+    pub fn waiting(&self) -> Option<&Gate> {
+        self.gate.as_ref().filter(|g| g.answer.is_none())
+    }
+    pub fn here(&self) -> bool {
+        self.env.as_ref().is_some_and(Env::exists)
+    }
+    pub fn work(&self) -> PathBuf {
+        PathBuf::from(
+            self.work
+                .as_deref()
+                .filter(|x| !x.is_empty())
+                .unwrap_or("/nonexistent"),
+        )
+    }
+    pub fn mark(&self, step: &str) -> Option<&Mark> {
+        self.marked.get(&format!("{}-{step}", self.round))
+    }
+    pub fn plan(&self, round: usize) -> Option<&Value> {
+        self.steps.get(&format!("plan-{round}"))
+    }
+    /// All it has cost so far.
+    pub fn cost(&self) -> f64 {
+        self.agents.values().map(|a| a.cost).sum::<f64>() + self.app_spend + self.spent
+    }
+    /// What its present testers have cost.
+    pub fn tester_cost(&self) -> f64 {
+        self.agents
+            .iter()
+            .filter(|(n, _)| n.starts_with("tester"))
+            .map(|(_, a)| a.cost)
+            .sum()
+    }
+}
+
+impl State {
+    pub fn empty() -> State {
+        State {
+            features: IndexMap::new(),
+            order: vec![],
+            questions: vec![],
+            paused: None,
+            events: vec![],
+            baseline: IndexMap::new(),
+            limit: Limit::default(),
+            auto: true,
+            alerts: true,
+            active: None,
+            triage: None,
+            project: Arc::default(),
+            other: Map::new(),
+        }
+    }
+
+    pub fn read(raw: &str, cfg: &Config) -> Result<State, String> {
+        let mut v: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        bring_up_to_date(&mut v, cfg);
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+}
+
+/// "MV2-001", "Reports: monthly (new)" gives "mv2-001-reports".
+pub fn slugify(id: &str, title: &str) -> String {
+    let title = re!(r"\(.*?\)")
+        .replace_all(title.split(':').next().unwrap_or(""), "")
+        .to_lowercase();
+    let title = re!(r"[^a-z0-9]+").replace_all(&title, "-").into_owned();
+    let words: Vec<&str> = title.trim_matches('-').split('-').take(5).collect();
+    format!("{}-{}", id.to_lowercase(), words.join("-"))
+        .trim_matches('-')
+        .to_string()
+}
+
+/// Which step a stage belongs to.
+pub fn stage_step(text: &str) -> &'static str {
+    let steps: [(&regex::Regex, &str); 10] = [
+        (re!(r"^setting up"), "setup"),
+        (re!(r"^waiting for your OK"), "you"),
+        (re!(r"^(re)?(working the )?brainstorm"), "brainstorm"),
+        (re!(r"^(changing the )?plan"), "plan"),
+        (re!(r"^checking the untouched"), "baseline"),
+        (re!(r"^(building|adding your input)"), "build"),
+        (re!(r"^(testing|fixing \d+ failed test)"), "test"),
+        (re!(r"^running lint"), "checks"),
+        (re!(r"^fixing"), "fix"),
+        (re!(r"^ordering"), "triage"),
+    ];
+    steps
+        .iter()
+        .find(|(r, _)| r.is_match(text))
+        .map_or("other", |x| x.1)
+}
+
+/// State written by an earlier version gets the fields it lacks.
+fn bring_up_to_date(s: &mut Value, cfg: &Config) {
+    let extra = json!({"stops": cfg.stops, "passed": [], "gate": null, "inputs": [], "mail": {}, "skips": [], "trail": [], "asks": [], "marked": {}, "from": null,
+        "git": {"busy": false, "error": {}, "links": {}, "mine": [], "msg": {}, "draft": null, "sum": null, "at": null}});
+    let Value::Object(extra) = &extra else {
+        unreachable!("an object is written above, not {extra}")
+    };
+    let events: Vec<String> = s["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(String::from))
+        .collect();
+    if let Some(all) = s["features"].as_object_mut() {
+        for f in all.values_mut().filter_map(Value::as_object_mut) {
+            if !f.contains_key("queued") {
+                let mark = format!("  {}", f["id"].as_str().unwrap_or(""));
+                let last = events
+                    .iter()
+                    .rev()
+                    .find(|e| e.contains(&mark))
+                    .and_then(|e| parse_clock(e.get(..16)?));
+                f.insert("queued".into(), json!(false));
+                f.insert("seen".into(), f["status"].clone());
+                f.insert("since".into(), json!(last));
+            }
+            if !f.contains_key("stops") {
+                upgrade(f, extra, &events);
+            }
+            fill_in(f, extra);
+            if let Some(env) = f.get_mut("env").and_then(Value::as_object_mut)
+                && !env.contains_key("start")
+            {
+                env.insert(
+                    "start".into(),
+                    env.get("bases").cloned().unwrap_or_default(),
+                );
+            }
+            // An earlier version opened merge requests itself.
+            if let Some(mr) = f.remove("mr").filter(|x| !x.is_null()) {
+                let open = mr["repos"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, x)| {
+                        x["open"] == true && x["url"].as_str().is_some_and(|u| !u.is_empty())
+                    });
+                f["git"]["links"] =
+                    Value::Object(open.map(|(r, x)| (r.clone(), x["url"].clone())).collect());
+            }
+        }
+    }
+    if let Some(t) = s.get_mut("triage").and_then(Value::as_object_mut) {
+        t.remove("mr");
+        fill_in(t, extra);
+        for (k, v) in [
+            ("queued", json!(false)),
+            ("seen", json!("ready")),
+            ("since", Value::Null),
+        ] {
+            t.entry(k).or_insert(v);
+        }
+    }
+}
+
+fn fill_in(f: &mut Map<String, Value>, extra: &Map<String, Value>) {
+    for (k, v) in extra {
+        f.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+}
+
+/// Give a task from an earlier version the new fields, without asking about work it has already moved past.
+fn upgrade(f: &mut Map<String, Value>, extra: &Map<String, Value>, events: &[String]) {
+    f.extend(extra.clone());
+    if f["steps"].get("spec").is_some()
+        && (f["round"] != 0
+            || f["steps"].get("plan-0").is_some()
+            || f["pending"].get("plan-0").is_some())
+    {
+        f["passed"] = json!(["0-brainstorm"]);
+    }
+    if f["status"] == "approved" && f.get("merged").is_some_and(|x| x == true) {
+        f["status"] = json!("merged"); // approving used to come after merging
+        f["seen"] = json!("merged");
+    }
+    let id = f["id"].as_str().unwrap_or("").to_string();
+    let rows: Vec<(f64, &str)> = events
+        .iter()
+        .filter_map(|e| Some((parse_clock(e.get(..16)?)?, e.get(18..)?)))
+        .collect();
+    let mut trail = vec![];
+    for (i, (at, text)) in rows.iter().enumerate() {
+        // how long past steps took, to the minute
+        let Some(stage) = text.strip_prefix(&format!("{id}: ")) else {
+            continue;
+        };
+        let step = stage_step(stage);
+        let end = rows[i + 1..]
+            .iter()
+            .find(|(_, x)| {
+                [id.as_str(), "Program", "Building stopped", "Stopped"]
+                    .iter()
+                    .any(|p| x.starts_with(p))
+            })
+            .map_or(*at, |x| x.0);
+        if step != "other" && end > *at {
+            trail.push(json!({"step": step, "text": stage, "at": at, "end": end}));
+        }
+    }
+    f["trail"] = json!(trail);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_branches() {
+        assert_eq!(slugify("MV2-001", "One thing: more"), "mv2-001-one-thing");
+        assert_eq!(
+            slugify("ADD-002", "A (big) list, of many small new words"),
+            "add-002-a-list-of-many-small"
+        );
+    }
+
+    #[test]
+    fn stages_belong_to_steps() {
+        for (text, step) in [
+            ("brainstorm (Opus)", "brainstorm"),
+            ("reworking the brainstorm (Opus)", "brainstorm"),
+            ("changing the plan (Opus)", "plan"),
+            ("fixing 2 failed test case(s)", "test"),
+            ("fixing: backend: ruff", "fix"),
+            ("adding your input: BE-1", "build"),
+            ("built. Ready for your review.", "other"),
+            ("waiting for your OK after the plan", "you"),
+        ] {
+            assert_eq!(stage_step(text), step, "{text}");
+        }
+    }
+}

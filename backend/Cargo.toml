@@ -1,0 +1,71 @@
+[package]
+name = "midas"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Midas: builds a project's tasks one at a time with Claude agents, and serves the page to steer them."
+publish = false
+default-run = "midas"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.3"
+indexmap = { version = "2", features = ["serde"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tiny_http = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+ureq = { version = "3", default-features = false }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
+[[bin]]
+name = "midas"
+path = "src/main.rs"
+
+# Stands in for the claude CLI in the tests. Not part of Midas.
+[[bin]]
+name = "fake-claude"
+path = "tests/fake/claude.rs"
+test = false
+
+# The rules of .claude/skills/rust-best-practices that a compiler can check.
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+redundant_clone = "deny"
+string_slice = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+# Left out of pedantic:
+cast_precision_loss = "allow" # counts and sizes here stay far below 2^52
+missing_errors_doc = "allow" # every error is a text for the user; there are no kinds to list
+must_use_candidate = "allow" # it asks for the attribute on every getter
+too_many_lines = "allow" # a step of the loop reads best from top to bottom
+
+[profile.dev]
+debug = "line-tables-only"

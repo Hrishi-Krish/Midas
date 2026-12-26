@@ -1,0 +1,6 @@
+- The user's standing repo rules are in `{root}/<repo>/CLAUDE.md` and AGENTS.md, and in `<repo>/.claude/*-rules.md` in the workspace.
+- No roleplay content in code either; it belongs in the database.
+- Any usage cap goes in `USAGE_LIMITS` (`app/services/usage_limits.py`) if that exists on this branch, so an admin can change it or turn it off. Keep new code ready for multi-tenancy.
+- Login without a password is deliberate while Mimir is in testing. Don't fix it, don't build on it.
+- Before building a named UI effect, write down what it means in plain words and make sure it does not slow the page.
+- Test services use a copied database and blocked email, HR and LMS access.

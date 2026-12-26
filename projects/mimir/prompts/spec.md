@@ -1,0 +1,3 @@
+- Read `~/.claude/skills/project-brainstorm/SKILL.md` and follow its steps 1 to 3 (context, grounding, thinking). The project digest belongs to `{root}`; pass that path to its status script. Read the digest as it is, even if it is marked stale: don't rewrite it. Skip people cost. Its short reply format does not apply here.
+- Check the requirement's "See also" items, the "Conflicts in the source to confirm" section, `{root}/.mimir/decision-register.md` and related work items in `{root}/.mimir/work/`.
+- You may use the `mimir-context-mapper` agent to explore a repo.

@@ -1,0 +1,488 @@
+//! Choosing what is built next, and the board's moves on a task. A move returns the reason if it is not possible.
+use serde_json::Value;
+
+use super::{Core, MARKS, STOPS, belongs, end_all, records};
+use crate::state::{Feature, From};
+use crate::util::{field, now, strings, truthy};
+
+/// None: done. Otherwise why it cannot be done, for the user.
+pub type Refused = Option<String>;
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it stands for a refusal wherever a move returns"
+)]
+fn no(why: impl Into<String>) -> Refused {
+    Some(why.into())
+}
+
+impl Core {
+    /// Nothing has to wait for this task (any more).
+    pub(super) fn landed(&self, fid: &str) -> bool {
+        self.s
+            .features
+            .get(fid)
+            .is_none_or(|f| f.is(&["merged", "already_done", "deleted"]))
+    }
+
+    /// Features that must land before this one, and are not usable yet.
+    pub fn unmet(&self, f: &Feature) -> Vec<String> {
+        let open: Vec<String> = f
+            .depends_on
+            .iter()
+            .filter(|d| !self.landed(d))
+            .cloned()
+            .collect();
+        if self.ctx.cfg().local_commits
+            && open.len() == 1
+            && self.s.features[&open[0]].is(&["built", "approved"])
+        {
+            return vec![]; // build on top of that branch
+        }
+        open
+    }
+
+    /// What was started comes first, then the user's queue, then (if allowed) the backlog in its own order.
+    pub(super) fn next_feature(&self, backlog: bool) -> Option<String> {
+        if let Some(f) = self.ordered().find(|f| f.status == "building") {
+            return Some(f.id.clone());
+        }
+        let full = self.full(); // don't pile up summaries nobody has read
+        let read = |f: &&Feature| {
+            !full
+                || f.now
+                || !f.stops.iter().any(|x| x == "brainstorm")
+                || f.passed.iter().any(|x| x == "0-brainstorm")
+                || f.gate.is_some()
+        };
+        let can: Vec<&Feature> = self
+            .ordered()
+            .filter(|f| f.status == "ready" && self.unmet(f).is_empty())
+            .filter(read)
+            .collect();
+        can.iter()
+            .find(|f| f.queued)
+            .or_else(|| can.first().filter(|_| backlog))
+            .map(|f| f.id.clone())
+    }
+
+    /// How many tasks are set aside until the user approves their summary.
+    pub(super) fn undecided(&self) -> usize {
+        self.s
+            .features
+            .values()
+            .filter(|f| f.status == "waiting" && f.waiting().is_some())
+            .count()
+    }
+    pub(super) fn full(&self) -> bool {
+        self.ctx
+            .cfg()
+            .max_waiting_approvals
+            .is_some_and(|n| n > 0 && self.undecided() >= n)
+    }
+
+    /// Stop the feature being built. `how` says what becomes of it: hold, delete or skip.
+    pub(super) fn halt(&mut self, fid: &str, how: &str) {
+        self.fm(fid).skip = Some(how.into());
+        if self.current.as_deref() != Some(fid) {
+            return self.halted(fid); // nothing is running yet: building is stopped, or has not got to it
+        }
+        let procs = self
+            .procs
+            .iter()
+            .filter(|(k, _)| k.0 == fid)
+            .map(|x| x.1.clone())
+            .chain(self.ctx.checks_running())
+            .collect();
+        self.wake.notify_all();
+        std::thread::spawn(move || end_all(procs));
+    }
+
+    pub(super) fn halted(&mut self, fid: &str) {
+        let f = self.fm(fid);
+        let (status, text) = match f.skip.take().as_deref() {
+            Some("hold") => ("paused", "paused by you. It continues from the same point"),
+            Some("delete") => ("deleted", "deleted by you"),
+            _ => ("skipped", "skipped"),
+        };
+        (f.queued, f.status, f.was) = (false, status.into(), Some("paused".into()));
+        self.event(&format!("{fid}: {text}"));
+    }
+
+    /// Move within the order: behind the task `after`, to the very front (""), or to the end (None).
+    pub(super) fn place(&mut self, fid: &str, after: Option<&str>) {
+        if after == Some(fid) {
+            return;
+        }
+        let o = &mut self.s.order;
+        o.retain(|x| x != fid);
+        let at = match after {
+            Some("") => 0,
+            Some(x) => o.iter().position(|y| y == x).map_or(o.len(), |i| i + 1),
+            None => o.len(),
+        };
+        o.insert(at, fid.into());
+    }
+
+    /// Put a task in the queue or the backlog.
+    fn put(&mut self, fid: &str, queue: bool, after: Option<&str>) -> Refused {
+        let f = self.f(fid);
+        let st = f.status.clone();
+        match st.as_str() {
+            "building" => return no(format!("{fid} is being built. Pause it first.")),
+            "built" | "merged" | "approved" => {
+                return no(format!(
+                    "{fid} is already built. Use 'Request a change' on its page to have it worked on again."
+                ));
+            }
+            "waiting" => {
+                return no(format!(
+                    "{fid} is waiting for your {}.",
+                    if f.gate.is_some() {
+                        "OK on its summary"
+                    } else {
+                        "answer to its question"
+                    }
+                ));
+            }
+            "skipped" | "failed" => self.fresh_agents(fid), // retry with new agents; finished steps are kept
+            _ => {}
+        }
+        let f = self.fm(fid);
+        // it said "already done" or "blocked": ask afresh
+        if f.steps
+            .get("spec")
+            .map(|s| field(s, "verdict"))
+            .is_some_and(|v| !v.is_empty() && v != "build")
+        {
+            f.steps.retain(|k, _| k.split('-').next() != Some("spec"));
+            f.passed.clear();
+            f.gate = None;
+        }
+        if st == "already_done" {
+            f.note = format!(
+                "{}\nUser: build this anyway; work out what is still missing.",
+                f.note
+            )
+            .trim()
+            .into();
+        }
+        let end = self.reply_by(); // its clock did not count while the task was on hold
+        self.open_questions(fid)
+            .for_each(|q| q.deadline = q.deadline.max(end));
+        if st != "ready" {
+            self.adopt(fid);
+        }
+        let f = self.fm(fid);
+        (f.status, f.skip, f.queued) = ("ready".into(), None, queue);
+        self.place(fid, if queue { after } else { after.or(Some("")) });
+        None
+    }
+
+    /// Build this one now. Whatever is being built is put on hold.
+    fn start(&mut self, fid: &str, force: bool) -> Refused {
+        let waits = self.unmet(self.f(fid));
+        if !waits.is_empty() && !force {
+            return no(format!("{fid} waits for {}.", waits.join(", ")));
+        }
+        if let Some(why) = self.put(fid, true, Some("")) {
+            return Some(why);
+        }
+        let f = self.fm(fid);
+        f.depends_on.retain(|d| !waits.contains(d));
+        f.now = true;
+        let others: Vec<String> = self
+            .s
+            .features
+            .values()
+            .filter(|f| f.status == "building")
+            .map(|f| f.id.clone())
+            .collect();
+        for x in &others {
+            self.halt(x, "hold");
+        }
+        self.s.paused = None;
+        self.event(&format!("{fid}: started by you"));
+        None
+    }
+
+    /// One of the board's moves on one task.
+    pub(super) fn organise(&mut self, kind: &str, fid: &str, d: &Value) -> Refused {
+        let st = self.f(fid).status.clone();
+        let text = field(d, "text").trim().to_string();
+        let step = field(d, "step");
+        match kind {
+            "start" => return self.start(fid, truthy(d.get("force"))),
+            "queue" | "backlog" => return self.put(fid, kind == "queue", d["after"].as_str()),
+            "redo" => return self.redo(fid, &step, &text),
+            "mark" => return self.mark(fid, &step, &text),
+            "unmark" => return self.unmark(fid, &step),
+            "hold" => match st.as_str() {
+                "building" => self.halt(fid, "hold"),
+                "ready" | "waiting" => {
+                    let f = self.fm(fid);
+                    (f.status, f.queued) = ("paused".into(), false);
+                }
+                _ => return no(format!("{fid} is not running or waiting to run.")),
+            },
+            "delete" if st == "building" => self.halt(fid, "delete"),
+            "delete" if st != "deleted" => {
+                let f = self.fm(fid);
+                (f.was, f.status, f.queued) = (Some(st), "deleted".into(), false);
+            }
+            "approve" => {
+                if !["built", "in_progress"].contains(&st.as_str()) {
+                    return no(if ["merged", "already_done"].contains(&st.as_str()) {
+                        format!("{fid} is already merged.")
+                    } else {
+                        format!("{fid} is not finished yet.")
+                    });
+                }
+                let f = self.fm(fid);
+                (f.before, f.status) = (Some(st), "approved".into());
+                self.event(&format!("{fid}: approved by you"));
+            }
+            "merged" => {
+                if st != "approved" {
+                    return no(if ["built", "in_progress"].contains(&st.as_str()) {
+                        format!("Approve {fid} first.")
+                    } else {
+                        format!("{fid} is not approved yet.")
+                    });
+                }
+                if self.f(fid).git.busy {
+                    return no(format!("{fid} is being pushed. Wait a moment."));
+                }
+                let f = self.fm(fid);
+                f.status = "merged".into();
+                f.git.error.clear();
+                self.event(&format!("{fid}: marked by you as merged to development"));
+                if let Some(env) = self
+                    .f(fid)
+                    .env
+                    .clone()
+                    .filter(|_| self.s.active.as_deref() != Some(fid))
+                {
+                    let ws = self.ws.clone();
+                    std::thread::spawn(move || ws.slim(&env));
+                }
+            }
+            "reopen" if ["approved", "merged"].contains(&st.as_str()) => {
+                let f = self.fm(fid);
+                if f.git.busy {
+                    return no(format!("{fid} is being pushed. Wait a moment."));
+                }
+                f.status = if st == "merged" {
+                    "approved".into()
+                } else {
+                    f.before.clone().unwrap_or_else(|| "built".into())
+                };
+                self.event(&format!("{fid}: reopened by you"));
+            }
+            // where to wait for the user, and what to leave out
+            "stops" => {
+                let f = self.fm(fid);
+                let pick = |key: &str, all: &[&str], old: &[String]| -> Vec<String> {
+                    let want = if d.get(key).is_some() {
+                        strings(d, key)
+                    } else {
+                        old.to_vec()
+                    };
+                    all.iter()
+                        .filter(|x| want.iter().any(|y| y == *x))
+                        .map(std::string::ToString::to_string)
+                        .collect()
+                };
+                f.stops = pick("stops", &STOPS, &f.stops);
+                f.skips = pick("skips", &["checks", "test"], &f.skips);
+            }
+            "input" => {
+                let before = field(d, "before");
+                if text.is_empty() || !MARKS.contains(&before.as_str()) {
+                    return no("Type something first.");
+                }
+                self.add_input(fid, &before, &text);
+                self.event(&format!("{fid}: you added input before the {before} step"));
+            }
+            "uninput" => {
+                let id = field(d, "id");
+                self.fm(fid)
+                    .inputs
+                    .retain(|x| x.id != id || !x.to.is_empty());
+            }
+            "restore" if st == "deleted" => {
+                let f = self.fm(fid);
+                f.status = f.was.clone().unwrap_or_else(|| "ready".into());
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub(super) fn add(&mut self, d: &Value) -> Refused {
+        let line = |k: &str| {
+            field(d, k)
+                .replace('*', if k == "title" { "" } else { "*" })
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (title, text) = (
+            crate::util::head(&line("title"), 140).to_string(),
+            line("text"),
+        );
+        if title.is_empty() {
+            return no("Give the task a title.");
+        }
+        let n = 1 + self
+            .s
+            .features
+            .keys()
+            .filter_map(|i| i.strip_prefix("ADD-")?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0);
+        let (tier, stops) = {
+            let cfg = self.ctx.cfg();
+            (
+                Some(field(d, "tier"))
+                    .filter(|t| cfg.tiers.contains(t))
+                    .unwrap_or_else(|| cfg.tiers[0].clone()),
+                cfg.stops.clone(),
+            )
+        };
+        let fid = format!("ADD-{n:03}");
+        self.s.features.insert(
+            fid.clone(),
+            Feature::new(
+                &fid,
+                &title,
+                &tier,
+                &format!("**{fid} {title}** {text}"),
+                &stops,
+            ),
+        );
+        self.s.order.push(fid.clone());
+        self.event(&format!("{fid}: added by you: {title}"));
+        let to = Some(field(d, "to"))
+            .filter(|t| ["start", "queue", "backlog"].contains(&t.as_str()))
+            .unwrap_or_else(|| "queue".into());
+        self.organise(&to, &fid, &Value::Null)
+    }
+
+    // ---- the user's words on a task ----
+    pub(super) fn answer_gate(&mut self, fid: &str, ok: bool, text: &str) -> Refused {
+        let f = self.fm(fid);
+        let status = f.status.clone();
+        let Some(g) = f.gate.as_mut().filter(|g| g.answer.is_none()) else {
+            return no(format!("{fid} is not waiting for your OK."));
+        };
+        g.answer = Some(if ok { "ok" } else { "change" }.into());
+        g.text = text.into();
+        let step = g.step.clone();
+        if ok && !text.is_empty() {
+            // approved with a remark: the next step hears it
+            let next = MARKS
+                .iter()
+                .skip_while(|x| **x != step)
+                .nth(1)
+                .unwrap_or(&"test");
+            self.add_input(fid, next, text);
+        }
+        if status == "waiting" && self.open_questions(fid).next().is_none() {
+            let f = self.fm(fid);
+            (f.status, f.queued) = ("ready".into(), true);
+            self.place(fid, Some(""));
+        }
+        self.event(&if ok {
+            format!("{fid}: you approved the {step}")
+        } else {
+            format!("{fid}: you asked for changes to the {step}")
+        });
+        None
+    }
+
+    /// Feedback on a feature: finished ones get another round, running ones hear it straight away.
+    pub(super) fn revise(&mut self, fid: &str, text: &str) {
+        if self.f(fid).status == "building" {
+            let keys: Vec<super::Key> = self
+                .live
+                .keys()
+                .filter(|k| k.0 == fid && !k.1.starts_with("tester"))
+                .cloned()
+                .collect();
+            let sent = keys
+                .iter()
+                .filter(|k| self.send(k, &format!("Message from the user: {text}")))
+                .count();
+            if sent > 0 {
+                return;
+            }
+        }
+        let f = self.fm(fid);
+        if f.is(&["ready", "paused"])
+            && f.round > 0
+            && f.plan(f.round).is_none()
+            && !f.feedback.is_empty()
+        {
+            // the change round it joins has not been planned yet
+            if let Some(last) = f.feedback.last_mut() {
+                last.push('\n');
+                last.push_str(text);
+            }
+        } else if f.waiting().is_some() {
+            self.answer_gate(fid, false, text);
+        } else if f.is(&["built", "failed", "building", "paused", "ready", "approved"])
+            && f.steps.contains_key("spec")
+        {
+            f.feedback.push(text.into());
+            f.next_round = true; // a running or paused feature takes this up once it is built
+            if f.is(&["built", "failed", "approved"]) {
+                self.start_round(fid);
+            }
+        } else {
+            f.note = format!("{}\nUser: {text}", f.note).trim().into();
+        }
+    }
+
+    /// Do a finished step, and everything after it, again. Code already written stays; the agents continue from it.
+    fn redo(&mut self, fid: &str, step: &str, text: &str) -> Refused {
+        let f = self.fm(fid);
+        let r = f.round;
+        if f.status == "building" {
+            return no(format!("{fid} is being built. Pause it first."));
+        }
+        let Some(i) = MARKS.iter().position(|x| *x == step).filter(|_| {
+            f.is(&["built", "failed", "paused", "waiting", "ready", "skipped"]) && f.env.is_some()
+        }) else {
+            return no("That step cannot be done again now.");
+        };
+        if step == "brainstorm" && r > 0 {
+            return no(
+                "This task has already had a change round. Use 'Request a change' on its page instead.",
+            );
+        }
+        let later = &MARKS[i..];
+        let gone: Vec<String> = later.iter().flat_map(|s| records(s, r)).collect();
+        f.steps.retain(|k, _| !belongs(k, &gone));
+        f.pending.retain(|k, _| !belongs(k, &gone));
+        let keys: Vec<String> = later.iter().map(|s| format!("{r}-{s}")).collect();
+        f.passed
+            .retain(|k| !keys.iter().any(|x| Some(x.as_str()) == k.split('#').next()));
+        f.marked.retain(|k, _| !keys.contains(k));
+        f.gate = None;
+        f.from = Some(From {
+            step: step.into(),
+            at: now(),
+        });
+        (f.status, f.queued, f.skip) = ("ready".into(), true, None);
+        self.open_questions(fid)
+            .for_each(|q| q.state = "dropped".into());
+        if !text.is_empty() {
+            self.add_input(fid, step, text);
+        }
+        self.adopt(fid);
+        self.place(fid, Some(""));
+        self.event(&format!("{fid}: you sent it back to the {step}"));
+        None
+    }
+}
