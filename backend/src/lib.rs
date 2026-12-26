@@ -4,6 +4,7 @@ pub mod app;
 pub mod config;
 pub mod envs;
 pub mod guard;
+pub mod health;
 pub mod os;
 pub mod panel;
 pub mod process;

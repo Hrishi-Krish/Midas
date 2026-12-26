@@ -162,7 +162,7 @@ impl Runner {
     }
 
     /// Wait after a step until the user approves it. True: go on. False: they asked for changes, and `change` has made them.
-    /// There is no automatic yes. After `reply_minutes` the task is set aside, so other work can go on until they are back.
+    /// There is no automatic yes, except to the brainstorm in auto mode. After `reply_minutes` the task is set aside, so other work can go on until they are back.
     fn checkpoint(
         &self,
         fid: &str,
@@ -181,6 +181,12 @@ impl Runner {
                 if !f.stops.iter().any(|s| s == step) {
                     return Ok(true);
                 }
+                if step == "brainstorm" && c.s.auto_mode.decides() {
+                    c.fm(fid).passed.push(key);
+                    c.event(&format!("{fid}: auto mode went on after the {step}"));
+                    return Ok(true);
+                }
+                let f = c.fm(fid);
                 let n = f
                     .passed
                     .iter()
@@ -218,7 +224,10 @@ impl Runner {
             if now() > g.since + self.ctx.cfg().reply_minutes * 60.0 {
                 return Err(Halt::Parked);
             }
-            let c = self.lock();
+            let mut c = self.lock();
+            if c.go_ahead(fid) {
+                continue; // auto mode was turned on meanwhile
+            }
             if c.f(fid).waiting().is_some() {
                 drop(self.nap(c, Duration::from_secs(5)));
             }

@@ -157,6 +157,18 @@ fn main() {
         "triage" => add(
             json!({"queue": [{"id": "MV2-002", "status": "ready"}, {"id": "MV2-001", "status": "ready", "depends_on": ["MV2-002"]}, {"id": "MV2-003", "status": "ready"}, {"id": "MV2-072", "status": "in_progress"}]}),
         ),
+        "ideas" if flag("none") => add(json!({"ideas": []})),
+        "ideas" => {
+            let new = format!("New idea {}", std::process::id());
+            add(json!({"ideas": [
+                {"title": new, "text": "Do *it*\nwell", "tier": "Should have"},
+                {"title": new.to_uppercase(), "text": "the same again"},
+                {"title": "two thing", "text": "it is there already"},
+                {"title": ""},
+                {"title": format!("{new} b"), "tier": "no such tier"},
+                {"title": format!("{new} c")}
+            ]}));
+        }
         "brainstorm" => add(
             json!({"verdict": if flag("exists") { "already_done" } else { "build" }, "interpretation": "Build X", "features": ["Do X"], "screens": ["Home"], "changes": [{"kind": "new", "what": "A table"}]}),
         ),
