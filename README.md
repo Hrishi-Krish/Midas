@@ -36,6 +36,10 @@ That makes `desktop/target/release/bundle/macos/Midas.app`, with the `midas` pro
 
 **Which system?** macOS, Linux and Windows. The tests have run on macOS only; on Linux and Windows the program has been compiled and checked by the compiler, but not yet run.
 
+## When something does not work
+
+Run `midas check` in your project's folder, or open *What Midas needs* on the Services tab. Both look at Claude Code (installed and signed in), git, the programs under `needs`, free disk space, the ports of test builds, the project folder and each base branch, and say how to fix what is missing. They only look and change nothing. `midas check` ends with exit code 1 if something has to be fixed, and otherwise 0.
+
 ## Plug in a project
 
 Without any set-up, Midas finds the repositories, the branch that new work starts from, and the usual checks for Node, Python, Rust, Go, Flutter, Maven and Gradle projects. You add tasks on the page.
@@ -145,12 +149,22 @@ An example with two repositories in one folder:
 
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
+- *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
 **Appearance**, at the bottom of the sidebar (or ⌘, on macOS, Ctrl+, elsewhere), has five themes, each light and dark: Midas, Graphite, Verdigris, Aubergine and High contrast. It follows the system's light or dark setting unless you pick one, and has a compact spacing. The choice is kept in the window, not in the project.
 
 **Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
+
+### Auto mode
+
+*Settings*, above *Appearance* in the side bar, holds what Midas may do while you are away. Auto mode is off until you turn it on.
+
+- **Decisions:** the brainstorm needs no OK, and a question gets the answer the agent recommends. A question that is unsafe to guess sets its task aside for you, and waits you set yourself on a task stay.
+- **When the queue is empty** it takes the backlog, then makes one task of the new findings under *Worth improving* on the Usage page, then has an agent think of up to five new tasks. Each has its own switch.
+- **Limits:** it adds no more tasks once 10 of its own are not merged or deleted yet (you can change the number). The usage limit, the budgets and the stop after three failures in a row work as always.
+- It never approves, commits, pushes or merges a result.
 
 ## Built with
 
@@ -172,6 +186,7 @@ An example with two repositories in one folder:
 | `backend/src/panel.rs`, `usage.rs` | what the page shows; costs and findings |
 | `backend/src/saving.rs` | commit, undo and push |
 | `backend/src/services.rs`, `accounts.rs` | your own services; test accounts |
+| `backend/src/health.rs` | what `midas check` and *What Midas needs* look at |
 | `backend/src/guard.rs` | blocks what agents must not do |
 | `desktop/` | the Mac app: its window, menu and start page |
 | `backend/prompts/` | the agents' instructions |

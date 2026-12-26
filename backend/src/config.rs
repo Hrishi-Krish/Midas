@@ -16,10 +16,11 @@ const PAGE: &str = include_str!("../../ui/index.html");
 const ICON: &[u8] = include_bytes!("../../ui/midas.png");
 const BROWSER: &str = include_str!("../browser.mjs");
 const SETTINGS: &str = include_str!("../default-config.json");
-const PROMPTS: [(&str, &str); 8] = [
+const PROMPTS: [(&str, &str); 9] = [
     ("build", include_str!("../prompts/build.md")),
     ("commit", include_str!("../prompts/commit.md")),
     ("explain", include_str!("../prompts/explain.md")),
+    ("ideas", include_str!("../prompts/ideas.md")),
     ("plan", include_str!("../prompts/plan.md")),
     ("rules", include_str!("../prompts/rules.md")),
     ("spec", include_str!("../prompts/spec.md")),
@@ -162,6 +163,11 @@ impl std::fmt::Debug for Ctx {
 impl Ctx {
     /// `project`: named by the user just now, so it comes before the one in the settings.
     pub fn load(home: &Path, project: Option<&str>) -> Result<Ctx, String> {
+        Ctx::new(home, Ctx::settings(home, project)?)
+    }
+
+    /// config.json with the project chosen.
+    pub fn settings(home: &Path, project: Option<&str>) -> Result<Config, String> {
         let file = home.join("config.json");
         let raw = match std::fs::read_to_string(&file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => SETTINGS.into(),
@@ -178,10 +184,18 @@ impl Ctx {
             (cfg.profile, cfg.data) = (None, None);
             cfg.project = Some(named.to_string_lossy().into_owned());
         }
-        Ctx::new(home, cfg)
+        Ok(cfg)
     }
 
+    /// [`Ctx::read`], and makes the project's data folder.
     pub fn new(home: &Path, cfg: Config) -> Result<Ctx, String> {
+        let ctx = Ctx::read(home, cfg)?;
+        std::fs::create_dir_all(&ctx.data).map_err(|e| format!("{}: {e}", ctx.data.display()))?;
+        Ok(ctx)
+    }
+
+    /// Reads the project that the settings name. Creates nothing.
+    pub fn read(home: &Path, cfg: Config) -> Result<Ctx, String> {
         let root = match &cfg.project {
             Some(x) => realpath(&expand(x)),
             // not in a repository: perhaps the folder holds some
@@ -206,7 +220,6 @@ impl Ctx {
             },
             |x| realpath(&expand(x)),
         );
-        std::fs::create_dir_all(&data).map_err(|e| format!("{}: {e}", data.display()))?;
         Ok(Ctx {
             home: home.to_path_buf(),
             features: data.join("features"),
@@ -375,6 +388,27 @@ pub fn find_home() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_a_project_creates_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("app");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(crate::project::FILE),
+            r#"{"base": "origin/main"}"#,
+        )
+        .unwrap();
+        let mut cfg: Config = serde_json::from_str(SETTINGS).unwrap();
+        cfg.project = Some(root.display().to_string());
+        cfg.data = Some(d.path().join("data").display().to_string());
+
+        let read = Ctx::read(d.path(), cfg.clone()).unwrap();
+        assert!(!read.data.exists(), "{}", read.data.display());
+
+        let made = Ctx::new(d.path(), cfg).unwrap();
+        assert!(made.data.is_dir(), "{}", made.data.display());
+    }
 
     #[test]
     fn the_folder_you_are_in_says_which_project() {

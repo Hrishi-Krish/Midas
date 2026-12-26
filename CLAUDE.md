@@ -71,6 +71,10 @@ Before every push the user asks for, whatever the branch, pull first: fetch, and
 
 These are in `dev` and hold for all work, whatever the branch is about. If your branch does not have one yet, build so that it fits once `dev` is merged in, and do not bring back what it replaced. Newest first. Keep each entry to what another branch has to do differently, and remove it when it no longer matters.
 
+- **Auto mode and a Settings page** (December 2026, `runner/alone.rs`, `State::auto_mode`, `settings()` in the page).
+  - The Settings page is there: a setting that people change goes on it as another `.opt` row, not in a window of its own.
+  - While `auto_mode.decides()` is true nobody is there. A new step that waits for the user has to go on by itself then, or set the task aside; it must not hold up the loop.
+  - Auto mode never approves, commits, pushes or merges. Keep it that way.
 - **A push from the page first merges the latest target branch into the task's branch** (December 2026, `saving::pull`). A push now changes the task's files, so any action that starts agents or changes those files has to be refused while `f.git.busy` is set.
   - `env.start` moves forward with that merge, so `changed(env, true)` lists only the task's own work. Do not take it for the commit where the branch was created.
 - **Midas is also a Mac app** (December 2026, `desktop/`, Tauri). It shows the same `ui/index.html` in Safari's engine (WebKit), so a page change has to work there as well as in Chrome.
