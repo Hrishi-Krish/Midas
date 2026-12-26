@@ -88,6 +88,17 @@ fn starts_answers_and_keeps_its_token_from_the_agents() {
         get(port, "/state", "secret-token"),
         get(port, "/state", "wrong"),
     ];
+    // only now: each call of the stand-in writes `env` again
+    let health = [
+        get(port, "/health", "secret-token"),
+        get(port, "/health", "wrong"),
+    ];
+    let check = Command::new(env!("CARGO_BIN_EXE_midas"))
+        .args(["check", "--project"])
+        .arg(d.join("Mimir"))
+        .env("MIDAS_HOME", &home)
+        .output()
+        .unwrap();
     // SAFETY: the program was started above and has not been waited for.
     unsafe { libc::kill(p.id().cast_signed(), libc::SIGTERM) };
     let code = p.wait().unwrap();
@@ -99,4 +110,12 @@ fn starts_answers_and_keeps_its_token_from_the_agents() {
     assert!(answers[0].starts_with("HTTP/1.1 200") && answers[0].contains("X-Frame-Options: DENY"));
     assert!(answers[1].starts_with("HTTP/1.1 200") && answers[2].starts_with("HTTP/1.1 403"));
     assert!(code.success() && !d.join("url").exists());
+    assert!(
+        health[0].starts_with("HTTP/1.1 200") && health[0].contains(r#""name":"git""#),
+        "{}",
+        health[0]
+    );
+    assert!(health[1].starts_with("HTTP/1.1 403"), "{}", health[1]);
+    let said = String::from_utf8_lossy(&check.stdout);
+    assert!(said.contains("git: git version"), "{said}");
 }

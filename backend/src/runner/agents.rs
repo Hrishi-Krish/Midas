@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{Go, Halt, Key, Runner, said};
 use crate::os;
 use crate::panel;
-use crate::process::{Proc, hold};
+use crate::process::{self, Proc, hold};
 use crate::re;
 use crate::state::{Agent, Pending, Question};
 use crate::util::{
@@ -76,10 +76,7 @@ fn new_id() -> String {
 
 /// The options every use of Claude shares.
 pub(super) fn claude(program: &str, model: &str) -> Command {
-    let mut c = Command::new(os::program(program));
-    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("CLAUDE")) {
-        c.env_remove(k);
-    }
+    let mut c = process::claude(program);
     c.args([
         "-p",
         "--input-format",

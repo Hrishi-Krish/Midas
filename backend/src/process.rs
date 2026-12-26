@@ -112,6 +112,15 @@ pub fn capture(mut cmd: Command, input: Option<&str>, merge: bool, limit: Durati
     }
 }
 
+/// Claude as the agents run it: without the `CLAUDE*` variables, so that it sees the same sign-in.
+pub fn claude(program: &str) -> Command {
+    let mut c = Command::new(os::program(program));
+    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("CLAUDE")) {
+        c.env_remove(k);
+    }
+    c
+}
+
 /// Start something that outlives the call and has nothing to say to us, such as a browser.
 pub fn detach(mut cmd: Command) -> std::io::Result<Child> {
     os::group(&mut cmd);

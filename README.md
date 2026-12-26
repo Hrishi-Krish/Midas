@@ -28,6 +28,10 @@ It opens as its own window (Chrome, Chromium, Brave or Edge; otherwise a tab in 
 
 **Which system?** macOS, Linux and Windows. The tests have run on macOS only; on Linux and Windows the program has been compiled and checked by the compiler, but not yet run.
 
+## When something does not work
+
+Run `midas check` in your project's folder, or open *What Midas needs* on the Services tab. Both look at Claude Code (installed and signed in), git, the programs under `needs`, free disk space, the ports of test builds, the project folder and each base branch, and say how to fix what is missing. They only look and change nothing. `midas check` ends with exit code 1 if something has to be fixed, and otherwise 0.
+
 ## Plug in a project
 
 Without any set-up, Midas finds the repositories, the branch that new work starts from, and the usual checks for Node, Python, Rust, Go, Flutter, Maven and Gradle projects. You add tasks on the page.
@@ -137,6 +141,7 @@ An example with two repositories in one folder:
 
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
+- *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
@@ -161,6 +166,7 @@ An example with two repositories in one folder:
 | `backend/src/panel.rs`, `usage.rs` | what the page shows; costs and findings |
 | `backend/src/saving.rs` | commit, undo and push |
 | `backend/src/services.rs`, `accounts.rs` | your own services; test accounts |
+| `backend/src/health.rs` | what `midas check` and *What Midas needs* look at |
 | `backend/src/guard.rs` | blocks what agents must not do |
 | `backend/prompts/` | the agents' instructions |
 | `backend/tests/` | the tests, with a stand-in for Claude |
