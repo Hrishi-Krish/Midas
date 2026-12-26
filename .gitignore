@@ -1,0 +1,7 @@
+__pycache__/
+app.log
+.lock
+state.json
+REPORT.md
+features/
+queue/

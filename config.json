@@ -1,0 +1,17 @@
+{
+  "mimir": "~/code/Mimir",
+  "data": "~/code/Mimir/autobuild",
+  "opus": "claude-opus-5-6",
+  "sonnet": "claude-sonnet-5-6",
+  "tiers": ["Must have", "Should have", "Could have", "Aspiring ideas"],
+  "reply_minutes": 30,
+  "test_budget_usd": 2.0,
+  "test_budget_claude_share": 0.75,
+  "agent_budget_usd": 15.0,
+  "fix_rounds": 2,
+  "pause_at_usage": 0.9,
+  "max_features_per_run": null,
+  "local_commits": false,
+  "min_free_disk_gb": 30,
+  "ui_port": 8800
+}
