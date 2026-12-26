@@ -16,6 +16,14 @@ fn no(why: impl Into<String>) -> Refused {
     Some(why.into())
 }
 
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+/// A title as it is kept: one line, without the stars that mark it in the list of requirements.
+pub(super) fn title_of(text: &str) -> String {
+    crate::util::head(&one_line(&text.replace('*', "")), 140).to_string()
+}
+
 impl Core {
     /// Nothing has to wait for this task (any more).
     pub(super) fn landed(&self, fid: &str) -> bool {
@@ -51,6 +59,7 @@ impl Core {
         let read = |f: &&Feature| {
             !full
                 || f.now
+                || self.s.auto_mode.decides()
                 || !f.stops.iter().any(|x| x == "brainstorm")
                 || f.passed.iter().any(|x| x == "0-brainstorm")
                 || f.gate.is_some()
@@ -320,20 +329,21 @@ impl Core {
     }
 
     pub(super) fn add(&mut self, d: &Value) -> Refused {
-        let line = |k: &str| {
-            field(d, k)
-                .replace('*', if k == "title" { "" } else { "*" })
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let (title, text) = (
-            crate::util::head(&line("title"), 140).to_string(),
-            line("text"),
-        );
+        let title = title_of(&field(d, "title"));
         if title.is_empty() {
             return no("Give the task a title.");
         }
+        let fid = self.create(&title, &field(d, "text"), &field(d, "tier"));
+        self.event(&format!("{fid}: added by you: {title}"));
+        let to = Some(field(d, "to"))
+            .filter(|t| ["start", "queue", "backlog"].contains(&t.as_str()))
+            .unwrap_or_else(|| "queue".into());
+        self.organise(&to, &fid, &Value::Null)
+    }
+
+    /// A new task at the end of the backlog. An unknown tier becomes the first one.
+    pub(super) fn create(&mut self, title: &str, text: &str, tier: &str) -> String {
+        let text = one_line(text);
         let n = 1 + self
             .s
             .features
@@ -344,9 +354,11 @@ impl Core {
         let (tier, stops) = {
             let cfg = self.ctx.cfg();
             (
-                Some(field(d, "tier"))
-                    .filter(|t| cfg.tiers.contains(t))
-                    .unwrap_or_else(|| cfg.tiers[0].clone()),
+                cfg.tiers
+                    .iter()
+                    .find(|t| *t == tier)
+                    .unwrap_or(&cfg.tiers[0])
+                    .clone(),
                 cfg.stops.clone(),
             )
         };
@@ -355,18 +367,14 @@ impl Core {
             fid.clone(),
             Feature::new(
                 &fid,
-                &title,
+                title,
                 &tier,
                 &format!("**{fid} {title}** {text}"),
                 &stops,
             ),
         );
         self.s.order.push(fid.clone());
-        self.event(&format!("{fid}: added by you: {title}"));
-        let to = Some(field(d, "to"))
-            .filter(|t| ["start", "queue", "backlog"].contains(&t.as_str()))
-            .unwrap_or_else(|| "queue".into());
-        self.organise(&to, &fid, &Value::Null)
+        fid
     }
 
     // ---- the user's words on a task ----

@@ -111,6 +111,52 @@ pub fn data_dir() -> PathBuf {
     }
 }
 
+/// What to do when a program is not there.
+pub fn how_to_install(program: &str) -> String {
+    let other = || format!("Install {program}, or take it out of \"needs\" in the project file.");
+    let pick = |mac: &str, linux: &str, windows: &str| {
+        String::from(if MAC {
+            mac
+        } else if WINDOWS {
+            windows
+        } else {
+            linux
+        })
+    };
+    match program {
+        "claude" => {
+            "Install Claude Code from https://claude.com/claude-code, then run `claude auth login`."
+                .into()
+        }
+        "git" => pick(
+            "Run `xcode-select --install`.",
+            "Run `sudo apt install git`, or use your system's package manager.",
+            "Install it from https://git-scm.com.",
+        ),
+        "node" => pick(
+            "Run `brew install node`.",
+            "Install it from https://nodejs.org.",
+            "Install it from https://nodejs.org.",
+        ),
+        "psql" => pick(
+            "Run `brew install postgresql`.",
+            "Run `sudo apt install postgresql`, or use your system's package manager.",
+            "Install it from https://www.postgresql.org/download.",
+        ),
+        "redis-cli" => pick(
+            "Run `brew install redis`.",
+            "Run `sudo apt install redis`, or use your system's package manager.",
+            &other(),
+        ),
+        "uvx" => pick(
+            "Run `brew install uv`.",
+            "Install uv from https://docs.astral.sh/uv.",
+            "Install uv from https://docs.astral.sh/uv.",
+        ),
+        _ => other(),
+    }
+}
+
 /// The program that opens an address in the user's browser.
 pub const OPENER: &str = if MAC {
     "open"
@@ -657,6 +703,14 @@ mod tests {
             "the number was given out again"
         );
         assert!(started(0).is_none());
+    }
+
+    #[test]
+    fn an_unknown_program_is_named() {
+        assert_eq!(
+            how_to_install("shellcheck"),
+            "Install shellcheck, or take it out of \"needs\" in the project file."
+        );
     }
 
     #[test]

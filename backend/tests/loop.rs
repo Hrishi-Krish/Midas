@@ -1190,3 +1190,216 @@ fn pause_and_delete_work_while_stopped() {
     w.ok("start", json!({}));
     w.to(F, "built");
 }
+
+// ---- auto mode ----
+fn alone(w: &World, more: Value) {
+    let d = midas::util::merged(json!({"action": "auto_mode", "on": true}), more);
+    assert_eq!(act(&w.r, d), None);
+}
+/// The tasks auto mode added itself.
+fn own(w: &World) -> Vec<Feature> {
+    w.r.lock()
+        .s
+        .features
+        .values()
+        .filter(|f| f.made.is_some())
+        .cloned()
+        .collect()
+}
+/// Nothing is left but what auto mode finds.
+fn all_done(w: &mut World) {
+    w.quiet();
+    for f in w.r.lock().s.features.values_mut() {
+        f.status = "merged".into();
+    }
+}
+
+#[test]
+fn auto_mode_needs_no_ok_after_the_brainstorm() {
+    let mut w = World::new();
+    w.ctx
+        .set(|c| (c.stops, c.max_features_per_run) = (vec!["brainstorm".into()], Some(1)));
+    alone(&w, json!({}));
+    w.to(F, "built");
+    assert!(w.ws.alerts().is_empty(), "nobody is there to be told");
+    assert!(w.f().passed.contains(&"0-brainstorm".to_string()));
+    assert!(
+        !w.names().is_empty() && w.st("MV2-001") != "merged",
+        "it never merges by itself"
+    );
+}
+
+#[test]
+fn auto_mode_frees_what_already_waits_and_can_be_turned_off_again() {
+    let mut w = World::new();
+    w.ctx.set(|c| {
+        (c.stops, c.reply_minutes, c.max_waiting_approvals) =
+            (vec!["brainstorm".into()], 0.005, Some(2));
+    });
+    w.go("two summaries", |w| w.phase("need your OK before"));
+    w.ctx.set(|c| c.reply_minutes = 30.0);
+    alone(&w, json!({"decide": false}));
+    ms(300);
+    assert_eq!(w.st(F), "waiting", "deciding is a switch of its own");
+    alone(
+        &w,
+        json!({"decide": true, "findings": false, "ideas": false}),
+    );
+    w.to(F, "built");
+    w.to("MV2-003", "built");
+}
+
+#[test]
+fn auto_mode_frees_the_task_that_waits_right_now() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.stops = vec!["brainstorm".into()]);
+    w.go("the summary", World::gated);
+    alone(&w, json!({}));
+    w.to(F, "built");
+    assert_eq!(w.count("brainstorm"), 1);
+}
+
+#[test]
+fn auto_mode_still_waits_after_other_steps_the_user_chose() {
+    let mut w = World::new();
+    w.quiet();
+    w.ok("stops", json!({"stops": ["brainstorm", "plan"]}));
+    alone(&w, json!({"findings": false, "ideas": false}));
+    w.ok("start", json!({}));
+    w.go("the plan", |w| {
+        w.f().waiting().is_some_and(|g| g.step == "plan")
+    });
+}
+
+#[test]
+fn auto_mode_takes_the_recommended_answer_but_never_a_risky_one() {
+    let mut w = World::new();
+    w.only(1);
+    fs::write(w.d.join("ask-planner"), "").unwrap();
+    alone(&w, json!({}));
+    w.to(F, "built");
+    assert!(w.told("planner")[1].contains("Go with your recommendation: A"));
+    assert!(w.ws.alerts().is_empty());
+
+    let mut w = World::new();
+    fs::write(w.d.join("ask-planner"), "skip").unwrap();
+    alone(&w, json!({}));
+    w.to(F, "waiting");
+    assert_eq!(w.r.lock().s.questions[0].state, "parked");
+}
+
+#[test]
+fn auto_mode_adds_ideas_only_when_nothing_is_left_and_stops_at_its_limit() {
+    let mut w = World::new();
+    all_done(&mut w);
+    ms(300);
+    assert!(own(&w).is_empty(), "it is off until the user turns it on");
+    alone(&w, json!({"findings": false, "most": 2}));
+    w.go("its limit", |w| {
+        w.phase("that auto mode added are not merged")
+    });
+    let mine = own(&w);
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    assert!(mine.iter().all(|f| f.status == "built"));
+    assert!(mine[0].line.ends_with("Do *it* well") && mine[0].tier == "Should have");
+    assert!(mine[1].title.ends_with(" b") && mine[1].tier == "Must have");
+    let asked = w.told("ideas-r0").len() + w.told("ideas").len();
+    let calls = w
+        .calls()
+        .iter()
+        .filter(|x| x["name"].as_str().unwrap().starts_with("ideas"))
+        .count();
+    assert_eq!((asked, calls), (1, 1));
+    // dealing with them makes room for more, by a fresh agent
+    for f in &mine {
+        assert_eq!(w.on("approve", &f.id, json!({})), None);
+        assert_eq!(w.on("merged", &f.id, json!({})), None);
+    }
+    w.go("the next batch", |w| own(w).len() == 4);
+}
+
+#[test]
+fn auto_mode_rests_when_there_is_nothing_worth_building() {
+    let mut w = World::new();
+    all_done(&mut w);
+    w.flag("none-ideas");
+    alone(&w, json!({"findings": false}));
+    rests(&mut w, "nothing new is worth building");
+}
+
+#[test]
+fn auto_mode_rests_when_looking_for_ideas_fails() {
+    let mut w = World::new();
+    all_done(&mut w);
+    fs::write(w.d.join("ask-ideas"), "skip").unwrap();
+    alone(&w, json!({"findings": false}));
+    rests(&mut w, "did not work this time");
+}
+
+/// It says so once, and then costs nothing more.
+#[track_caller]
+fn rests(w: &mut World, said: &str) {
+    let heard = |w: &World| {
+        let c = w.r.lock();
+        c.s.events.iter().filter(|e| e.contains(said)).count()
+    };
+    w.go(said, |w| heard(w) == 1 && w.phase("waiting: "));
+    let n = w.calls().len();
+    ms(400);
+    assert_eq!((w.calls().len(), own(w).len()), (n, 0));
+    assert!(w.r.lock().s.questions.is_empty());
+    alone(w, json!({"findings": true})); // it wakes the loop, and may look again
+    w.go("another look", |w| w.calls().len() > n || heard(w) > 1);
+}
+
+#[test]
+fn auto_mode_makes_one_task_of_the_findings_and_not_twice() {
+    let mut w = World::new();
+    w.go("a queue", |w| w.st(F) == "built");
+    // two runs that opened the same file again and again
+    let logs = w.f().work().join("logs");
+    let read = json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {"file_path": "/a/b.rs"}}]}});
+    let mut log = vec![
+        json!({"type": "autobuild", "at": now(), "step": "plan-0"}),
+        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+    ];
+    for i in 0..9 {
+        let mut r = read.clone();
+        r["message"]["id"] = json!(format!("m{i}"));
+        r["message"]["content"][0]["id"] = json!(format!("t{i}"));
+        log.push(r);
+    }
+    let log: Vec<String> = log.iter().map(Value::to_string).collect();
+    fs::write(logs.join("planner-x.jsonl"), log.join("\n") + "\n").unwrap();
+    all_done(&mut w);
+    alone(&w, json!({"ideas": false}));
+    w.go("its task", |w| {
+        own(w).first().is_some_and(|f| f.status == "built")
+    });
+    let mine = own(&w);
+    assert!(mine[0].line.contains("the same files again and again"));
+    assert_eq!(mine[0].made.as_deref(), Some("findings"));
+    w.go("nothing more", |w| w.phase("waiting: "));
+    assert_eq!(own(&w).len(), 1);
+    w.again(false);
+    w.go("nothing more after a restart", |w| w.phase("waiting: "));
+    assert_eq!(own(&w).len(), 1);
+}
+
+#[test]
+fn auto_mode_is_checked_and_kept() {
+    let mut w = World::new();
+    for bad in [json!(0), json!(51), json!("ten"), json!(1.5)] {
+        says(
+            act(&w.r, json!({"action": "auto_mode", "most": bad})),
+            "whole number",
+        );
+    }
+    alone(&w, json!({"most": 3, "ideas": false}));
+    w.again(true);
+    let a = w.r.view()["auto_mode"].clone();
+    assert_eq!(
+        (&a["on"], &a["most"], &a["ideas"], &a["findings"]),
+        (&json!(true), &json!(3), &json!(false), &json!(true))
+    );
+}

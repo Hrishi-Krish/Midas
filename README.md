@@ -24,9 +24,21 @@ It opens as its own window (Chrome, Chromium, Brave or Edge; otherwise a tab in 
 - `midas app --install --project <folder>` adds it to your apps for that project: the app menu on Linux, `~/Applications` on macOS, the Start menu on Windows.
 - *Stop building* ends the agents and keeps the page open. *Close Midas completely* is at the bottom of the Services tab.
 
+**As a Mac app.** On macOS, Midas can also be an app of its own, without a browser. Building it needs Node (for `npx`) as well as Rust:
+
+```bash
+desktop/build.sh
+```
+
+That makes `desktop/target/release/bundle/macos/Midas.app`, with the `midas` program inside; move it to your Applications folder. It opens the project named in `config.json`, or goes back to it if it is already running. Closing the window leaves the program running here too. The app is signed for this Mac only, so macOS will warn about it on another one.
+
 **Which project?** The one named with `--project <folder>`, or else the one whose folder you are in, or else `project` in `config.json`.
 
 **Which system?** macOS, Linux and Windows. The tests have run on macOS only; on Linux and Windows the program has been compiled and checked by the compiler, but not yet run.
+
+## When something does not work
+
+Run `midas check` in your project's folder, or open *What Midas needs* on the Services tab. Both look at Claude Code (installed and signed in), git, the programs under `needs`, free disk space, the ports of test builds, the project folder and each base branch, and say how to fix what is missing. They only look and change nothing. `midas check` ends with exit code 1 if something has to be fixed, and otherwise 0.
 
 ## Plug in a project
 
@@ -128,7 +140,7 @@ An example with two repositories in one folder:
 **Saving the work**, on a task's page under *Save the work*
 - **Commit**: *Review and commit* shows every changed file with its changes. Untick what should stay out. Each repo gets its own message; *Draft with AI* writes them from the ticked changes with a small model (`draft_model`, at most `draft_budget_usd`, $0.25, per draft; usually well under a cent). What you see is exactly what is committed. If files change while the window is open, it asks you to look again.
 - A commit stays on this computer. *Undo* takes back the last one made in Midas as long as it is not pushed; the changes and the message are kept. Tasks that are built, approved, paused or failed can be committed; not while agents work on them.
-- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. It goes to the task's own branch, never forces, and opens no merge or pull request.
+- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. First the latest of the branch the work is meant for (such as `dev`) is fetched and merged into the task's branch, so that conflicts show up here and not on the server. If they conflict, nothing is pushed, the files stay as they were, and the card names the files to settle. The checks are not run again after the merge. A push goes to the task's own branch, never forces, and opens no merge or pull request.
 - **Merge** happens on your git server. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged.
 - `.env` files, keys, `CLAUDE.md`, `AGENTS.md`, `.gitignore`, `.claude/` and `graphify-out/` are always left out.
 - Commits you make in an editor or a terminal show up here too.
@@ -137,15 +149,28 @@ An example with two repositories in one folder:
 
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
+- *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
+**Appearance**, at the bottom of the sidebar (or ⌘, on macOS, Ctrl+, elsewhere), has five themes, each light and dark: Midas, Graphite, Verdigris, Aubergine and High contrast. It follows the system's light or dark setting unless you pick one, and has a compact spacing. The choice is kept in the window, not in the project.
+
 **Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
+
+### Auto mode
+
+*Settings*, above *Appearance* in the side bar, holds what Midas may do while you are away. Auto mode is off until you turn it on.
+
+- **Decisions:** the brainstorm needs no OK, and a question gets the answer the agent recommends. A question that is unsafe to guess sets its task aside for you, and waits you set yourself on a task stay.
+- **When the queue is empty** it takes the backlog, then makes one task of the new findings under *Worth improving* on the Usage page, then has an agent think of up to five new tasks. Each has its own switch.
+- **Limits:** it adds no more tasks once 10 of its own are not merged or deleted yet (you can change the number). The usage limit, the budgets and the stop after three failures in a row work as always.
+- It never approves, commits, pushes or merges a result.
 
 ## Built with
 
 - **Backend**: one Rust program in `backend/`. It is the loop, the local web server, the window and the guard.
 - **UI**: one file, `ui/index.html`, in plain HTML, CSS and JavaScript. No framework and no build step.
+- **Mac app**: a small [Tauri](https://tauri.app) window in `desktop/` around the same page. It is a crate of its own, so the backend does not depend on it.
 - **Agents**: the Claude Code command line (`claude -p`), Opus for deciding and Sonnet for building. Their instructions are in `backend/prompts/`.
 
 | Folder or file | Does |
@@ -161,7 +186,9 @@ An example with two repositories in one folder:
 | `backend/src/panel.rs`, `usage.rs` | what the page shows; costs and findings |
 | `backend/src/saving.rs` | commit, undo and push |
 | `backend/src/services.rs`, `accounts.rs` | your own services; test accounts |
+| `backend/src/health.rs` | what `midas check` and *What Midas needs* look at |
 | `backend/src/guard.rs` | blocks what agents must not do |
+| `desktop/` | the Mac app: its window, menu and start page |
 | `backend/prompts/` | the agents' instructions |
 | `backend/tests/` | the tests, with a stand-in for Claude |
 | `projects/` | project files kept outside their projects |

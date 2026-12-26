@@ -96,12 +96,16 @@ fn opens_the_browser_signed_in() {
     let w = World::new();
     let (a, b) = (task("A", w.d.path()), task("B", w.d.path()));
     up(&w.d.path().join("A"));
-    for place in ["dev", "try"] {
+    for (n, place) in ["dev", "try"].into_iter().enumerate() {
         assert_eq!(
             sign_in(&w.ctx, Some(&a), Some(&b), place, "l@example.com").unwrap(),
             None
         );
-        std::thread::sleep(std::time::Duration::from_millis(300)); // the browser is started, not waited for
+        // the browser is started, not waited for, and a busy computer may take a while
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while w.lines("opened").len() <= n && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
     assert_eq!(
         w.lines("opened"),

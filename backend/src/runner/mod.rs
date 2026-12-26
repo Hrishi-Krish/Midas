@@ -4,6 +4,7 @@
 //! so the page keeps answering while agents, checks and git are busy.
 mod actions;
 mod agents;
+mod alone;
 mod build;
 mod choose;
 mod explain;
@@ -98,6 +99,8 @@ pub struct Core {
     pub phase: String,
     built_now: usize,
     fail_streak: usize,
+    /// Auto mode looks for new ideas again after this.
+    rest_until: f64,
 }
 
 pub struct Runner {
@@ -157,6 +160,7 @@ impl Runner {
             phase: if idle { "stopped" } else { "starting" }.into(),
             built_now: 0,
             fail_streak: 0,
+            rest_until: 0.0,
         };
         core.s.project = ctx.project.clone();
         for env in core.s.features.values_mut().filter_map(|f| f.env.as_mut()) {
@@ -263,10 +267,18 @@ impl Runner {
             let mut c = self.lock();
             let cap = self.ctx.cfg().max_features_per_run.filter(|x| *x > 0); // limits what the program picks itself, not what the user queued
             let (full, auto) = (cap.is_some_and(|n| c.built_now >= n), c.s.auto);
+            c.release();
             if let Some(fid) = c.next_feature(auto && !full) {
                 drop(c);
                 self.one(&fid)?;
                 continue;
+            }
+            if c.s.auto_mode.on && !full {
+                drop(c);
+                if self.find_work()? {
+                    continue;
+                }
+                c = self.lock();
             }
             c.phase = if c.full() {
                 format!(
@@ -277,6 +289,11 @@ impl Runner {
                 format!(
                     "done: reached the limit of {} feature(s) for this run (max_features_per_run). Tasks you queue still run",
                     cap.unwrap_or(0)
+                )
+            } else if c.crowded() {
+                format!(
+                    "waiting: {} tasks that auto mode added are not merged yet. Review some, or raise the number in Settings",
+                    c.s.auto_mode.most
                 )
             } else if !auto {
                 "waiting: the queue is empty and the backlog is set not to run by itself".into()
@@ -304,7 +321,7 @@ impl Runner {
             Ok(()) => {
                 c.fail_streak = 0;
                 if c.f(fid).status == "built" {
-                    c.built_now += usize::from(!c.f(fid).queued);
+                    c.built_now += usize::from(!c.f(fid).queued || c.f(fid).made.is_some());
                     c.fm(fid).queued = false;
                 }
             }
@@ -417,7 +434,7 @@ impl Runner {
         let fs: Vec<Value> = c
             .ordered()
             .map(|f| {
-                json!({"id": f.id, "title": f.title, "tier": f.tier, "status": f.status, "stage": f.stage, "note": f.note, "round": f.round, "result": f.result, "work": f.work, "queued": f.queued, "since": f.since,
+                json!({"id": f.id, "title": f.title, "tier": f.tier, "status": f.status, "stage": f.stage, "note": f.note, "round": f.round, "result": f.result, "work": f.work, "queued": f.queued, "since": f.since, "made": f.made,
                     "stops": f.stops, "skips": f.skips, "git": {"busy": f.git.busy, "sum": f.git.sum, "failed": !f.git.error.is_empty()}, "text": panel::words(f), "stopping": f.skip.is_some(),
                     "gate": f.gate.as_ref().map(|g| &g.step), "tokens": found.totals.get(&f.id).map_or(0, |t| t.tokens), "runnable": f.env.is_some() && services::runnable(ctx, f),
                     "branch": f.env.as_ref().map(|e| &e.branch), "ws": f.env.as_ref().map(|e| &e.ws), "waits": if f.status == "ready" { c.unmet(f) } else { vec![] }, "cost": util::round(f.cost(), 2)})
@@ -427,11 +444,15 @@ impl Runner {
             c.s.features
                 .values()
                 .find(|f| f.status == "building")
-                .or_else(|| c.s.triage.as_ref().filter(|t| t.steps.is_empty()));
+                .or_else(|| {
+                    c.s.triage
+                        .as_ref()
+                        .filter(|t| t.steps.is_empty() || !t.pending.is_empty())
+                });
         let cap = cfg
             .max_features_per_run
             .filter(|n| *n > 0 && c.built_now + usize::from(cur.is_some_and(|f| !f.queued)) >= *n);
-        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "tiers": cfg.tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
+        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": cfg.tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
             "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 7, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts,
             "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about()})
     }
