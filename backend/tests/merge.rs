@@ -175,7 +175,9 @@ impl World {
         f.env = Some(Env {
             ws: ws.display().to_string(),
             branch: "feat/x".into(),
-            from: IndexMap::default(),
+            from: REPOS
+                .map(|r| (r.to_string(), "origin/development".to_string()))
+                .into(),
             bases,
             start: None,
         });
@@ -257,6 +259,25 @@ impl World {
         let why = self.act("push", json!({"shas": shas}));
         until(&self.r, "the push", 20, || !self.f().git.busy);
         why
+    }
+    /// A colleague's work reaches development while the task is being built.
+    fn colleague(&self, file: &str, text: &str) {
+        let other = self.d.join("colleague");
+        let (from, to) = (self.bare(), other.to_str().unwrap());
+        let from = from.to_str().unwrap();
+        git(&self.d, &["clone", "-q", "-b", "development", from, to]);
+        fs::write(other.join(file), text).unwrap();
+        git(&other, &["add", "."]);
+        let who = ["-c", "user.name=O", "-c", "user.email=o@example.com"];
+        git(
+            &other,
+            &[&who[..], &["commit", "-qm", "colleague"]].concat(),
+        );
+        git(&other, &["push", "-q"]);
+    }
+    /// What went to the server on the task's branch, or "" if nothing did.
+    fn sent(&self) -> String {
+        git(&self.bare(), &["branch", "--list", "feat/x"])
     }
     fn undo(&self) -> Option<String> {
         self.act("undo", json!({"repo": BACKEND, "sha": self.top(BACKEND)}))
@@ -579,6 +600,95 @@ fn push_refuses_what_was_not_seen_and_never_forces() {
             "save"
         }]
     );
+}
+
+#[test]
+fn a_push_brings_the_latest_target_branch_in_first() {
+    let w = World::new();
+    w.commit_all();
+    w.act("approve", json!({}));
+    w.colleague("theirs.txt", "t\n");
+    assert_eq!(w.push(&[BACKEND]), None);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    assert_eq!(count(&w.bare(), "feat/x..development"), 0);
+    assert_eq!(count(&w.bare(), "development..feat/x"), 2); // the task's commit and the merge
+    assert!(w.be.join("theirs.txt").exists());
+    assert_eq!(w.env().bases[BACKEND], w.top(BACKEND));
+    // what came in is not the task's own work
+    let own = envs::changed(&w.env(), true).unwrap()[BACKEND].clone();
+    assert!(own.contains(&"a.txt".into()) && !own.contains(&"theirs.txt".into()));
+    let sum = w.f().git.sum.unwrap();
+    assert_eq!((sum.local, sum.pushed), (0, 2));
+}
+
+#[test]
+fn a_conflict_stops_the_push_and_leaves_the_files_alone() {
+    let w = World::new();
+    w.commit(&["naïve new.py"], "feat(x): do it");
+    w.act("approve", json!({}));
+    let top = w.top(BACKEND);
+    w.colleague("a.txt", "theirs\n");
+    w.push(&[BACKEND]);
+    let why = w.f().git.error[BACKEND].clone();
+    assert!(
+        why.contains("a.txt") && why.contains("Nothing was pushed"),
+        "{why}"
+    );
+    assert_eq!((w.sent(), w.top(BACKEND)), (String::new(), top));
+    assert_eq!(fs::read_to_string(w.be.join("a.txt")).unwrap(), "2\n");
+    assert!(w.be.join("naïve new.py").exists());
+    assert_eq!(git(&w.be, &["diff", "--name-only", "--diff-filter=U"]), "");
+    // settled by hand, as the message says
+    let merge = [
+        "merge",
+        "-q",
+        "-X",
+        "ours",
+        "--no-edit",
+        "origin/development",
+    ];
+    git(&w.be, &merge);
+    assert_eq!(w.push(&[BACKEND]), None);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    assert_eq!(count(&w.bare(), "feat/x..development"), 0);
+}
+
+#[test]
+fn uncommitted_changes_are_never_overwritten_by_the_latest_target_branch() {
+    let w = World::new();
+    w.commit(&["a.txt"], "feat(x): do it");
+    w.act("approve", json!({}));
+    w.colleague("a.txt", "theirs\n");
+    w.push(&[BACKEND]);
+    let why = w.f().git.error[BACKEND].clone();
+    assert!(why.contains("Commit them first"), "{why}");
+    assert_eq!(w.sent(), "");
+    assert_eq!(fs::read_to_string(w.be.join("a.txt")).unwrap(), "2\n");
+}
+
+#[test]
+fn a_task_built_on_another_keeps_its_starting_point() {
+    let w = World::new();
+    w.commit_all();
+    let mut env = w.env();
+    let other = w.top(BACKEND); // stands for the other task's commit, which development does not have
+    env.start = Some([(BACKEND.to_string(), other.clone())].into());
+    w.colleague("theirs.txt", "t\n");
+    assert!(saving::pull(&mut env, BACKEND, &other).unwrap().is_some());
+    assert_eq!(env.start(BACKEND), other);
+}
+
+#[test]
+fn a_change_waits_until_the_push_is_done() {
+    let w = World::new();
+    w.commit_all();
+    w.act("approve", json!({}));
+    w.edit(|f| {
+        f.steps.insert("spec".into(), json!({}));
+        f.git.busy = true;
+    });
+    says(w.act("revise", json!({"text": "more"})), "being pushed");
+    assert_eq!(w.f().status, "approved");
 }
 
 #[test]

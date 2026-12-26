@@ -1,5 +1,6 @@
-//! Committing and pushing a task from the page. A commit stays on this computer until the user pushes it. Nothing here merges, forces or opens a merge request.
+//! Committing and pushing a task from the page. A commit stays on this computer until the user pushes it. Before a push, the latest of the branch the work is meant for is merged into the task's own branch. Nothing here merges the other way, forces or opens a merge request.
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::process::Command;
 use std::time::Duration;
 
@@ -15,6 +16,8 @@ use crate::util::{encode, head as first, tail};
 
 /// Characters of one file's changes that the page shows.
 const SHOWN: usize = 60_000;
+/// Files that a message about a conflict names, so that it stays readable.
+const NAMED: usize = 8;
 type Extra<'a> = &'a [(&'a str, String)];
 
 /// Like `envs::git`, but keeps warnings out of the result. File names are taken literally: [id].tsx is no pattern.
@@ -172,6 +175,8 @@ pub struct Repo {
     /// Where to go on GitLab.
     pub link: String,
     pub error: String,
+    /// The branch this work is meant for, without its server.
+    pub target: String,
 }
 pub type Status = IndexMap<String, Repo>;
 
@@ -202,6 +207,7 @@ pub fn status(f: &Feature) -> Res<Status> {
                 undo,
                 link,
                 error: f.git.error.get(repo).cloned().unwrap_or_default(),
+                target: aim(env, repo).into(),
             },
         );
     }
@@ -228,11 +234,16 @@ pub fn tally(st: &Status) -> Tally {
     }
 }
 
+/// The name of the branch this work is meant for: `dev` for `origin/dev`.
+fn aim<'a>(env: &'a Env, repo: &str) -> &'a str {
+    let target = env.target(repo);
+    target.strip_prefix("origin/").unwrap_or(target)
+}
+
 /// The git server's own page for asking to merge the task's branch.
 fn new_request(env: &Env, repo: &str) -> Res<String> {
     let web = web_url(&env.repo(repo))?;
-    let target = env.target(repo);
-    let target = target.strip_prefix("origin/").unwrap_or(target);
+    let target = aim(env, repo);
     if web.is_empty() {
         return Ok(web);
     }
@@ -478,6 +489,114 @@ pub fn undo(env: &mut Env, repo: &str, sha: &str, mine: &[String]) -> Res<String
     git(env, repo, &["reset", "-q", "--mixed", &format!("{sha}~1")])?;
     env.bases.insert(repo.into(), head(env, repo)?);
     Ok(text)
+}
+
+fn is_in(env: &Env, repo: &str, older: &str, newer: &str) -> Res<bool> {
+    let args = ["merge-base", "--is-ancestor", older, newer];
+    Ok(run(env, repo, &args, &[], None, 60)?.ok)
+}
+
+/// The newest commit of the branch this work is meant for, fresh from the server.
+fn newest(env: &Env, repo: &str) -> Res<String> {
+    let name = aim(env, repo);
+    let at = if name == env.target(repo) {
+        name // a branch that is only on this computer
+    } else {
+        let r = run(env, repo, &["fetch", "-q", "origin", name], &[], None, 300)?;
+        if !r.ok {
+            return Err(EnvError(format!(
+                "The latest {name} could not be fetched, so nothing was pushed. {}",
+                tail(r.err.trim(), 600)
+            )));
+        }
+        "FETCH_HEAD"
+    };
+    let commit = format!("{at}^{{commit}}");
+    Ok(git(env, repo, &["rev-parse", "--verify", &commit])?
+        .trim()
+        .into())
+}
+
+/// Merge the latest of the branch this work is meant for into the task's branch, which the user saw at `sha`.
+/// Returns the merge commit, or None if everything was in it already. If it cannot be merged, the files stay as they were.
+pub fn pull(env: &mut Env, repo: &str, sha: &str) -> Res<Option<String>> {
+    on_branch(env, repo)?;
+    let new = newest(env, repo)?;
+    if head(env, repo)? != sha {
+        return Err(EnvError(
+            "Something was committed in the meantime, so nothing was pushed. Look again before you push.".into(),
+        ));
+    }
+    let merged = if is_in(env, repo, &new, "HEAD")? {
+        None
+    } else {
+        merge(env, repo, &new)?;
+        Some(head(env, repo)?)
+    };
+    let ours = is_in(env, repo, &env.start(repo), &new)?;
+    let start = env.start.get_or_insert_with(|| env.bases.clone());
+    // From here on, what came in with the merge does not count as the task's own changes.
+    // A task that is built on another one keeps its start, which is not in that branch yet.
+    if ours {
+        start.insert(repo.into(), new);
+    }
+    if let Some(sha) = &merged {
+        env.bases.insert(repo.into(), sha.clone());
+    }
+    Ok(merged)
+}
+
+fn merge(env: &Env, repo: &str, new: &str) -> Res<()> {
+    let name = aim(env, repo);
+    let text = format!("Merge branch '{name}' into {}", env.branch);
+    let args = ["merge", "-q", "--no-ff", "-m", &text, new];
+    let r = run(env, repo, &args, &[], None, 300)?;
+    if r.ok {
+        return Ok(());
+    }
+    let both = git(env, repo, &["diff", "--name-only", "--diff-filter=U"])?;
+    let all: Vec<&str> = both.lines().collect();
+    let mut both = all
+        .iter()
+        .take(NAMED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if all.len() > NAMED {
+        let _ = write!(both, " and {} more", all.len() - NAMED);
+    }
+    if run(
+        env,
+        repo,
+        &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+        &[],
+        None,
+        60,
+    )?
+    .ok
+    {
+        git(env, repo, &["merge", "--abort"])?;
+    }
+    let why = if !both.is_empty() {
+        format!(
+            "The latest {name} and this task changed the same places in {both}. Merge {} into {} in the task's folder, for example from the Terminal button, settle these files and commit. Then push again.",
+            env.target(repo),
+            env.branch
+        )
+    } else if r.err.contains("would be overwritten") {
+        format!(
+            "The latest {name} also changes files that are not committed here. Commit them first, then push again.\n{}",
+            tail(r.err.trim(), 600)
+        )
+    } else {
+        format!(
+            "The latest {name} could not be merged in. {}",
+            tail(if r.err.is_empty() { &r.out } else { &r.err }.trim(), 600)
+        )
+    };
+    Err(EnvError(format!(
+        "{why}\nNothing was pushed, and the task's files are as they were."
+    )))
 }
 
 /// Send the branch up to `sha` to GitLab. Never forces. Returns the merge request's address if there already is one.

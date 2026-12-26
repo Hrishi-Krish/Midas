@@ -50,6 +50,38 @@ Before working on a feature, always check the current branch (`git status -sb`, 
 - Before the first change, bring that branch up to date with the latest `dev`. If `dev` exists on the remote, fetch it and update the local `dev` first.
 - If there are uncommitted changes that you did not make, or the update gives conflicts you cannot settle safely, stop and ask the user. Do not discard or stash their work.
 
+### When a piece of work is finished
+
+This is the standard sequence. It is for sessions that work with the user; an agent whose own rules forbid git commands that change something (Midas's build agents) skips it.
+
+1. Run the checks for what you changed, and `gitnexus_detect_changes()`.
+2. If other branches have to know about the change, add it to "Changes that apply on every branch" below, in the same commit.
+3. Commit on the feature branch.
+4. Fetch, bring the local `dev` up to date with `origin/dev`, and merge `dev` into the feature branch. If that brought anything in, run the checks again.
+5. Merge the feature branch into the local `dev` with `git merge --no-ff`. Only into `dev`: never into `main`, and push nothing unless the user asks.
+6. Bring `dev` into every other unfinished feature branch, in that branch's own worktree, with `git merge --no-ff dev`. Leave a branch as it is, and tell the user which and why, when
+   - it has uncommitted changes (do not commit, stash or discard them),
+   - the merge conflicts and you cannot settle it safely (`git merge --abort`), or
+   - it is a Midas task (`feat/add-…`) that is not paused. Midas takes over a moved branch only when a paused task is continued; otherwise the task fails.
+7. Tell the user which branches have it now. Do not install anything on their computer as part of this.
+
+Before every push the user asks for, whatever the branch, pull first: fetch, and merge the latest `origin/dev` into what you push. If it conflicts and you cannot settle it safely, push nothing and tell the user. Never force a push. Midas does the same when a task is pushed from its page.
+
+## Changes that apply on every branch
+
+These are in `dev` and hold for all work, whatever the branch is about. If your branch does not have one yet, build so that it fits once `dev` is merged in, and do not bring back what it replaced. Newest first. Keep each entry to what another branch has to do differently, and remove it when it no longer matters.
+
+- **A push from the page first merges the latest target branch into the task's branch** (December 2026, `saving::pull`). A push now changes the task's files, so any action that starts agents or changes those files has to be refused while `f.git.busy` is set.
+  - `env.start` moves forward with that merge, so `changed(env, true)` lists only the task's own work. Do not take it for the commit where the branch was created.
+- **Midas is also a Mac app** (December 2026, `desktop/`, Tauri). It shows the same `ui/index.html` in Safari's engine (WebKit), so a page change has to work there as well as in Chrome.
+  - The app's menu calls `tab()`, `addTask()`, `looks()`, `$('find')` and `$('dlg')` in the page. If you rename one, or add or rename a tab, change `desktop/src/menu.rs` too.
+  - The Dock badge comes from the page's title, `(3) Midas`. Keep that form.
+  - `<html data-shell="mac">` means the page is in the app. The top of the sidebar is then kept free for the window's buttons (not in fullscreen, `data-full`), and `data-tauri-drag-region` marks where the window can be dragged. Keep both.
+  - A change in `desktop/` is finished when `cargo fmt --check`, `cargo clippy --all-targets --all-features --locked -- -D warnings` and `cargo test --locked` pass there. The Rust rules below hold there too.
+- **The page has a new layout and five themes** (December 2026). There is a sidebar (`.side`), a toolbar (`.top`) and one part that scrolls (`main`); the old header with tabs is gone.
+  - Take colours from the variables (`--gold` is the accent of the theme, not always gold), never fixed ones, and check every theme in light and dark.
+  - Nothing may overflow from 375 px wide up to fullscreen on a large display.
+
 ## Rust (everything in `backend/`)
 
 Always follow the Rust best practices and guidelines.

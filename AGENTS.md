@@ -42,6 +42,10 @@ This project is indexed by GitNexus as **Midas** (1383 symbols, 3486 relationshi
 
 <!-- gitnexus:end -->
 
+## Branches, and changes that apply on every branch
+
+Read the sections "Branches" and "Changes that apply on every branch" in `CLAUDE.md` before you start, and follow them. They are kept only there.
+
 ## Rust (everything in `backend/`)
 
 Before writing, changing or reviewing any `.rs` file or `Cargo.toml` in `backend/`, load the `rust-best-practices` skill (`.claude/skills/rust-best-practices/SKILL.md`) and follow it. Put this rule in the prompt of every subagent that touches the backend.
