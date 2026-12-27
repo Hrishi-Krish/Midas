@@ -14,7 +14,7 @@ use crate::project::Project;
 use crate::re;
 use crate::util::{field, list, local, now, number, round, text, truthy, whole};
 
-pub const STEP: [(&str, &str); 13] = [
+pub const STEP: [(&str, &str); 14] = [
     ("triage", "Order the queue"),
     ("ideas", "Think of new tasks"),
     ("spec", "Brainstorm"),
@@ -28,10 +28,11 @@ pub const STEP: [(&str, &str); 13] = [
     ("retest", "Test again"),
     ("explain", "Explain to you"),
     ("draft", "Draft commit messages"),
+    ("review", "Review"),
 ];
 /// Work that went backwards.
 const BACK: [&str; 5] = ["respec", "replan", "decide", "fix", "retest"];
-const ROLE: [(&str, &str); 7] = [
+const ROLE: [(&str, &str); 8] = [
     ("triage", "Queue planner"),
     ("ideas", "Idea finder"),
     ("brainstorm", "Brainstormer"),
@@ -39,6 +40,7 @@ const ROLE: [(&str, &str); 7] = [
     ("tester", "Tester"),
     ("explain", "Explainer"),
     ("draft", "Commit drafter"),
+    ("reviewer", "Reviewer"),
 ];
 
 fn step_name(id: &str) -> &str {

@@ -168,6 +168,9 @@ pub struct Feature {
     /// Midas added it by itself, out of its "findings" or its "ideas".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<String>,
+    /// Review and merge for me: the choice, and how far it has come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<Land>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -181,6 +184,76 @@ fn text_or_nothing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D:
 /// Tells "not there" from null.
 fn there<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
+}
+
+/// The user's choice to have a built task reviewed and merged, and what has been done of it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Land {
+    /// The user's choice.
+    pub on: bool,
+    /// The loop has it, or will.
+    pub going: bool,
+    /// "", start, review, commit, update, checks, push, merge, local, after or restart.
+    pub step: String,
+    /// Number of the present or last review: step `review-{n}`, agent `reviewer-{n}`.
+    pub n: usize,
+    /// Repo to the tree that was reviewed. It moves along with a merge from the target branch.
+    pub print: Texts,
+    /// None until the reviewer has answered.
+    pub review: Option<Review>,
+    /// The target branch came in, and the checks have not passed since.
+    pub check: bool,
+    /// Repo to the commit on the target branch that holds the work.
+    pub merged: Texts,
+    /// Commands after the merge that finished.
+    pub ran: usize,
+    /// The stamp of the Midas program before the first of those commands.
+    pub program: String,
+    /// The user's services to start again: those that ran when this got there.
+    pub services: Vec<String>,
+    /// Sentences about what happened after the merge.
+    pub notes: Vec<String>,
+    /// Why it stopped.
+    pub stop: Option<Stop>,
+}
+
+impl Land {
+    /// Forget all progress. The choice and the number of the last review stay.
+    pub fn again(&mut self) {
+        *self = Land {
+            on: self.on,
+            n: self.n,
+            ..Land::default()
+        };
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Review {
+    pub summary: String,
+    /// What must be fixed before a merge.
+    pub must: Vec<Point>,
+    pub remarks: Vec<Point>,
+    pub cost: f64,
+    pub at: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Point {
+    /// Such as `repo/src/x.rs:12`, or "".
+    pub at: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stop {
+    pub step: String,
+    pub text: String,
+    pub at: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -416,8 +489,13 @@ impl Feature {
             before: None,
             now: false,
             made: None,
+            land: None,
             other: Map::new(),
         }
+    }
+    /// Whether the loop is reviewing and merging it, or will.
+    pub fn landing(&self) -> bool {
+        self.land.as_ref().is_some_and(|x| x.going) && self.status != "deleted"
     }
     pub fn is(&self, statuses: &[&str]) -> bool {
         statuses.contains(&self.status.as_str())
@@ -498,7 +576,7 @@ pub fn slugify(id: &str, title: &str) -> String {
 
 /// Which step a stage belongs to.
 pub fn stage_step(text: &str) -> &'static str {
-    let steps: [(&regex::Regex, &str); 11] = [
+    let steps: [(&regex::Regex, &str); 13] = [
         (re!(r"^setting up"), "setup"),
         (re!(r"^waiting for your OK"), "you"),
         (re!(r"^(re)?(working the )?brainstorm"), "brainstorm"),
@@ -510,6 +588,13 @@ pub fn stage_step(text: &str) -> &'static str {
         (re!(r"^fixing"), "fix"),
         (re!(r"^ordering"), "triage"),
         (re!(r"^thinking of"), "ideas"),
+        (re!(r"^reviewing the changes"), "review"),
+        (
+            re!(
+                r"^(getting ready to review|committing the changes|bringing in the latest|pushing its branch|merging into|updating your own|running the project's commands|restarting your services)"
+            ),
+            "land",
+        ),
     ];
     steps
         .iter()
@@ -643,6 +728,32 @@ mod tests {
     }
 
     #[test]
+    fn a_task_from_before_has_no_choice_to_merge_and_none_is_written() {
+        let f = Feature::new("A-1", "t", "Must have", "line", &[]);
+        let text = serde_json::to_string(&f).unwrap();
+        assert!(!text.contains("\"land\""), "{text}");
+        let back: Feature = serde_json::from_str(&text).unwrap();
+        assert!(back.land.is_none() && !back.landing());
+    }
+
+    #[test]
+    fn progress_with_fields_missing_loads_and_can_be_forgotten() {
+        let mut land: Land =
+            serde_json::from_str(r#"{"on": true, "going": true, "n": 2, "check": true}"#).unwrap();
+        assert!(land.review.is_none() && land.merged.is_empty());
+        let mut f = Feature::new("A-1", "t", "Must have", "line", &[]);
+        f.land = Some(land.clone());
+        assert!(f.landing());
+        f.status = "deleted".into();
+        assert!(!f.landing());
+        land.again();
+        assert_eq!(
+            (land.on, land.going, land.n, land.check),
+            (true, false, 2, false)
+        );
+    }
+
+    #[test]
     fn stages_belong_to_steps() {
         for (text, step) in [
             ("brainstorm (Opus)", "brainstorm"),
@@ -653,6 +764,19 @@ mod tests {
             ("adding your input: BE-1", "build"),
             ("built. Ready for your review.", "other"),
             ("waiting for your OK after the plan", "you"),
+            ("getting ready to review and merge", "land"),
+            ("reviewing the changes (Opus)", "review"),
+            ("committing the changes", "land"),
+            ("bringing in the latest dev", "land"),
+            (
+                "running lint, tests and builds again, with the latest dev (no AI)",
+                "checks",
+            ),
+            ("pushing its branch", "land"),
+            ("merging into dev and main", "land"),
+            ("updating your own dev", "land"),
+            ("running the project's commands after the merge", "land"),
+            ("restarting your services", "land"),
         ] {
             assert_eq!(stage_step(text), step, "{text}");
         }

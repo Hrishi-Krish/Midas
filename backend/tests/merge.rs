@@ -8,16 +8,16 @@ mod common;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
-use common::{BACKEND, FRONTEND, REPOS, Scripted, act, ctx, kinds, says, script, until};
-use midas::config::{Ctx, Slot};
-use midas::envs::{self, Failures, Files, Services};
-use midas::process::Res;
+use common::{
+    BACKEND, FRONTEND, OnlyGit, REPOS, Scripted, act, ctx, git, kinds, says, script, until,
+};
+use midas::config::Ctx;
+use midas::envs;
 use midas::runner::Runner;
 use midas::saving;
 use midas::state::{Env, Feature};
@@ -26,63 +26,6 @@ use midas::util::{merged, round};
 use midas::workspace::Workspace;
 
 const F: &str = "MV2-900";
-
-fn git(d: &Path, args: &[&str]) -> String {
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(d)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        o.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    String::from_utf8(o.stdout).unwrap()
-}
-
-/// Real git, but no database, no services and no desktop.
-struct OnlyGit(Arc<Scripted>);
-impl Workspace for OnlyGit {
-    fn new_work_item(&self, slug: &str) -> Res<String> {
-        self.0.new_work_item(slug)
-    }
-    fn create(&self, fid: &str, slug: &str, base: Option<&str>) -> Res<Env> {
-        self.0.create(fid, slug, base)
-    }
-    fn adopt(&self, env: &mut Env) -> Res<()> {
-        envs::adopt(env)
-    }
-    fn assert_untouched(&self, env: &Env) -> Res<()> {
-        envs::assert_untouched(env)
-    }
-    fn changed(&self, env: &Env, whole: bool) -> Res<Files> {
-        envs::changed(env, whole)
-    }
-    fn discard(&self, env: &Env) -> Res<bool> {
-        self.0.discard(env)
-    }
-    fn slim(&self, _: &Env) {}
-    fn commit(&self, env: &mut Env, message: &str) -> Res<()> {
-        envs::commit(env, message)
-    }
-    fn checks(&self, env: &Env, c: &(dyn Fn() -> bool + Sync)) -> Res<Failures> {
-        self.0.checks(env, c)
-    }
-    fn ready(&self, _: &Env) -> Res<()> {
-        Ok(())
-    }
-    fn stack(&self, env: &Env, slot: Slot) -> Res<Arc<dyn Services>> {
-        self.0.stack(env, slot)
-    }
-    fn ai_spend(&self, env: &Env) -> Res<f64> {
-        self.0.ai_spend(env)
-    }
-    fn notify(&self, text: &str) {
-        self.0.notify(text);
-    }
-}
 
 struct World {
     d: PathBuf,

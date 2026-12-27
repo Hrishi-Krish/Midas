@@ -297,7 +297,11 @@ impl Runner {
             "--add-dir",
             &work,
         ]);
-        if ctx.project.of_agent(name).is_some() || name.starts_with("tester") {
+        // the reviewer changes nothing: no editing, and the guard keeps it out of the code
+        let reviewer = name.starts_with("reviewer-");
+        if reviewer {
+            cmd.args(["--disallowedTools", "Agent", "Edit"]);
+        } else if ctx.project.of_agent(name).is_some() || name.starts_with("tester") {
             cmd.args(["--disallowedTools", "Agent"]);
         }
         match &a.session {
@@ -307,7 +311,12 @@ impl Runner {
         cmd.current_dir(&env.ws)
             .env(
                 "AUTOBUILD_WRITABLE",
-                std::env::join_paths([&env.ws, &work]).map_err(|e| e.to_string())?,
+                std::env::join_paths(if reviewer {
+                    vec![&work]
+                } else {
+                    vec![&env.ws, &work]
+                })
+                .map_err(|e| e.to_string())?,
             )
             .env("AUTOBUILD_OFF_LIMITS", ctx.project.off_limits.join("\n"));
         if let Some(chrome) = os::chrome() {

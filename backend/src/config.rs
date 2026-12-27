@@ -16,7 +16,7 @@ const PAGE: &str = include_str!("../../ui/index.html");
 const ICON: &[u8] = include_bytes!("../../ui/midas.png");
 const BROWSER: &str = include_str!("../browser.mjs");
 const SETTINGS: &str = include_str!("../default-config.json");
-const PROMPTS: [(&str, &str); 9] = [
+const PROMPTS: [(&str, &str); 10] = [
     ("build", include_str!("../prompts/build.md")),
     ("commit", include_str!("../prompts/commit.md")),
     ("explain", include_str!("../prompts/explain.md")),
@@ -26,6 +26,7 @@ const PROMPTS: [(&str, &str); 9] = [
     ("spec", include_str!("../prompts/spec.md")),
     ("test", include_str!("../prompts/test.md")),
     ("triage", include_str!("../prompts/triage.md")),
+    ("review", include_str!("../prompts/review.md")),
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -62,6 +63,9 @@ pub struct Config {
     pub draft_model: String,
     #[serde(default = "draft_budget")]
     pub draft_budget_usd: f64,
+    /// Limit for one review before a merge.
+    #[serde(default = "review_budget")]
+    pub review_budget_usd: f64,
     /// After which steps a new task waits for the user. Not a setting; tests change it.
     #[serde(skip, default = "stops")]
     pub stops: Vec<String>,
@@ -85,6 +89,9 @@ fn draft_model() -> String {
 }
 fn draft_budget() -> f64 {
     0.25
+}
+fn review_budget() -> f64 {
+    3.0
 }
 fn stops() -> Vec<String> {
     vec!["brainstorm".into()]
