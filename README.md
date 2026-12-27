@@ -140,6 +140,14 @@ An example with two repositories in one folder:
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
+**Skills** lists the skills and plugins of this project (`.claude/skills`) and your personal ones (`~/.claude/skills`), and says what is wrong with them.
+- Click one to edit its files, add or delete files, check it, copy it to the other place, or delete it. Text you did not save stays while the page is open. A file that changed on disk meanwhile is not overwritten.
+- **New**: *Start from a template* makes a small one to fill in, free. *Write it with Claude* writes it from your description; *Change with Claude* does the same for one you have. Claude works on a copy, can only read and write files, and runs nothing. You see every change, can ask for more, and press *Apply* or *Discard*. Nothing is used before you apply it. Each request costs at most `skill_budget_usd` ($3, Opus; add it to `config.json` to change it).
+- The project's skills and plugins reach Midas's agents from their next turn on, except MCP servers in plugins, which the agents do not start. Personal ones are for your own Claude Code sessions.
+- Hooks, scripts and servers in them run programs on your computer. Read them before you apply a draft.
+- They are files in your own checkout, and Midas never commits `.claude/`: commit them yourself to share them.
+- Plugins installed from a marketplace are not listed, because an update would overwrite your changes. Of anything you delete or replace, a copy is kept in `removed-skills/` in Midas's folder for the project.
+
 **Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 
 ## Built with
@@ -160,6 +168,7 @@ An example with two repositories in one folder:
 | `backend/src/state.rs` | what is kept in `state.json`, also from earlier versions |
 | `backend/src/panel.rs`, `usage.rs` | what the page shows; costs and findings |
 | `backend/src/saving.rs` | commit, undo and push |
+| `backend/src/skills.rs`, `runner/craft.rs` | skills and plugins; the drafts Claude writes |
 | `backend/src/services.rs`, `accounts.rs` | your own services; test accounts |
 | `backend/src/guard.rs` | blocks what agents must not do |
 | `backend/prompts/` | the agents' instructions |

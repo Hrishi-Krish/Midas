@@ -6,6 +6,7 @@ mod actions;
 mod agents;
 mod build;
 mod choose;
+mod craft;
 mod explain;
 mod marks;
 mod report;
@@ -432,7 +433,7 @@ impl Runner {
             .max_features_per_run
             .filter(|n| *n > 0 && c.built_now + usize::from(cur.is_some_and(|f| !f.queued)) >= *n);
         json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "tiers": cfg.tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
-            "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 7, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts,
+            "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
             "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about()})
     }
 
@@ -492,6 +493,7 @@ impl Runner {
                 .chain(&c.s.triage)
                 .filter(|f| f.work.is_some())
                 .map(|f| (f.id.clone(), f.work(), f.steps.keys().cloned().collect()))
+                .chain([("SKILLS".into(), self.ctx.data.join("skills"), vec![])])
                 .collect()
         };
         if let Some(new) = hold(&self.usage).refresh(&tasks) {
@@ -641,6 +643,12 @@ impl Core {
             }
             if f.git.draft.as_ref().is_some_and(|d| d.state == "working") {
                 f.git.draft = None;
+            }
+        }
+        if let Some(x) = self.s.craft.as_mut().filter(|x| x.working()) {
+            x.state = "failed".into();
+            if let Some(w) = x.wishes.last_mut() {
+                w.error = "Midas was closed before it was done. Ask it to go on.".into();
             }
         }
         // An earlier version took a change that needs no code for a failure.

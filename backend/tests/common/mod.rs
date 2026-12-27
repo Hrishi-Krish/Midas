@@ -79,6 +79,7 @@ pub fn ctx(d: &Path) -> Ctx {
         ),
     );
     ctx.url_file = d.join("url");
+    ctx.personal = d.join("personal"); // never the real one
     ctx
 }
 

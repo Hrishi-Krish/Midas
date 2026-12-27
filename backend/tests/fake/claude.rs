@@ -55,6 +55,24 @@ fn main() {
     let sid = after("--resume").or_else(|| after("--session-id")).unwrap();
     emit(json!({"type": "system", "subtype": "init", "session_id": sid}));
     let msg = heard();
+    if after("--tools").is_some_and(|x| x.contains("Write")) {
+        // writes a skill or plugin: the files in `craft`, into the folder it was started in
+        note(sc.join("asks.log"), json!({"args": args[1..], "msg": msg}));
+        if msg.contains("slow") {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
+        let text = fs::read_to_string(sc.join("craft")).unwrap_or_else(|_| "{}".into());
+        let files: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+        for (file, text) in files {
+            fs::create_dir_all(Path::new(&file).parent().unwrap()).unwrap();
+            fs::write(file, text.as_str().unwrap()).unwrap();
+        }
+        let cost = if has("--resume") { 0.5 } else { 0.3 }; // the bill of the whole session
+        emit(
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "I wrote it.", "total_cost_usd": cost, "modelUsage": {"x": {"inputTokens": 10, "outputTokens": 5}}}),
+        );
+        end();
+    }
     if has("--tools") {
         // a question from the user: read-only, and never the original conversation
         note(sc.join("asks.log"), json!({"args": args[1..], "msg": msg}));

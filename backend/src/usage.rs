@@ -14,7 +14,7 @@ use crate::project::Project;
 use crate::re;
 use crate::util::{field, list, local, now, number, round, text, truthy, whole};
 
-pub const STEP: [(&str, &str); 12] = [
+pub const STEP: [(&str, &str); 13] = [
     ("triage", "Order the queue"),
     ("spec", "Brainstorm"),
     ("respec", "Redo the brainstorm"),
@@ -27,16 +27,18 @@ pub const STEP: [(&str, &str); 12] = [
     ("retest", "Test again"),
     ("explain", "Explain to you"),
     ("draft", "Draft commit messages"),
+    ("skill", "Write skills"),
 ];
 /// Work that went backwards.
 const BACK: [&str; 5] = ["respec", "replan", "decide", "fix", "retest"];
-const ROLE: [(&str, &str); 6] = [
+const ROLE: [(&str, &str); 7] = [
     ("triage", "Queue planner"),
     ("brainstorm", "Brainstormer"),
     ("planner", "Planner"),
     ("tester", "Tester"),
     ("explain", "Explainer"),
     ("draft", "Commit drafter"),
+    ("writer", "Skill writer"),
 ];
 
 fn step_name(id: &str) -> &str {
@@ -631,7 +633,7 @@ impl Usage {
     fn findings(&self, all: &[Row]) -> Vec<Value> {
         let runs: Vec<&Row> = all
             .iter()
-            .filter(|x| !["explain", "draft"].contains(&x.step.as_str()))
+            .filter(|x| !["explain", "draft", "skill"].contains(&x.step.as_str()))
             .collect();
         let logs = || {
             self.logs.iter().filter(|(_, log)| {

@@ -1,5 +1,6 @@
 //! Committing and pushing a task from the page. A commit stays on this computer until the user pushes it. Nothing here merges, forces or opens a merge request.
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -305,6 +306,41 @@ fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
             }
         })
         .collect()
+}
+
+/// What is different between two folders. Works in a repo of its own, so neither folder is touched.
+pub fn between(was: &Path, now: &Path) -> Res<Vec<Row>> {
+    let tmp = tempfile::tempdir()?;
+    let go = |at: &Path, index: &str, args: &[&str]| -> Res<String> {
+        let mut c = Command::new("git");
+        c.args(["-c", "core.quotepath=off", "-c", "core.autocrlf=false"])
+            .args(args)
+            .current_dir(at)
+            .env("GIT_DIR", tmp.path().join("repo"))
+            .env("GIT_WORK_TREE", at)
+            .env("GIT_INDEX_FILE", tmp.path().join(index));
+        let r = capture(c, None, false, Duration::from_secs(60))?;
+        if r.ok {
+            Ok(r.out)
+        } else {
+            Err(EnvError(r.err))
+        }
+    };
+    go(tmp.path(), "x", &["init", "-q"])?;
+    let tree = |at: &Path, index: &str| -> Res<String> {
+        go(at, index, &["add", "--all", "--force", "."])?;
+        Ok(go(at, index, &["write-tree"])?.trim().into())
+    };
+    let (a, b) = (tree(was, "a")?, tree(now, "b")?);
+    let diff = |more: &[&str]| {
+        let how = ["diff", "--no-renames", "--no-ext-diff", "--no-color"];
+        go(now, "b", &[&how, more, &[a.as_str(), b.as_str()]].concat())
+    };
+    Ok(split(
+        &diff(&["--name-status", "-z"])?,
+        &diff(&["--numstat", "-z"])?,
+        &diff(&[])?,
+    ))
 }
 
 #[derive(Debug)]

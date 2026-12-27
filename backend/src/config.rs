@@ -8,6 +8,7 @@ use serde::Deserialize;
 use crate::os;
 use crate::process::{Proc, hold};
 use crate::project::{Project, Repo};
+use crate::skills;
 use crate::state::Feature;
 use crate::util::{expand, realpath, short_hash};
 
@@ -16,12 +17,13 @@ const PAGE: &str = include_str!("../../ui/index.html");
 const ICON: &[u8] = include_bytes!("../../ui/midas.png");
 const BROWSER: &str = include_str!("../browser.mjs");
 const SETTINGS: &str = include_str!("../default-config.json");
-const PROMPTS: [(&str, &str); 8] = [
+const PROMPTS: [(&str, &str); 9] = [
     ("build", include_str!("../prompts/build.md")),
     ("commit", include_str!("../prompts/commit.md")),
     ("explain", include_str!("../prompts/explain.md")),
     ("plan", include_str!("../prompts/plan.md")),
     ("rules", include_str!("../prompts/rules.md")),
+    ("skill", include_str!("../prompts/skill.md")),
     ("spec", include_str!("../prompts/spec.md")),
     ("test", include_str!("../prompts/test.md")),
     ("triage", include_str!("../prompts/triage.md")),
@@ -61,6 +63,9 @@ pub struct Config {
     pub draft_model: String,
     #[serde(default = "draft_budget")]
     pub draft_budget_usd: f64,
+    /// For each request to write or change a skill or plugin.
+    #[serde(default = "skill_budget")]
+    pub skill_budget_usd: f64,
     /// After which steps a new task waits for the user. Not a setting; tests change it.
     #[serde(skip, default = "stops")]
     pub stops: Vec<String>,
@@ -84,6 +89,9 @@ fn draft_model() -> String {
 }
 fn draft_budget() -> f64 {
     0.25
+}
+fn skill_budget() -> f64 {
+    3.0
 }
 fn stops() -> Vec<String> {
     vec!["brainstorm".into()]
@@ -137,6 +145,8 @@ pub struct Ctx {
     /// The task list, the report and each task's folder.
     pub data: PathBuf,
     pub features: PathBuf,
+    /// The user's own skills, for all their projects.
+    pub personal: PathBuf,
     /// This program, for the hook that guards the agents.
     pub program: PathBuf,
     pub url_file: PathBuf,
@@ -210,6 +220,7 @@ impl Ctx {
         Ok(Ctx {
             home: home.to_path_buf(),
             features: data.join("features"),
+            personal: skills::personal_dir(),
             program: std::env::current_exe().unwrap_or_else(|_| "midas".into()),
             url_file: std::env::var_os("MIDAS_URL_FILE")
                 .filter(|x| !x.is_empty())

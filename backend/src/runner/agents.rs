@@ -1,7 +1,7 @@
 //! Running agents: one process per turn, one conversation per agent, one result file per step.
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,25 +117,29 @@ pub(super) fn follow(
     rest
 }
 
+/// Opens `logs/<name>.jsonl` in a work folder and writes the line that says what comes next.
+pub(super) fn open_log_in(work: &Path, name: &str, mut mark: Value) -> std::io::Result<fs::File> {
+    let dir = work.join("logs");
+    fs::create_dir_all(&dir)?;
+    let mut raw = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join(format!("{name}.jsonl")))?;
+    (mark["type"], mark["at"]) = (json!("autobuild"), json!(now()));
+    write!(raw, "\n{mark}\n")?;
+    Ok(raw)
+}
+
+/// The hook that keeps an agent's edits inside its folders. guard.rs answers it.
+pub(super) fn guard_hook(program: &Path) -> Value {
+    let command = format!("{} guard", quoted(&os::slashes(&program.to_string_lossy())));
+    json!({"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]})
+}
+
 impl Runner {
     /// An agent's log, with a line that says what it is about to do. usage.rs reads this.
-    pub(super) fn open_log(
-        &self,
-        fid: &str,
-        name: &str,
-        mut mark: Value,
-    ) -> std::io::Result<fs::File> {
-        let dir = self
-            .read(fid, super::super::state::Feature::work)
-            .join("logs");
-        fs::create_dir_all(&dir)?;
-        let mut raw = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(dir.join(format!("{name}.jsonl")))?;
-        (mark["type"], mark["at"]) = (json!("autobuild"), json!(now()));
-        write!(raw, "\n{mark}\n")?;
-        Ok(raw)
+    pub(super) fn open_log(&self, fid: &str, name: &str, mark: Value) -> std::io::Result<fs::File> {
+        open_log_in(&self.read(fid, crate::state::Feature::work), name, mark)
     }
 
     /// Fills in a prompt from the prompts.
@@ -288,7 +292,7 @@ impl Runner {
         ]);
         let settings = json!({
             "permissions": {"allow": allow, "deny": deny},
-            "hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": format!("{} guard", quoted(&os::slashes(&ctx.program.to_string_lossy()))), "timeout": 10}]}]}});
+            "hooks": guard_hook(&ctx.program)});
         let mut cmd = claude(&ctx.tools.claude, &a.model);
         cmd.args([
             "--permission-mode",
@@ -300,6 +304,9 @@ impl Runner {
             "--add-dir",
             &work,
         ]);
+        for x in crate::skills::for_agents(ctx) {
+            cmd.arg("--plugin-dir").arg(x);
+        }
         if ctx.project.of_agent(name).is_some() || name.starts_with("tester") {
             cmd.args(["--disallowedTools", "Agent"]);
         }

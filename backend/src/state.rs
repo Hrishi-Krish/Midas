@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::project::Project;
 use crate::re;
+use crate::skills::{Kind, Place};
 use crate::util::parse_clock;
 
 pub type Texts = IndexMap<String, String>;
@@ -33,6 +34,9 @@ pub struct State {
     pub active: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage: Option<Feature>,
+    /// The skill or plugin that Claude wrote and the user has not applied yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub craft: Option<Craft>,
     /// The project these tasks belong to. Not kept here; its own file says what it is.
     #[serde(skip)]
     pub project: Arc<Project>,
@@ -42,6 +46,52 @@ pub struct State {
 
 fn yes() -> bool {
     true
+}
+
+/// A draft of a skill or plugin.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Craft {
+    pub place: Place,
+    pub kind: Kind,
+    pub name: String,
+    pub new: bool,
+    /// working, done or failed
+    pub state: String,
+    pub wishes: Vec<Wish>,
+    #[serde(default)]
+    pub session: Option<String>,
+    /// What the session cost so far.
+    #[serde(default)]
+    pub total: f64,
+}
+
+/// What the user asked for, and Claude's answer.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wish {
+    pub text: String,
+    pub reply: String,
+    pub error: String,
+    pub cost: f64,
+    pub at: f64,
+}
+
+impl Craft {
+    pub fn new(place: Place, kind: Kind, name: String, new: bool) -> Craft {
+        Craft {
+            place,
+            kind,
+            name,
+            new,
+            state: String::new(),
+            wishes: vec![],
+            session: None,
+            total: 0.0,
+        }
+    }
+    pub fn working(&self) -> bool {
+        self.state == "working"
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -417,6 +467,7 @@ impl State {
             alerts: true,
             active: None,
             triage: None,
+            craft: None,
             project: Arc::default(),
             other: Map::new(),
         }

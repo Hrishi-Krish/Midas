@@ -12,6 +12,7 @@ pub mod runner;
 pub mod saving;
 pub mod server;
 pub mod services;
+pub mod skills;
 pub mod state;
 pub mod usage;
 pub mod util;
