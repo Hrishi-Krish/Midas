@@ -7,6 +7,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use midas::config::{Config, Ctx, Slot};
-use midas::envs::{Failures, Files, Services};
+use midas::envs::{self, Failures, Files, Services};
 use midas::process::{EnvError, Res};
 use midas::runner::Runner;
 use midas::state::Env;
@@ -193,6 +194,64 @@ impl Workspace for Scripted {
     }
     fn notify(&self, text: &str) {
         self.alerts.lock().unwrap().push(text.into());
+    }
+}
+
+/// Runs git in a folder, for a test that sets up or looks at a repository.
+pub fn git(d: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(d)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// Real git, but no database, no services and no desktop.
+pub struct OnlyGit(pub Arc<Scripted>);
+impl Workspace for OnlyGit {
+    fn new_work_item(&self, slug: &str) -> Res<String> {
+        self.0.new_work_item(slug)
+    }
+    fn create(&self, fid: &str, slug: &str, base: Option<&str>) -> Res<Env> {
+        self.0.create(fid, slug, base)
+    }
+    fn adopt(&self, env: &mut Env) -> Res<()> {
+        envs::adopt(env)
+    }
+    fn assert_untouched(&self, env: &Env) -> Res<()> {
+        envs::assert_untouched(env)
+    }
+    fn changed(&self, env: &Env, whole: bool) -> Res<Files> {
+        envs::changed(env, whole)
+    }
+    fn discard(&self, env: &Env) -> Res<bool> {
+        self.0.discard(env)
+    }
+    fn slim(&self, _: &Env) {}
+    fn commit(&self, env: &mut Env, message: &str) -> Res<()> {
+        envs::commit(env, message)
+    }
+    fn checks(&self, env: &Env, c: &(dyn Fn() -> bool + Sync)) -> Res<Failures> {
+        self.0.checks(env, c)
+    }
+    fn ready(&self, _: &Env) -> Res<()> {
+        Ok(())
+    }
+    fn stack(&self, env: &Env, slot: Slot) -> Res<Arc<dyn Services>> {
+        self.0.stack(env, slot)
+    }
+    fn ai_spend(&self, env: &Env) -> Res<f64> {
+        self.0.ai_spend(env)
+    }
+    fn notify(&self, text: &str) {
+        self.0.notify(text);
     }
 }
 
