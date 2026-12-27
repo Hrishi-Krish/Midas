@@ -235,16 +235,16 @@ impl Runner {
         Ok(ok)
     }
 
-    fn stage(&self, fid: &str, text: &str) {
+    pub(super) fn stage(&self, fid: &str, text: &str) {
         self.lock().stage(fid, text);
     }
 
-    fn env(&self, fid: &str) -> Go<Env> {
+    pub(super) fn env(&self, fid: &str) -> Go<Env> {
         self.read(fid, |f| f.env.clone())
             .ok_or_else(|| Halt::Failed("the task has no workspace".into()))
     }
 
-    fn untouched(&self, fid: &str) -> Go<()> {
+    pub(super) fn untouched(&self, fid: &str) -> Go<()> {
         Ok(self.ws.assert_untouched(&self.env(fid)?)?)
     }
 

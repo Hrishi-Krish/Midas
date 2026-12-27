@@ -15,14 +15,14 @@ use crate::state::{Draft, Feature, Texts};
 use crate::util::{field, head, now, number, strings, tail, truthy};
 
 /// A message to start from when nobody drafts one.
-fn plain(f: &Feature, repo: &str, st: &Status) -> String {
+pub(super) fn plain(f: &Feature, repo: &str, st: &Status) -> String {
     f.git
         .msg
         .get(repo)
         .filter(|x| !x.is_empty())
         .cloned()
         .unwrap_or_else(|| {
-            let kind = if f.is(&["built", "approved"]) {
+            let kind = if f.is(&["built", "approved"]) || f.landing() {
                 "feat"
             } else {
                 "wip"
@@ -328,30 +328,36 @@ impl Runner {
         });
         let (me, fid) = (self.clone(), fid.to_string());
         std::thread::spawn(move || {
-            let mut d = Draft {
-                state: "failed".into(),
-                text: Texts::default(),
-                error: String::new(),
-                cost: 0.0,
-            };
-            if let Err(Halt::Failed(e)) = me.write_draft(&fid, &repos, &mut d) {
-                d.error = head(&e, 300).into();
-            }
+            let d = me.drafted(&fid, &repos);
             let mut c = me.lock();
-            if let Some(Some(p)) = c.asking.remove(&format!("{fid}:draft")) {
-                std::thread::spawn(move || p.kill()); // does nothing if it has ended
-            }
-            if !d.text.is_empty() {
-                (d.state, d.error) = ("done".into(), String::new());
-            } else if d.error.is_empty() {
-                d.error = "No draft came. Try again, or write it yourself.".into();
-            }
-            let f = c.fm(&fid);
-            f.spent += d.cost;
-            f.git.draft = Some(d);
+            c.fm(&fid).git.draft = Some(d);
             c.save();
         });
         None
+    }
+
+    /// Have the messages written and tidy up afterwards. The cost counts for the task.
+    pub(super) fn drafted(&self, fid: &str, repos: &[(String, Vec<String>)]) -> Draft {
+        let mut d = Draft {
+            state: "failed".into(),
+            text: Texts::default(),
+            error: String::new(),
+            cost: 0.0,
+        };
+        if let Err(Halt::Failed(e)) = self.write_draft(fid, repos, &mut d) {
+            d.error = head(&e, 300).into();
+        }
+        let mut c = self.lock();
+        if let Some(Some(p)) = c.asking.remove(&format!("{fid}:draft")) {
+            std::thread::spawn(move || p.kill()); // does nothing if it has ended
+        }
+        if !d.text.is_empty() {
+            (d.state, d.error) = ("done".into(), String::new());
+        } else if d.error.is_empty() {
+            d.error = "No draft came. Try again, or write it yourself.".into();
+        }
+        c.fm(fid).spent += d.cost;
+        d
     }
 
     fn write_draft(&self, fid: &str, repos: &[(String, Vec<String>)], out: &mut Draft) -> Go<()> {
