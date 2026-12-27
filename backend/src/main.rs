@@ -4,7 +4,8 @@ use std::process::{Command, Stdio, exit};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use midas::config::{Ctx, find_home};
+use midas::config::{Ctx, Tools, find_home};
+use midas::health::{self, Level};
 use midas::os::{self, Quit};
 use midas::process::detach;
 use midas::project::FILE;
@@ -22,6 +23,7 @@ const HELP: &str = "Midas builds a project's tasks one at a time with Claude age
   midas run --idle       the same, but wait for Start building
   midas run --no-open    do not open the browser
   midas init             write what Midas found out about the project to midas.json, for you to change
+  midas check            say what is missing on this computer and how to fix it; changes nothing
 
   --project <folder>     with any of these: the project to work on
                          Without it: the project whose folder you are in, or else \"project\" in config.json
@@ -39,12 +41,13 @@ fn main() {
     let has = |x: &str| args.iter().any(|a| a == x);
     let at = args.iter().position(|a| a == "--project");
     let project = at.and_then(|i| args.get(i + 1)).map(String::as_str);
-    let load = || {
+    let named = || {
         if at.is_some() && project.is_none() {
-            return Err("Name the project's folder after --project.".into());
+            return Err("Name the project's folder after --project.".to_string());
         }
-        Ctx::load(&find_home(), project)
+        Ok(())
     };
+    let load = || named().and_then(|()| Ctx::load(&find_home(), project));
     let done = match args.first().map(String::as_str) {
         Some("guard") => exit(guard::main()),
         _ if has("--help") || has("-h") => {
@@ -58,12 +61,31 @@ fn main() {
         Some("app") => load().and_then(|ctx| app::open(&ctx, !has("--no-window"))),
         Some("run") => load().and_then(|ctx| run(ctx, token, has("--idle"), !has("--no-open"))),
         Some("init") => load().and_then(|ctx| init(&ctx)),
+        Some("check") => named().map(|()| exit(check(project))),
         Some(other) => Err(format!("There is no \"{other}\".\n\n{HELP}")),
     };
     if let Err(why) = done {
         eprintln!("{why}");
         exit(1);
     }
+}
+
+/// Prints what is here and what is missing. Returns the exit code: 1 if something has to be fixed.
+fn check(project: Option<&str>) -> i32 {
+    let rows = health::look(&find_home(), project, &Tools::default());
+    let line = |text: &str| text.replace(['\r', '\n'], " ");
+    for row in &rows {
+        let word = match row.level {
+            Level::Fix => "Fix",
+            Level::Look => "Look",
+            Level::Ok => "OK",
+        };
+        println!("  {word:<6}{}: {}", line(&row.name), line(&row.detail));
+        if !row.fix.is_empty() {
+            println!("        {}", line(&row.fix));
+        }
+    }
+    i32::from(rows.iter().any(|x| x.level == Level::Fix))
 }
 
 /// Writes the project file, so that the user can change what was found.
@@ -163,16 +185,19 @@ fn run(mut ctx: Ctx, token: Option<String>, idle: bool, open: bool) -> Result<()
     while !work.is_finished() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let relaunch = {
+    let (relaunch, resume) = {
         let mut c = r.lock();
         c.save();
         c.report();
-        c.relaunch
+        (c.relaunch, c.resume)
     };
     if relaunch {
+        let idle: &[&str] = if resume { &[] } else { &["--idle"] };
         let done = os::replace(
             Command::new(&ctx.program)
-                .args(["run", "--idle", "--no-open", "--project"])
+                .arg("run")
+                .args(idle)
+                .args(["--no-open", "--project"])
                 .arg(&ctx.root)
                 .env(TOKEN, &r.token)
                 .env("MIDAS_HOME", &ctx.home),

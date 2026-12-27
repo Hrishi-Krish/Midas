@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{Go, Halt, Key, Runner, said};
 use crate::os;
 use crate::panel;
-use crate::process::{Proc, hold};
+use crate::process::{self, Proc, hold};
 use crate::re;
 use crate::state::{Agent, Pending, Question};
 use crate::util::{
@@ -76,10 +76,7 @@ fn new_id() -> String {
 
 /// The options every use of Claude shares.
 pub(super) fn claude(program: &str, model: &str) -> Command {
-    let mut c = Command::new(os::program(program));
-    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("CLAUDE")) {
-        c.env_remove(k);
-    }
+    let mut c = process::claude(program);
     c.args([
         "-p",
         "--input-format",
@@ -307,7 +304,11 @@ impl Runner {
         for x in crate::skills::for_agents(ctx) {
             cmd.arg("--plugin-dir").arg(x);
         }
-        if ctx.project.of_agent(name).is_some() || name.starts_with("tester") {
+        // the reviewer changes nothing: no editing, and the guard keeps it out of the code
+        let reviewer = name.starts_with("reviewer-");
+        if reviewer {
+            cmd.args(["--disallowedTools", "Agent", "Edit"]);
+        } else if ctx.project.of_agent(name).is_some() || name.starts_with("tester") {
             cmd.args(["--disallowedTools", "Agent"]);
         }
         match &a.session {
@@ -317,7 +318,12 @@ impl Runner {
         cmd.current_dir(&env.ws)
             .env(
                 "AUTOBUILD_WRITABLE",
-                std::env::join_paths([&env.ws, &work]).map_err(|e| e.to_string())?,
+                std::env::join_paths(if reviewer {
+                    vec![&work]
+                } else {
+                    vec![&env.ws, &work]
+                })
+                .map_err(|e| e.to_string())?,
             )
             .env("AUTOBUILD_OFF_LIMITS", ctx.project.off_limits.join("\n"));
         if let Some(chrome) = os::chrome() {
@@ -621,7 +627,9 @@ impl Runner {
                     .iter()
                     .filter(|q| ids.contains(&q.id))
                     .collect::<Vec<_>>();
-            if first.iter().any(|q| q.state == "open") {
+            // in auto mode most answers come at once, so there is nothing to tell the user
+            let alone = c.s.auto_mode.decides() && first.iter().all(|q| q.can_guess());
+            if !alone && first.iter().any(|q| q.state == "open") {
                 let asks = format!(
                     "{fid}: the {} asks: {}",
                     panel::title(&self.ctx.project, agent),
@@ -638,15 +646,14 @@ impl Runner {
         loop {
             self.gate(Some(fid))?;
             let mut c = self.lock();
-            for q in
-                c.s.questions
-                    .iter_mut()
-                    .filter(|q| ids.contains(&q.id) && q.state == "open" && now() > q.deadline)
-            {
-                if q.on_timeout == "skip" || q.recommended.is_empty() {
-                    q.state = "parked".into();
-                } else {
+            let alone = c.s.auto_mode.decides(); // nobody is there to wait for
+            for q in c.s.questions.iter_mut().filter(|q| {
+                ids.contains(&q.id) && q.state == "open" && (alone || now() > q.deadline)
+            }) {
+                if q.can_guess() {
                     (q.state, q.answer) = ("auto".into(), Some(q.recommended.clone()));
+                } else {
+                    q.state = "parked".into();
                 }
             }
             if !c

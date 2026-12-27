@@ -1,4 +1,4 @@
-//! Committing, undoing, pushing and drafting messages, from the page.
+//! Committing, undoing, pushing (with the latest of the target branch merged in first) and drafting messages, from the page.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,14 +15,14 @@ use crate::state::{Draft, Feature, Texts};
 use crate::util::{field, head, now, number, strings, tail, truthy};
 
 /// A message to start from when nobody drafts one.
-fn plain(f: &Feature, repo: &str, st: &Status) -> String {
+pub(super) fn plain(f: &Feature, repo: &str, st: &Status) -> String {
     f.git
         .msg
         .get(repo)
         .filter(|x| !x.is_empty())
         .cloned()
         .unwrap_or_else(|| {
-            let kind = if f.is(&["built", "approved"]) {
+            let kind = if f.is(&["built", "approved"]) || f.landing() {
                 "feat"
             } else {
                 "wip"
@@ -209,12 +209,12 @@ impl Runner {
         look().unwrap_or_else(|e| json!({"error": tail(&e.0, 600)}))
     }
 
-    /// Send the commits the user confirmed to the task's branch on GitLab.
+    /// Send the commits the user confirmed to the task's branch on GitLab, after merging in the latest of the branch they are meant for.
     pub(super) fn push(self: &Arc<Self>, c: &mut Held, fid: &str, shas: &Value) -> Refused {
         if let Some(why) = c.refuse_git(fid, true) {
             return Some(why);
         }
-        let env = c.f(fid).env.clone()?;
+        let mut env = c.f(fid).env.clone()?;
         let shas: Vec<(String, String)> = shas
             .as_object()
             .into_iter()
@@ -249,7 +249,20 @@ impl Runner {
         let (me, fid) = (self.clone(), fid.to_string());
         std::thread::spawn(move || {
             for (repo, sha) in shas {
-                let done = saving::push(&env, &repo, &sha);
+                let pulled = saving::pull(&mut env, &repo, &sha);
+                if pulled.is_ok() {
+                    let mut c = me.lock();
+                    c.fm(&fid).env = Some(env.clone());
+                    if matches!(pulled, Ok(Some(_))) {
+                        c.event(&format!(
+                            "{fid}: merged the latest {} into its branch in {repo}, before the push",
+                            env.target(&repo)
+                        ));
+                    }
+                    c.save(); // the branch has moved, whatever comes of the push
+                }
+                let done = pulled
+                    .and_then(|new| saving::push(&env, &repo, new.as_deref().unwrap_or(&sha)));
                 let mut c = me.lock();
                 let g = &mut c.fm(&fid).git;
                 match done {
@@ -315,30 +328,36 @@ impl Runner {
         });
         let (me, fid) = (self.clone(), fid.to_string());
         std::thread::spawn(move || {
-            let mut d = Draft {
-                state: "failed".into(),
-                text: Texts::default(),
-                error: String::new(),
-                cost: 0.0,
-            };
-            if let Err(Halt::Failed(e)) = me.write_draft(&fid, &repos, &mut d) {
-                d.error = head(&e, 300).into();
-            }
+            let d = me.drafted(&fid, &repos);
             let mut c = me.lock();
-            if let Some(Some(p)) = c.asking.remove(&format!("{fid}:draft")) {
-                std::thread::spawn(move || p.kill()); // does nothing if it has ended
-            }
-            if !d.text.is_empty() {
-                (d.state, d.error) = ("done".into(), String::new());
-            } else if d.error.is_empty() {
-                d.error = "No draft came. Try again, or write it yourself.".into();
-            }
-            let f = c.fm(&fid);
-            f.spent += d.cost;
-            f.git.draft = Some(d);
+            c.fm(&fid).git.draft = Some(d);
             c.save();
         });
         None
+    }
+
+    /// Have the messages written and tidy up afterwards. The cost counts for the task.
+    pub(super) fn drafted(&self, fid: &str, repos: &[(String, Vec<String>)]) -> Draft {
+        let mut d = Draft {
+            state: "failed".into(),
+            text: Texts::default(),
+            error: String::new(),
+            cost: 0.0,
+        };
+        if let Err(Halt::Failed(e)) = self.write_draft(fid, repos, &mut d) {
+            d.error = head(&e, 300).into();
+        }
+        let mut c = self.lock();
+        if let Some(Some(p)) = c.asking.remove(&format!("{fid}:draft")) {
+            std::thread::spawn(move || p.kill()); // does nothing if it has ended
+        }
+        if !d.text.is_empty() {
+            (d.state, d.error) = ("done".into(), String::new());
+        } else if d.error.is_empty() {
+            d.error = "No draft came. Try again, or write it yourself.".into();
+        }
+        c.fm(fid).spent += d.cost;
+        d
     }
 
     fn write_draft(&self, fid: &str, repos: &[(String, Vec<String>)], out: &mut Draft) -> Go<()> {

@@ -8,7 +8,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::runner::Runner;
 use crate::skills::{self, Place};
 use crate::util::{decode, field};
-use crate::{accounts, panel, re, services};
+use crate::{accounts, health, panel, re, services};
 
 /// Starts answering in the background. Returns the page's address.
 pub fn serve(runner: &Arc<Runner>, port: u16) -> Result<String, String> {
@@ -111,6 +111,14 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
     match url {
         "/state" => return Some(runner.view()),
         "/usage" => return Some(runner.usage_view()),
+        "/health" => {
+            let root = runner.ctx.root.to_string_lossy();
+            return Some(json!(health::look(
+                &runner.ctx.home,
+                Some(&root),
+                &runner.ctx.tools
+            )));
+        }
         "/accounts" => {
             let (active, trying) = runner.running();
             return Some(accounts::view(

@@ -24,9 +24,21 @@ It opens as its own window (Chrome, Chromium, Brave or Edge; otherwise a tab in 
 - `midas app --install --project <folder>` adds it to your apps for that project: the app menu on Linux, `~/Applications` on macOS, the Start menu on Windows.
 - *Stop building* ends the agents and keeps the page open. *Close Midas completely* is at the bottom of the Services tab.
 
+**As a Mac app.** On macOS, Midas can also be an app of its own, without a browser. Building it needs Node (for `npx`) as well as Rust:
+
+```bash
+desktop/build.sh
+```
+
+That makes `desktop/target/release/bundle/macos/Midas.app`, with the `midas` program inside; move it to your Applications folder. It opens the project named in `config.json`, or goes back to it if it is already running. Closing the window leaves the program running here too. The app is signed for this Mac only, so macOS will warn about it on another one.
+
 **Which project?** The one named with `--project <folder>`, or else the one whose folder you are in, or else `project` in `config.json`.
 
 **Which system?** macOS, Linux and Windows. The tests have run on macOS only; on Linux and Windows the program has been compiled and checked by the compiler, but not yet run.
+
+## When something does not work
+
+Run `midas check` in your project's folder, or open *What Midas needs* on the Services tab. Both look at Claude Code (installed and signed in), git, the programs under `needs`, free disk space, the ports of test builds, the project folder and each base branch, and say how to fix what is missing. They only look and change nothing. `midas check` ends with exit code 1 if something has to be fixed, and otherwise 0.
 
 ## Plug in a project
 
@@ -70,6 +82,7 @@ An example with two repositories in one folder:
 | `repos` | `key` is the folder (`path` if it differs, `"."` for the project itself), `id` the capital letters of its agents, `copy` what git ignores and a copy needs |
 | `checks` | `run` in the repo's folder. `pick` is a pattern for the lines worth showing, `when` runs it only if that file changed, `first` runs it before the others |
 | `prepare`, `remove`, `before_services` | commands for a new copy, before an unused copy is removed, and before its services start |
+| `after_merge` | commands that run after *Review and merge for me* has merged a task, such as building and installing the project |
 | `env` | variables for a task's copy. Your own checkout never gets them |
 | `services` | what *Services*, *Try it* and the test step start. `ready` is the address that answers once it is up |
 | `open` | the service whose page is opened; without it, the last one with a port |
@@ -97,6 +110,7 @@ An example with two repositories in one folder:
 | The project's checks; failures go back to the builder (2 rounds) | program, no AI cost |
 | `test_cases.md`, then testing on a local build | Sonnet, $2 cap |
 | Report, then the next task | program |
+| [Review and merge](#review-and-merge-for-me), only for a task where you ask for it | Opus reviews ($3 cap), then program |
 
 ## On the page
 
@@ -128,15 +142,48 @@ An example with two repositories in one folder:
 **Saving the work**, on a task's page under *Save the work*
 - **Commit**: *Review and commit* shows every changed file with its changes. Untick what should stay out. Each repo gets its own message; *Draft with AI* writes them from the ticked changes with a small model (`draft_model`, at most `draft_budget_usd`, $0.25, per draft; usually well under a cent). What you see is exactly what is committed. If files change while the window is open, it asks you to look again.
 - A commit stays on this computer. *Undo* takes back the last one made in Midas as long as it is not pushed; the changes and the message are kept. Tasks that are built, approved, paused or failed can be committed; not while agents work on them.
-- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. It goes to the task's own branch, never forces, and opens no merge or pull request.
-- **Merge** happens on your git server. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged.
+- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. First the latest of the branch the work is meant for (such as `dev`) is fetched and merged into the task's branch, so that conflicts show up here and not on the server. If they conflict, nothing is pushed, the files stay as they were, and the card names the files to settle. The checks are not run again after the merge. *Push* sends the task's own branch, never forces, and opens no merge or pull request.
+- **Merge** happens on your git server, unless you use *Review and merge for me*. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged.
 - `.env` files, keys, `CLAUDE.md`, `AGENTS.md`, `.gitignore`, `.claude/` and `graphify-out/` are always left out.
 - Commits you make in an editor or a terminal show up here too.
+
+### Review and merge for me
+
+You can ask Midas to do everything after "built" for you, one task at a time. On a task that is not built yet, tick *Review and merge for me* on its page. On a built or approved task, press the button of the same name, on its page or in *Needs you*, and confirm. It is never on by itself, also not for tasks that the backlog picks.
+
+"dev" below means the branch the task started from (`base`). **It pushes to that branch.**
+
+1. **Before it starts:** failed checks or test cases, or testing that was cut short, stop it. So do commits on your own local dev that the server does not have. Checks or a test that you skipped or marked as done do not.
+2. **Review:** a new agent (Opus, at most `review_budget_usd`, $3, per review; set it in `config.json`) reads the brief, plan, test results and all changes. It changes nothing. It lists what must be fixed, and smaller remarks that do not hold anything up.
+3. **Commit:** exactly the files that were reviewed, with a drafted message.
+4. **Update:** the latest dev is merged into the task's branch, in every repo. If that brought something in, the project's checks run again.
+5. **Merge:** the task's branch is pushed, then merged into dev with a merge commit, which is pushed. Nothing is ever forced. The task moves to *Merged*.
+6. **Your dev:** your local dev is moved forward. A checkout that is on another branch, or has changes in the way, is left as it is, and you are told.
+7. **After the merge:** the project's `after_merge` commands run. Then those of your own services that were running from an updated checkout are restarted.
+
+It takes its turn like any other work, so *Pause*, *Stop building* and the usage limit apply, and after a restart it goes on where it was. *Turn off* stops it until the merge begins.
+
+**What stops it:** a finding that must be fixed (*Send back to be fixed* starts a change round, after which it is reviewed again), files that change during the review, a conflict with dev, failing checks, a server that refuses the push to dev (the task's branch is pushed, so merge it there and press *Mark merged*), dev moving twice while it merges, or a command or service that fails after the merge. *Needs you* says which, and *Try again* does only what is missing.
+
+**`after_merge`** holds the commands that build or install your project. They run in the task's folder, which then holds what dev holds, and without the variables under `env`. Each may take up to 30 minutes. A command that leaves something running must send its output elsewhere (`> log 2>&1 &`), or Midas keeps waiting for it. A changed `after_merge` counts after the next start of Midas, and a Midas older than this field refuses a project file that has it.
+
+For Midas itself, in a project folder that holds the repo `Midas`, building and installing it looks like this. Adjust `$HOME/.local/bin` to where your program is:
+
+```json
+"after_merge": [
+  "cargo build --release --locked --manifest-path Midas/backend/Cargo.toml --bin midas",
+  "cp Midas/backend/target/release/midas \"$HOME/.local/bin/midas.new\"",
+  "mv \"$HOME/.local/bin/midas.new\" \"$HOME/.local/bin/midas\""
+]
+```
+
+Never `cp` straight onto a program that is running; copy it beside and `mv` it over. If these commands replaced the running Midas, it starts again once no agent works, keeps the open page working and carries on building. A new program that cannot run is not started: the old one goes on and says so.
 
 **Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
 
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
+- *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
@@ -148,12 +195,24 @@ An example with two repositories in one folder:
 - They are files in your own checkout, and Midas never commits `.claude/`: commit them yourself to share them.
 - Plugins installed from a marketplace are not listed, because an update would overwrite your changes. Of anything you delete or replace, a copy is kept in `removed-skills/` in Midas's folder for the project.
 
+**Appearance**, at the bottom of the sidebar (or ⌘, on macOS, Ctrl+, elsewhere), has five themes, each light and dark: Midas, Graphite, Verdigris, Aubergine and High contrast. It follows the system's light or dark setting unless you pick one, and has a compact spacing. The choice is kept in the window, not in the project.
+
 **Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
+
+### Auto mode
+
+*Settings*, above *Appearance* in the side bar, holds what Midas may do while you are away. Auto mode is off until you turn it on.
+
+- **Decisions:** the brainstorm needs no OK, and a question gets the answer the agent recommends. A question that is unsafe to guess sets its task aside for you, and waits you set yourself on a task stay.
+- **When the queue is empty** it takes the backlog, then makes one task of the new findings under *Worth improving* on the Usage page, then has an agent think of up to five new tasks. Each has its own switch.
+- **Limits:** it adds no more tasks once 10 of its own are not merged or deleted yet (you can change the number). The usage limit, the budgets and the stop after three failures in a row work as always.
+- It never approves, commits, pushes or merges a result, except for a task where you chose *Review and merge for me*. It never makes that choice itself.
 
 ## Built with
 
 - **Backend**: one Rust program in `backend/`. It is the loop, the local web server, the window and the guard.
 - **UI**: one file, `ui/index.html`, in plain HTML, CSS and JavaScript. No framework and no build step.
+- **Mac app**: a small [Tauri](https://tauri.app) window in `desktop/` around the same page. It is a crate of its own, so the backend does not depend on it.
 - **Agents**: the Claude Code command line (`claude -p`), Opus for deciding and Sonnet for building. Their instructions are in `backend/prompts/`.
 
 | Folder or file | Does |
@@ -162,15 +221,17 @@ An example with two repositories in one folder:
 | `backend/src/main.rs`, `app.rs` | the `midas` command; the window |
 | `backend/src/project.rs` | what a project is: its file, or what is found out about it |
 | `backend/src/os.rs` | everything that differs between macOS, Linux and Windows |
-| `backend/src/runner/` | the loop, the tasks and what you can do with them |
+| `backend/src/runner/` | the loop, the tasks and what you can do with them; `land.rs` is *Review and merge for me* |
 | `backend/src/server.rs` | the web server between the page and the runner |
 | `backend/src/envs.rs`, `workspace.rs` | a task's folder, branch, checks and test services |
 | `backend/src/state.rs` | what is kept in `state.json`, also from earlier versions |
 | `backend/src/panel.rs`, `usage.rs` | what the page shows; costs and findings |
-| `backend/src/saving.rs` | commit, undo and push |
+| `backend/src/saving.rs` | commit, undo, push and merge |
 | `backend/src/skills.rs`, `runner/craft.rs` | skills and plugins; the drafts Claude writes |
 | `backend/src/services.rs`, `accounts.rs` | your own services; test accounts |
+| `backend/src/health.rs` | what `midas check` and *What Midas needs* look at |
 | `backend/src/guard.rs` | blocks what agents must not do |
+| `desktop/` | the Mac app: its window, menu and start page |
 | `backend/prompts/` | the agents' instructions |
 | `backend/tests/` | the tests, with a stand-in for Claude |
 | `projects/` | project files kept outside their projects |
@@ -188,7 +249,7 @@ Only one Midas can run per project. Several projects can run at the same time; t
 
 ## Good to know
 
-- Agents leave their work uncommitted; you commit it. A task that needs an unmerged one waits for you to merge it. Set `local_commits` to `true` to let the program commit on its own branches and build on top of them. It never pushes by itself.
+- Agents leave their work uncommitted; you commit it. A task that needs an unmerged one waits for you to merge it. Set `local_commits` to `true` to let the program commit on its own branches and build on top of them. It pushes only when you ask: with *Push*, or with *Review and merge for me* on a task.
 - Your `.env` files are not copied, and agents may not read them. Give a copy what it needs with `env` or `prepare`.
 - When Claude usage reaches 90% of a limit, it waits for the reset and then carries on.
 - Building pauses when less than `min_free_disk_gb` is free.
