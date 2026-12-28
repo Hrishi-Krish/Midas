@@ -531,7 +531,11 @@ fn page_shows_agent_states() {
     w.go("the end", |w| {
         let mut seen = seen.lock().unwrap();
         seen.extend(agent_states(&w.r));
-        if seen.contains("FE-1 working") {
+        // FE-1 is held until both are seen: the other agents are too quick to be sure of.
+        if ["FE-1 working", "planner standby"]
+            .iter()
+            .all(|x| seen.contains(*x))
+        {
             w.r.lock().send(&(F.into(), "FE-1".into()), "go on");
         }
         w.st(F) == "built"
