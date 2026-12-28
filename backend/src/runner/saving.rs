@@ -8,11 +8,11 @@ use tracing::warn;
 use super::agents::{begin, claude, follow};
 use super::choose::Refused;
 use super::settle::For;
-use super::{Core, Go, Halt, Held, Runner};
+use super::{Core, Go, Halt, Held, PUSH, Runner, end_all};
 use crate::panel;
 use crate::process::Proc;
 use crate::saving::{self, Pulled, Status};
-use crate::state::{Draft, Env, Feature, Texts};
+use crate::state::{Draft, Env, Feature, Stop, Texts};
 use crate::util::{field, head, now, number, strings, tail, truthy};
 
 /// A message to start from when nobody drafts one.
@@ -64,6 +64,51 @@ impl Core {
         Some(self.busy_git(fid, push))
             .filter(|x| !x.is_empty())
             .map(String::from)
+    }
+
+    /// The user no longer wants to wait for the conflict of a push to be settled.
+    pub(super) fn stop_push(&mut self, fid: &str) -> Refused {
+        let f = self.fm(fid);
+        if !f.git.busy || f.git.since.is_none() || f.landing() {
+            return Some("There is nothing to stop now.".into());
+        }
+        f.skip = Some(PUSH.into());
+        let mut procs: Vec<_> = self
+            .procs
+            .iter()
+            .filter(|(k, _)| k.0 == fid)
+            .map(|x| x.1.clone())
+            .collect();
+        if self.current.is_none() {
+            procs.extend(self.ctx.checks_running()); // otherwise they may be those of another task
+        }
+        std::thread::spawn(move || end_all(procs));
+        None
+    }
+
+    /// A push has ended, and *Review and merge for me* may have waited for it.
+    fn land_after_push(&mut self, fid: &str, stopped: bool) {
+        let f = self.fm(fid);
+        let error = f.git.error.values().next().cloned();
+        let ready = f.is(&["built", "approved"]);
+        let Some(land) = f
+            .land
+            .as_mut()
+            .filter(|x| ready && x.on && !x.going && x.stop.is_none())
+        else {
+            return;
+        };
+        if stopped {
+            land.on = false;
+        } else if let Some(text) = error {
+            land.stop = Some(Stop {
+                step: "update".into(),
+                text,
+                at: now(),
+            });
+        } else {
+            self.begin_land(fid);
+        }
     }
 
     /// Take over what git said about a task. Refreshes the figures on the board.
@@ -262,6 +307,8 @@ impl Runner {
                     }
                     c.save(); // the branch has moved, whatever comes of the push
                 }
+                // stopped by the user just as it was settled
+                let pulled = pulled.and_then(|x| me.lock().halted_now(Some(&fid)).map(|()| x));
                 let done =
                     pulled.and_then(|(sha, _)| saving::push(&env, &repo, &sha).map_err(Halt::from));
                 let mut c = me.lock();
@@ -270,6 +317,10 @@ impl Runner {
                     Ok(Some(link)) => drop(g.links.insert(repo, link)),
                     Ok(None) => {}
                     Err(Halt::Failed(e)) => drop(g.error.insert(repo, head(&e, 2500).into())),
+                    Err(Halt::Skipped) => drop(
+                        g.error
+                            .insert(repo, "You stopped the push, so nothing was sent.".into()),
+                    ),
                     Err(_) => drop(g.error.insert(
                         repo,
                         "The push was stopped before it was done. Push again.".into(),
@@ -278,6 +329,10 @@ impl Runner {
             }
             me.look(&fid);
             let mut c = me.lock();
+            let stopped = c.f(&fid).skip.as_deref() == Some(PUSH);
+            if stopped {
+                c.fm(&fid).skip = None;
+            }
             let g = &mut c.fm(&fid).git;
             (g.busy, g.at) = (false, Some(now()));
             let failed = g.error.keys().cloned().collect::<Vec<_>>().join(" and ");
@@ -285,12 +340,16 @@ impl Runner {
                 c.event(&format!(
                     "{fid}: pushed. Merge it on GitLab, then mark it as merged"
                 ));
+            } else if stopped {
+                c.event(&format!("{fid}: the push was stopped by you"));
             } else {
                 c.event(&format!("{fid}: the push did not work for {failed}"));
                 c.alert(&format!(
                     "{fid}: the push did not go through. Try again from the task."
                 ));
             }
+            c.land_after_push(&fid, stopped);
+            c.save();
         });
         None
     }
