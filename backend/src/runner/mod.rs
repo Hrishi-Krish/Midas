@@ -7,10 +7,14 @@ mod agents;
 mod alone;
 mod build;
 mod choose;
+mod craft;
+mod daily;
 mod explain;
+mod land;
 mod marks;
 mod report;
 mod saving;
+mod settle;
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -21,6 +25,7 @@ use serde_json::{Value, json};
 use tracing::{error, warn};
 
 use crate::config::{Ctx, TRY};
+use crate::conflict;
 use crate::envs::{Files, Services};
 use crate::panel;
 use crate::process::{EnvError, Proc, hold};
@@ -93,6 +98,8 @@ pub struct Core {
     trying: Option<(String, Arc<dyn Services>)>,
     pub stopping: bool,
     pub relaunch: bool,
+    /// Start again with building on: Midas replaced itself in the middle of its work.
+    pub resume: bool,
     /// The task the loop is inside right now.
     pub current: Option<String>,
     dev: Dev,
@@ -155,6 +162,7 @@ impl Runner {
             trying: None,
             stopping: false,
             relaunch: false,
+            resume: false,
             current: None,
             dev: Dev::default(),
             phase: if idle { "stopped" } else { "starting" }.into(),
@@ -209,13 +217,20 @@ impl Runner {
         )
     }
 
-    /// Every agent turn passes here: stop, skip, pause and usage limits.
+    /// Every agent turn passes here: stop, skip, pause, usage limits and the user's daily spending limit.
     fn gate(&self, fid: Option<&str>) -> Go<()> {
-        let mut since = None;
+        let (mut since, mut counted) = (None, false);
         let mut c = self.lock();
         loop {
             c.halted_now(fid)?;
             if c.s.paused.is_none() && now() >= c.s.limit.until() {
+                if !counted && c.s.limit.daily.is_some() {
+                    drop(c); // reading the logs must not hold up the page
+                    self.watch_day();
+                    counted = true;
+                    c = self.lock();
+                    continue;
+                }
                 if let (Some(since), Some(e)) = (since, fid.and_then(|x| c.fm(x).trail.last_mut()))
                 {
                     let start = f64::max(since, e.at).max(e.held_to.unwrap_or(0.0));
@@ -224,6 +239,7 @@ impl Runner {
                 }
                 return Ok(());
             }
+            counted = false; // more may have been spent while it waited
             since.get_or_insert_with(now);
             c = self.nap(c, Duration::from_secs(5));
         }
@@ -306,23 +322,36 @@ impl Runner {
     }
 
     fn one(self: &Arc<Self>, fid: &str) -> Go<()> {
-        {
+        let (landing, queued) = {
             let mut c = self.lock();
-            if !c.f(fid).is(&["ready", "building"]) {
+            let f = c.f(fid);
+            let (landing, queued) = (f.landing(), f.queued);
+            if !(f.is(&["ready", "building"]) || landing && f.status == "merged") {
                 return Ok(()); // moved by the user a moment ago
             }
             c.current = Some(fid.into());
-        }
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build(fid)))
-            .unwrap_or_else(|p| Err(Halt::Failed(panicked(&*p))));
+            (landing, queued)
+        };
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if landing {
+                self.land(fid)
+            } else {
+                self.build(fid)
+            }
+        }))
+        .unwrap_or_else(|p| Err(Halt::Failed(panicked(&*p))));
         let mut c = self.lock();
         let mut out = Ok(());
         match done {
             Ok(()) => {
                 c.fail_streak = 0;
-                if c.f(fid).status == "built" {
-                    c.built_now += usize::from(!c.f(fid).queued || c.f(fid).made.is_some());
-                    c.fm(fid).queued = false;
+                // counted once, when its build ends
+                let built = c.f(fid).status == "built";
+                if !landing && (built || c.f(fid).landing()) {
+                    c.built_now += usize::from(!queued || c.f(fid).made.is_some());
+                    if built {
+                        c.fm(fid).queued = false;
+                    }
                 }
             }
             Err(Halt::Parked) => {
@@ -333,6 +362,17 @@ impl Runner {
             Err(Halt::Skipped) => c.halted(fid),
             Err(_) if c.stopping => out = Err(Halt::Stopped),
             Err(_) if c.f(fid).skip.is_some() => c.halted(fid), // it broke because it was being stopped
+            Err(e) if landing => {
+                let why = match e {
+                    Halt::Budget => format!(
+                        "The review stopped at its spending limit of ${:.2} before it finished. Try again, or raise review_budget_usd in config.json.",
+                        self.ctx.cfg().review_budget_usd
+                    ),
+                    Halt::Failed(x) if !x.is_empty() => util::head(&x, 4000).into(),
+                    _ => "It stopped without a reason.".into(),
+                };
+                c.stop_land(fid, &why);
+            }
             Err(e) => {
                 let note = match e {
                     Halt::Budget => "stopped at its budget".to_string(),
@@ -368,10 +408,13 @@ impl Runner {
         c.current = None;
         let f = c.fm(fid);
         close_trail(f);
+        if landing {
+            f.git.busy = false;
+        }
         if f.skip.take().as_deref() == Some("delete") {
             f.was = Some(std::mem::replace(&mut f.status, "deleted".into())); // asked for just as it finished
         }
-        if f.next_round && f.is(&["built", "failed"]) {
+        if f.next_round && (f.is(&["built", "failed"]) || landing && f.status == "approved") {
             c.start_round(fid);
         }
         c.save();
@@ -435,8 +478,9 @@ impl Runner {
             .ordered()
             .map(|f| {
                 json!({"id": f.id, "title": f.title, "tier": f.tier, "status": f.status, "stage": f.stage, "note": f.note, "round": f.round, "result": f.result, "work": f.work, "queued": f.queued, "since": f.since, "made": f.made,
-                    "stops": f.stops, "skips": f.skips, "git": {"busy": f.git.busy, "sum": f.git.sum, "failed": !f.git.error.is_empty()}, "text": panel::words(f), "stopping": f.skip.is_some(),
+                    "stops": f.stops, "skips": f.skips, "git": {"busy": f.git.busy, "doing": f.git.doing, "sum": f.git.sum, "failed": !f.git.error.is_empty()}, "text": panel::words(f), "stopping": f.skip.is_some(),
                     "gate": f.gate.as_ref().map(|g| &g.step), "tokens": found.totals.get(&f.id).map_or(0, |t| t.tokens), "runnable": f.env.is_some() && services::runnable(ctx, f),
+                    "land": f.land.as_ref().map(|l| json!({"on": l.on, "going": l.going, "step": l.step, "stop": l.stop})),
                     "branch": f.env.as_ref().map(|e| &e.branch), "ws": f.env.as_ref().map(|e| &e.ws), "waits": if f.status == "ready" { c.unmet(f) } else { vec![] }, "cost": util::round(f.cost(), 2)})
             })
             .collect();
@@ -449,18 +493,19 @@ impl Runner {
                         .as_ref()
                         .filter(|t| t.steps.is_empty() || !t.pending.is_empty())
                 });
-        let cap = cfg
-            .max_features_per_run
-            .filter(|n| *n > 0 && c.built_now + usize::from(cur.is_some_and(|f| !f.queued)) >= *n);
+        let cap = cfg.max_features_per_run.filter(|n| {
+            let mine = cur.is_some_and(|f| !f.queued && !f.landing());
+            *n > 0 && c.built_now + usize::from(mine) >= *n
+        });
         json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": cfg.tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
-            "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 7, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts,
+            "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
             "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about()})
     }
 
     /// What the page needs to know about the project.
     fn about(&self) -> Value {
         let p = &self.ctx.project;
-        json!({"name": p.name, "root": self.ctx.root, "repos": p.repos.iter().map(|r| json!({"key": r.key, "id": r.id, "name": r.name})).collect::<Vec<_>>(), "base": p.base(),
+        json!({"name": p.name, "root": self.ctx.root, "repos": p.repos.iter().map(|r| json!({"key": r.key, "id": r.id, "name": r.name})).collect::<Vec<_>>(), "base": p.base(), "after_merge": !p.after_merge.is_empty(),
             "actions": p.actions.iter().map(|a| json!({"id": a.id, "name": a.name, "ask": a.ask})).collect::<Vec<_>>(), "open": p.front().map(|s| &s.name), "accounts": !p.accounts.is_empty(), "requirements": p.requirements})
     }
 
@@ -489,7 +534,7 @@ impl Runner {
         let repos = git.then(|| self.look(fid));
         let c = self.lock();
         let g = &c.f(fid).git;
-        out["git"] = repos.map_or(Value::Null, |r| json!({"repos": r, "why": c.busy_git(fid, false), "whyPush": c.busy_git(fid, true), "busy": g.busy, "error": g.error.get("push").map_or("", String::as_str)}));
+        out["git"] = repos.map_or(Value::Null, |r| json!({"repos": r, "why": c.busy_git(fid, false), "whyPush": c.busy_git(fid, true), "busy": g.busy, "doing": g.doing, "error": g.error.get("push").map_or("", String::as_str)}));
         out
     }
 
@@ -513,6 +558,7 @@ impl Runner {
                 .chain(&c.s.triage)
                 .filter(|f| f.work.is_some())
                 .map(|f| (f.id.clone(), f.work(), f.steps.keys().cloned().collect()))
+                .chain([("SKILLS".into(), self.ctx.data.join("skills"), vec![])])
                 .collect()
         };
         if let Some(new) = hold(&self.usage).refresh(&tasks) {
@@ -541,7 +587,7 @@ impl Runner {
                     self.look(&id);
                 }
             }
-            self.count();
+            self.watch_day();
             std::thread::sleep(Duration::from_secs(3));
         }
     }
@@ -657,11 +703,30 @@ impl Core {
                     "The program was stopped before the answer came. Ask again.".into(),
                 );
             }
-            if std::mem::take(&mut f.git.busy) {
+            // a merge that was being checked is taken back, and what it was made in is removed
+            if let Some(env) = &f.env {
+                if let Some(x) = f.git.back.take()
+                    && let Err(e) = conflict::jump(env, &x.repo, &x.from, &x.to)
+                {
+                    warn!(task = f.id, error = %e, "an unfinished merge was not taken back");
+                }
+                if let Err(e) = conflict::clear(env) {
+                    warn!(task = f.id, error = %e, "the folder of a merge was not removed");
+                }
+            }
+            f.git.doing.clear();
+            // a landing goes on by itself
+            if std::mem::take(&mut f.git.busy) && !f.landing() {
                 f.git.error = [("push".to_string(), "The program was stopped during the push. Push again; what is already there is not sent twice.".to_string())].into();
             }
             if f.git.draft.as_ref().is_some_and(|d| d.state == "working") {
                 f.git.draft = None;
+            }
+        }
+        if let Some(x) = self.s.craft.as_mut().filter(|x| x.working()) {
+            x.state = "failed".into();
+            if let Some(w) = x.wishes.last_mut() {
+                w.error = "Midas was closed before it was done. Ask it to go on.".into();
             }
         }
         // An earlier version took a change that needs no code for a failure.
@@ -860,9 +925,13 @@ impl Core {
             json!({"answer": answer}),
         ));
         (f.status, f.stage, f.note) = ("built".into(), String::new(), String::new());
+        let merge = f.land.as_ref().is_some_and(|x| x.on) && !f.next_round;
         self.event(&format!(
             "{fid}: your change needed no code. Read the planner's answer, then review the task"
         ));
+        if merge {
+            self.begin_land(fid);
+        }
     }
 
     /// Every step is behind it: write down how it went and hand it to the user.
@@ -899,10 +968,19 @@ impl Core {
             )?;
         }
         (f.status, f.stage) = ("built".into(), String::new());
+        let merge = f.land.as_ref().is_some_and(|x| x.on) && !f.next_round;
         self.event(&format!(
-            "{fid} {title}: built{}. Ready for your review.",
-            if ok { "" } else { ", with open problems" }
+            "{fid} {title}: built{}. {}",
+            if ok { "" } else { ", with open problems" },
+            if merge {
+                "The review is next."
+            } else {
+                "Ready for your review."
+            }
         ));
+        if merge {
+            self.begin_land(fid);
+        }
         Ok(())
     }
 
@@ -919,6 +997,9 @@ impl Core {
         f.round += 1;
         (f.next_round, f.queued, f.gate, f.status) = (false, true, None, "ready".into());
         f.pending.clear();
+        if let Some(land) = f.land.as_mut() {
+            land.again();
+        }
         f.from = Some(crate::state::From {
             step: "plan".into(),
             at: now(),

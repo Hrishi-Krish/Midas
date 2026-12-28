@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::runner::Runner;
-use crate::util::field;
+use crate::skills::{self, Place};
+use crate::util::{decode, field};
 use crate::{accounts, health, panel, re, services};
 
 /// Starts answering in the background. Returns the page's address.
@@ -99,6 +100,9 @@ fn act(runner: &Arc<Runner>, d: &Value) -> Result<Option<String>, String> {
         )
         .map_err(|e| e.0);
     }
+    if field(d, "action").starts_with("skill-") {
+        return Ok(runner.skill_action(d));
+    }
     runner.action(d)
 }
 
@@ -123,7 +127,23 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
                 trying.as_ref(),
             ));
         }
+        "/skills" => {
+            return Some(json!({"places": [
+                skills::view(&runner.ctx, Place::Project),
+                skills::view(&runner.ctx, Place::Personal),
+            ], "budget": runner.ctx.cfg().skill_budget_usd, "kept": skills::kept(&runner.ctx)}));
+        }
+        "/skill-draft" => return Some(runner.craft()),
         _ => {}
+    }
+    if let Some(m) = re!(r"^/skill(-check)?/(project|personal)/([^/]+)$").captures(url) {
+        let (place, name) = (Place::parse(&m[2]).ok()?, decode(&m[3]));
+        let done = if m.get(1).is_some() {
+            skills::check(&runner.ctx, place, &name)
+        } else {
+            skills::open(&runner.ctx, place, &name)
+        };
+        return Some(done.unwrap_or_else(|e| json!({"error": e.0})));
     }
     if let Some(m) = re!(r"^/log/(\w+)$")
         .captures(url)

@@ -221,13 +221,13 @@ impl Runner {
                 break (answer, g.text, g.n);
             }
             self.gate(Some(fid))?;
+            if self.lock().go_ahead(fid) {
+                continue; // auto mode was turned on meanwhile, however long it has waited
+            }
             if now() > g.since + self.ctx.cfg().reply_minutes * 60.0 {
                 return Err(Halt::Parked);
             }
-            let mut c = self.lock();
-            if c.go_ahead(fid) {
-                continue; // auto mode was turned on meanwhile
-            }
+            let c = self.lock();
             if c.f(fid).waiting().is_some() {
                 drop(self.nap(c, Duration::from_secs(5)));
             }
@@ -244,16 +244,16 @@ impl Runner {
         Ok(ok)
     }
 
-    fn stage(&self, fid: &str, text: &str) {
+    pub(super) fn stage(&self, fid: &str, text: &str) {
         self.lock().stage(fid, text);
     }
 
-    fn env(&self, fid: &str) -> Go<Env> {
+    pub(super) fn env(&self, fid: &str) -> Go<Env> {
         self.read(fid, |f| f.env.clone())
             .ok_or_else(|| Halt::Failed("the task has no workspace".into()))
     }
 
-    fn untouched(&self, fid: &str) -> Go<()> {
+    pub(super) fn untouched(&self, fid: &str) -> Go<()> {
         Ok(self.ws.assert_untouched(&self.env(fid)?)?)
     }
 

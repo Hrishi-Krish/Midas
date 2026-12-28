@@ -16,7 +16,7 @@ const FILE: [Item; 2] = [
         "tab('tasks');$('find').focus()",
     ),
 ];
-const PAGES: [Item; 7] = [
+const PAGES: [Item; 8] = [
     ("Dashboard", "CmdOrCtrl+1", "tab('dash')"),
     ("Tasks", "CmdOrCtrl+2", "tab('tasks')"),
     ("Usage", "CmdOrCtrl+3", "tab('usage')"),
@@ -24,6 +24,7 @@ const PAGES: [Item; 7] = [
     ("Events", "CmdOrCtrl+5", "tab('events')"),
     ("Help", "CmdOrCtrl+6", "tab('help')"),
     ("Settings", "CmdOrCtrl+7", "tab('settings')"),
+    ("Skills", "CmdOrCtrl+8", "tab('skills')"),
 ];
 const RELOAD: &str = "reload";
 
