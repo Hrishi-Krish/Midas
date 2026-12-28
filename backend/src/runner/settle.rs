@@ -1,5 +1,6 @@
 //! Settling a conflict with the latest of the target branch: an agent merges the two sides in a folder of its own, and
 //! the project's checks have to pass before the task's branch keeps the result. Used by the push and by the landing.
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use serde_json::json;
@@ -13,7 +14,7 @@ use crate::os;
 use crate::process::Proc;
 use crate::saving;
 use crate::state::{Env, Move};
-use crate::util::{field, head, now, number, tail, truthy};
+use crate::util::{field, first, head, list, now, number, tail, truthy};
 
 /// How often the agent hears what is still wrong before it is given up.
 const ROUNDS: usize = 3;
@@ -58,6 +59,11 @@ impl Runner {
         if conflict.off_limits() {
             return Err(Halt::Failed(conflict.why.clone()));
         }
+        {
+            let mut c = self.lock();
+            let g = &mut c.fm(fid).git;
+            (g.since, g.clash) = (Some(now()), false);
+        }
         let mut at = sha.to_string();
         let mut done = self.settle_in(fid, env, repo, &mut at, sha, conflict, by);
         let mut back = Ok(());
@@ -71,8 +77,11 @@ impl Runner {
         }
         let mut c = self.lock();
         let g = &mut c.fm(fid).git;
-        g.doing.clear();
-        g.back = None;
+        g.settled();
+        g.clash = matches!(done, Err(Halt::Failed(_)));
+        if done.is_ok() {
+            g.advice.clear();
+        }
         let out = match (done, back) {
             (Ok(said), _) => {
                 c.fm(fid).env = Some(env.clone());
@@ -125,6 +134,13 @@ impl Runner {
                 ("base", base.trim().into()),
             ],
         )?;
+        let advice = self.read(fid, |f| f.git.advice.clone());
+        if !advice.is_empty() {
+            let _ = write!(
+                ask,
+                "\n\n**The user decided this about the conflict.** Follow it where the two sides cannot both be kept:\n{advice}"
+            );
+        }
         let mut talk = Talk {
             session: uuid::Uuid::new_v4().to_string(),
             begun: false,
@@ -229,8 +245,14 @@ impl Runner {
                 c.fm(fid).git.doing = text.into();
                 c.event(&format!("{fid}: {text}"));
             }
-            For::Landing if c.f(fid).stage == text => {}
-            For::Landing => c.stage(fid, text),
+            For::Landing => {
+                if c.f(fid).git.since.is_some() {
+                    c.fm(fid).git.doing = text.into();
+                }
+                if c.f(fid).stage != text {
+                    c.stage(fid, text);
+                }
+            }
         }
         c.save();
     }
@@ -317,6 +339,16 @@ impl Runner {
         let (mut limited, mut out, mut cost) = (false, None, talk.cost);
         let rest = follow(pipe, &mut raw, |d| match d["type"].as_str().unwrap_or("") {
             "system" if d["subtype"] == "init" => talk.begun = true,
+            "assistant" => {
+                for x in list(&d["message"], "content") {
+                    let what = first(&x["input"], &["description", "file_path", "pattern"]);
+                    let said = field(x, "text");
+                    let line = if x["type"] == "text" { &said } else { &what };
+                    if let Some(line) = line.lines().find(|x| !x.trim().is_empty()) {
+                        self.lock().fm(fid).git.last = head(line.trim(), 200).into();
+                    }
+                }
+            }
             "rate_limit_event" => limited |= self.lock().note_limit(&d["rate_limit_info"]),
             "result" => {
                 cost = cost.max(number(d, "total_cost_usd"));

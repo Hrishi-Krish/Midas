@@ -436,9 +436,30 @@ pub struct Git {
     /// What a push is doing beyond pushing, such as settling a conflict.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub doing: String,
+    /// Since when a conflict is being settled. None: none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<f64>,
+    /// The last thing the agent that settles it said or did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last: String,
+    /// A conflict could not be settled the last time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clash: bool,
+    /// What the user told the agent about it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub advice: String,
     /// A merge that is not checked yet, and where the branch goes back to if the program ends now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back: Option<Move>,
+}
+
+impl Git {
+    /// Nothing is being settled any more.
+    pub fn settled(&mut self) {
+        self.doing.clear();
+        self.last.clear();
+        (self.since, self.back) = (None, None);
+    }
 }
 
 /// A task's branch in `repo` that goes from one commit to another.

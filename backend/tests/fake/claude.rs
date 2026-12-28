@@ -97,9 +97,7 @@ fn main() {
         );
         end();
     }
-    if std::env::var("AUTOBUILD_WRITABLE")
-        .is_ok_and(|x| Path::new(&x).extension().is_some_and(|x| x == "merge"))
-    {
+    if std::env::current_dir().is_ok_and(|x| x.extension().is_some_and(|x| x == "merge")) {
         settle(&sc, args.join(" ").as_str(), &msg);
     }
     if has("--tools") {

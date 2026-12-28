@@ -156,7 +156,7 @@ When the latest dev and a task changed the same places, a push and *Review and m
 2. Midas commits the merge and runs the project's checks, unless you skipped them for this task. If something fails, or marks of the conflict are left, the agent hears it and tries again, three times in all.
 3. If it still does not work, or only you can decide between the two sides, the task's branch goes back to where it was, nothing is pushed, and the card says why.
 
-A push does this also while building is paused, as you asked for it. The merge commit names the files that were settled, and the history says how. A conflict in a file that agents may not edit, such as `CLAUDE.md` or `.gitignore`, is left for you.
+A push does this also while building is paused, as you asked for it. The task's page shows what the agent is doing and for how long, and *Stop the push* ends it. After a failure you can tell the agent how to settle it when you try again. If you ask for *Review and merge for me* during a push, it starts when the push is done. The merge commit names the files that were settled, and the history says how. A conflict in a file that agents may not edit, such as `CLAUDE.md` or `.gitignore`, is left for you.
 
 ### Review and merge for me
 

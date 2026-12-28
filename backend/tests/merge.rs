@@ -1007,3 +1007,94 @@ fn tokens_are_counted_once() {
     );
     assert_eq!((total.tok.fresh, round(total.cost, 6)), (67, 0.45));
 }
+
+impl World {
+    /// Press Push, and return as soon as the agent has the conflict.
+    fn push_and_leave(&self) {
+        fs::write(self.d.join("settle-slow"), "").unwrap();
+        let shas = json!({BACKEND: self.top(BACKEND)});
+        assert_eq!(self.act("push", json!({"shas": shas})), None);
+        until(&self.r, "the agent", 20, || {
+            self.d.join("settles.log").exists()
+        });
+    }
+}
+
+#[test]
+fn a_push_can_be_stopped_while_its_conflict_is_settled() {
+    let w = conflicting();
+    let top = w.top(BACKEND);
+    says(w.act("push-stop", json!({})), "nothing to stop");
+    w.push_and_leave();
+    let view = w.r.view()["features"][0]["git"].clone();
+    assert!(
+        view["since"].is_number() && view["doing"].as_str().unwrap().contains("settling"),
+        "{view}"
+    );
+    assert_eq!(w.act("push-stop", json!({})), None);
+    until(&w.r, "the end", 15, || !w.f().git.busy);
+    let f = w.f();
+    assert!(f.git.error[BACKEND].contains("You stopped"), "{:?}", f.git);
+    assert!(f.skip.is_none() && f.git.since.is_none() && f.status == "approved");
+    assert_eq!((w.sent(), w.top(BACKEND)), (String::new(), top));
+    w.no_desk();
+    // and it can be pushed again
+    w.settles(2, "2 and theirs\n");
+    w.push(&[BACKEND]);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+}
+
+#[test]
+fn a_landing_asked_for_during_a_push_begins_after_it() {
+    let w = conflicting();
+    w.push_and_leave();
+    w.settles(2, "2 and theirs\n");
+    fs::remove_file(w.d.join("settle-say")).ok();
+    assert_eq!(w.act("land", json!({"on": true})), None);
+    assert!(!w.f().landing());
+    w.act("push-stop", json!({}));
+    until(&w.r, "the end", 15, || !w.f().git.busy);
+    assert!(!w.f().land.unwrap().on, "a stopped push stops this too");
+
+    fs::write(w.d.join("settle-slow"), "").unwrap();
+    let shas = json!({BACKEND: w.top(BACKEND)});
+    w.act("push", json!({"shas": shas}));
+    assert_eq!(w.act("land", json!({"on": true})), None);
+    until(&w.r, "the push", 40, || !w.f().git.busy);
+    let f = w.f();
+    assert!(f.landing() && f.status == "ready", "{:?}", f.land);
+}
+
+#[test]
+fn a_landing_that_waited_for_a_failed_push_says_why() {
+    let w = conflicting();
+    fs::write(w.d.join("settle-say"), "CANNOT: which one?").unwrap();
+    let shas = json!({BACKEND: w.top(BACKEND)});
+    w.edit(|f| {
+        f.land = Some(midas::state::Land {
+            on: true,
+            ..Default::default()
+        });
+    });
+    w.act("push", json!({"shas": shas}));
+    until(&w.r, "the push", 20, || !w.f().git.busy);
+    let stop = w.f().land.unwrap().stop.unwrap();
+    assert!(stop.step == "update" && stop.text.contains("which one?"));
+    assert_eq!(w.needs(), ["land"]);
+}
+
+#[test]
+fn the_user_can_tell_the_agent_how_to_settle_it() {
+    let w = conflicting();
+    fs::write(w.d.join("settle-say"), "CANNOT: which one?").unwrap();
+    w.push(&[BACKEND]);
+    assert!(w.f().git.clash);
+    fs::remove_file(w.d.join("settle-say")).unwrap();
+    w.settles(2, "theirs\n");
+    let shas = json!({BACKEND: w.top(BACKEND)});
+    w.act("push", json!({"shas": shas, "text": "Take theirs."}));
+    until(&w.r, "the push", 20, || !w.f().git.busy);
+    assert!(w.asked()[1].contains("Take theirs."), "{:?}", w.asked());
+    let git = w.f().git;
+    assert!(!git.clash && git.advice.is_empty() && git.error.is_empty());
+}
