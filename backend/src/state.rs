@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::project::Project;
 use crate::re;
+use crate::skills::{Kind, Place};
 use crate::util::parse_clock;
 
 pub type Texts = IndexMap<String, String>;
@@ -35,6 +36,9 @@ pub struct State {
     pub active: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage: Option<Feature>,
+    /// The skill or plugin that Claude wrote and the user has not applied yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub craft: Option<Craft>,
     /// The project these tasks belong to. Not kept here; its own file says what it is.
     #[serde(skip)]
     pub project: Arc<Project>,
@@ -44,6 +48,52 @@ pub struct State {
 
 fn yes() -> bool {
     true
+}
+
+/// A draft of a skill or plugin.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Craft {
+    pub place: Place,
+    pub kind: Kind,
+    pub name: String,
+    pub new: bool,
+    /// working, done or failed
+    pub state: String,
+    pub wishes: Vec<Wish>,
+    #[serde(default)]
+    pub session: Option<String>,
+    /// What the session cost so far.
+    #[serde(default)]
+    pub total: f64,
+}
+
+/// What the user asked for, and Claude's answer.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wish {
+    pub text: String,
+    pub reply: String,
+    pub error: String,
+    pub cost: f64,
+    pub at: f64,
+}
+
+impl Craft {
+    pub fn new(place: Place, kind: Kind, name: String, new: bool) -> Craft {
+        Craft {
+            place,
+            kind,
+            name,
+            new,
+            state: String::new(),
+            wishes: vec![],
+            session: None,
+            total: 0.0,
+        }
+    }
+    pub fn working(&self) -> bool {
+        self.state == "working"
+    }
 }
 
 /// What Midas does by itself while the user is away. The backlog has a switch of its own, `State::auto`.
@@ -95,6 +145,12 @@ pub struct Limit {
     pub until: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_until: Option<f64>,
+    /// Dollars a day may cost before building pauses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<f64>,
+    /// The day on which the daily limit last paused building.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_hit: Option<String>,
 }
 
 impl Limit {
@@ -168,6 +224,9 @@ pub struct Feature {
     /// Midas added it by itself, out of its "findings" or its "ideas".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<String>,
+    /// Review and merge for me: the choice, and how far it has come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<Land>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -181,6 +240,78 @@ fn text_or_nothing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D:
 /// Tells "not there" from null.
 fn there<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
+}
+
+/// The user's choice to have a built task reviewed and merged, and what has been done of it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Land {
+    /// The user's choice.
+    pub on: bool,
+    /// The loop has it, or will.
+    pub going: bool,
+    /// "", start, review, commit, update, checks, push, merge, local, after or restart.
+    pub step: String,
+    /// Number of the present or last review: step `review-{n}`, agent `reviewer-{n}`.
+    pub n: usize,
+    /// Repo to the tree that was reviewed. It moves along with a merge from the target branch.
+    pub print: Texts,
+    /// Repo to the files in which an agent settled a conflict with the target branch.
+    pub settled: Texts,
+    /// None until the reviewer has answered.
+    pub review: Option<Review>,
+    /// The target branch came in, and the checks have not passed since.
+    pub check: bool,
+    /// Repo to the commit on the target branch that holds the work.
+    pub merged: Texts,
+    /// Commands after the merge that finished.
+    pub ran: usize,
+    /// The stamp of the Midas program before the first of those commands.
+    pub program: String,
+    /// The user's services to start again: those that ran when this got there.
+    pub services: Vec<String>,
+    /// Sentences about what happened after the merge.
+    pub notes: Vec<String>,
+    /// Why it stopped.
+    pub stop: Option<Stop>,
+}
+
+impl Land {
+    /// Forget all progress. The choice and the number of the last review stay.
+    pub fn again(&mut self) {
+        *self = Land {
+            on: self.on,
+            n: self.n,
+            ..Land::default()
+        };
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Review {
+    pub summary: String,
+    /// What must be fixed before a merge.
+    pub must: Vec<Point>,
+    pub remarks: Vec<Point>,
+    pub cost: f64,
+    pub at: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Point {
+    /// Such as `repo/src/x.rs:12`, or "".
+    pub at: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stop {
+    pub step: String,
+    pub text: String,
+    pub at: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -302,6 +433,41 @@ pub struct Git {
     pub draft: Option<Draft>,
     pub sum: Option<Tally>,
     pub at: Option<f64>,
+    /// What a push is doing beyond pushing, such as settling a conflict.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doing: String,
+    /// Since when a conflict is being settled. None: none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<f64>,
+    /// The last thing the agent that settles it said or did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last: String,
+    /// A conflict could not be settled the last time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clash: bool,
+    /// What the user told the agent about it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub advice: String,
+    /// A merge that is not checked yet, and where the branch goes back to if the program ends now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<Move>,
+}
+
+impl Git {
+    /// Nothing is being settled any more.
+    pub fn settled(&mut self) {
+        self.doing.clear();
+        self.last.clear();
+        (self.since, self.back) = (None, None);
+    }
+}
+
+/// A task's branch in `repo` that goes from one commit to another.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Move {
+    pub repo: String,
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -416,8 +582,13 @@ impl Feature {
             before: None,
             now: false,
             made: None,
+            land: None,
             other: Map::new(),
         }
+    }
+    /// Whether the loop is reviewing and merging it, or will.
+    pub fn landing(&self) -> bool {
+        self.land.as_ref().is_some_and(|x| x.going) && self.status != "deleted"
     }
     pub fn is(&self, statuses: &[&str]) -> bool {
         statuses.contains(&self.status.as_str())
@@ -472,6 +643,7 @@ impl State {
             alerts: true,
             active: None,
             triage: None,
+            craft: None,
             project: Arc::default(),
             other: Map::new(),
         }
@@ -498,7 +670,7 @@ pub fn slugify(id: &str, title: &str) -> String {
 
 /// Which step a stage belongs to.
 pub fn stage_step(text: &str) -> &'static str {
-    let steps: [(&regex::Regex, &str); 11] = [
+    let steps: [(&regex::Regex, &str); 13] = [
         (re!(r"^setting up"), "setup"),
         (re!(r"^waiting for your OK"), "you"),
         (re!(r"^(re)?(working the )?brainstorm"), "brainstorm"),
@@ -510,6 +682,13 @@ pub fn stage_step(text: &str) -> &'static str {
         (re!(r"^fixing"), "fix"),
         (re!(r"^ordering"), "triage"),
         (re!(r"^thinking of"), "ideas"),
+        (re!(r"^reviewing the changes"), "review"),
+        (
+            re!(
+                r"^(getting ready to review|committing the changes|bringing in the latest|settling the conflict|pushing its branch|merging into|updating your own|running the project's commands|restarting your services)"
+            ),
+            "land",
+        ),
     ];
     steps
         .iter()
@@ -643,6 +822,38 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_without_the_daily_fields_loads_and_stays_without_them() {
+        let limit: Limit = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_string(&limit).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_task_from_before_has_no_choice_to_merge_and_none_is_written() {
+        let f = Feature::new("A-1", "t", "Must have", "line", &[]);
+        let text = serde_json::to_string(&f).unwrap();
+        assert!(!text.contains("\"land\""), "{text}");
+        let back: Feature = serde_json::from_str(&text).unwrap();
+        assert!(back.land.is_none() && !back.landing());
+    }
+
+    #[test]
+    fn progress_with_fields_missing_loads_and_can_be_forgotten() {
+        let mut land: Land =
+            serde_json::from_str(r#"{"on": true, "going": true, "n": 2, "check": true}"#).unwrap();
+        assert!(land.review.is_none() && land.merged.is_empty());
+        let mut f = Feature::new("A-1", "t", "Must have", "line", &[]);
+        f.land = Some(land.clone());
+        assert!(f.landing());
+        f.status = "deleted".into();
+        assert!(!f.landing());
+        land.again();
+        assert_eq!(
+            (land.on, land.going, land.n, land.check),
+            (true, false, 2, false)
+        );
+    }
+
+    #[test]
     fn stages_belong_to_steps() {
         for (text, step) in [
             ("brainstorm (Opus)", "brainstorm"),
@@ -653,6 +864,20 @@ mod tests {
             ("adding your input: BE-1", "build"),
             ("built. Ready for your review.", "other"),
             ("waiting for your OK after the plan", "you"),
+            ("getting ready to review and merge", "land"),
+            ("reviewing the changes (Opus)", "review"),
+            ("committing the changes", "land"),
+            ("bringing in the latest dev", "land"),
+            ("settling the conflict with the latest dev (Opus)", "land"),
+            (
+                "running lint, tests and builds again, with the latest dev (no AI)",
+                "checks",
+            ),
+            ("pushing its branch", "land"),
+            ("merging into dev and main", "land"),
+            ("updating your own dev", "land"),
+            ("running the project's commands after the merge", "land"),
+            ("restarting your services", "land"),
         ] {
             assert_eq!(stage_step(text), step, "{text}");
         }

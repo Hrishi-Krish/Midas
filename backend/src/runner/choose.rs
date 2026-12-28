@@ -8,6 +8,13 @@ use crate::panel;
 use crate::state::{Feature, From, slugify};
 use crate::util::{field, now, strings, truthy};
 
+/// The user takes over: the task is no longer merged by itself.
+fn by_hand_now(f: &mut Feature) {
+    if let Some(land) = f.land.as_mut() {
+        (land.on, land.going, land.stop) = (false, false, None);
+    }
+}
+
 /// None: done. Otherwise why it cannot be done, for the user.
 pub type Refused = Option<String>;
 
@@ -44,7 +51,9 @@ impl Core {
             .filter(|d| !self.landed(d))
             .cloned()
             .collect();
-        if self.ctx.cfg().local_commits
+        // a task to be merged by itself must not take another's unmerged work along
+        if !f.landing()
+            && self.ctx.cfg().local_commits
             && open.len() == 1
             && self.s.features[&open[0]].is(&["built", "approved"])
         {
@@ -76,11 +85,15 @@ impl Core {
         if let Some(f) = self.ordered().find(|f| f.status == "building") {
             return Some(f.id.clone());
         }
+        if let Some(f) = self.ordered().find(|f| f.status == "merged" && f.landing()) {
+            return Some(f.id.clone());
+        }
         let full = self.full(); // don't pile up summaries nobody has read
         let read = |f: &&Feature| {
             !full
                 || f.now
                 || self.s.auto_mode.decides()
+                || f.landing()
                 || !f.stops.iter().any(|x| x == "brainstorm")
                 || f.passed.iter().any(|x| x == "0-brainstorm")
                 || f.gate.is_some()
@@ -129,13 +142,25 @@ impl Core {
     }
 
     pub(super) fn halted(&mut self, fid: &str) {
+        // skipping a landing turns it off
+        if self.f(fid).landing() && !matches!(self.f(fid).skip.as_deref(), Some("hold" | "delete"))
+        {
+            let f = self.fm(fid);
+            f.skip = None;
+            if let Some(land) = f.land.as_mut() {
+                land.on = false;
+            }
+            return self.end_land(fid);
+        }
         let f = self.fm(fid);
+        let merged = f.status == "merged";
         let (status, text) = match f.skip.take().as_deref() {
             Some("hold") => ("paused", "paused by you. It continues from the same point"),
             Some("delete") => ("deleted", "deleted by you"),
             _ => ("skipped", "skipped"),
         };
-        (f.queued, f.status, f.was) = (false, status.into(), Some("paused".into()));
+        let was = if merged { "merged" } else { "paused" };
+        (f.queued, f.status, f.was) = (false, status.into(), Some(was.into()));
         self.event(&format!("{fid}: {text}"));
     }
 
@@ -255,7 +280,12 @@ impl Core {
                 }
                 _ => return no(format!("{fid} is not running or waiting to run.")),
             },
-            "delete" if st == "building" => self.halt(fid, "delete"),
+            "delete"
+                if st == "building"
+                    || self.f(fid).landing() && self.current.as_deref() == Some(fid) =>
+            {
+                self.halt(fid, "delete");
+            }
             "delete" if st != "deleted" => {
                 let f = self.fm(fid);
                 (f.was, f.status, f.queued) = (Some(st), "deleted".into(), false);
@@ -270,6 +300,7 @@ impl Core {
                 }
                 let f = self.fm(fid);
                 (f.before, f.status) = (Some(st), "approved".into());
+                by_hand_now(f);
                 self.event(&format!("{fid}: approved by you"));
             }
             "merged" => {
@@ -286,6 +317,7 @@ impl Core {
                 let f = self.fm(fid);
                 f.status = "merged".into();
                 f.git.error.clear();
+                by_hand_now(f);
                 self.event(&format!("{fid}: marked by you as merged to development"));
                 if let Some(env) = self
                     .f(fid)
@@ -298,6 +330,9 @@ impl Core {
                 }
             }
             "reopen" if ["approved", "merged"].contains(&st.as_str()) => {
+                if self.f(fid).landing() {
+                    return no(format!("{fid} is being merged. Wait a moment."));
+                }
                 let f = self.fm(fid);
                 if f.git.busy {
                     return no(format!("{fid} is being pushed. Wait a moment."));
@@ -507,7 +542,9 @@ impl Core {
             let keys: Vec<super::Key> = self
                 .live
                 .keys()
-                .filter(|k| k.0 == fid && !k.1.starts_with("tester"))
+                .filter(|k| {
+                    k.0 == fid && !k.1.starts_with("tester") && !k.1.starts_with("reviewer")
+                })
                 .cloned()
                 .collect();
             let sent = keys
@@ -570,6 +607,9 @@ impl Core {
             .retain(|k| !keys.iter().any(|x| Some(x.as_str()) == k.split('#').next()));
         f.marked.retain(|k, _| !keys.contains(k));
         f.gate = None;
+        if let Some(land) = f.land.as_mut() {
+            land.again();
+        }
         f.from = Some(From {
             step: step.into(),
             at: now(),

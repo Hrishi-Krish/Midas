@@ -47,6 +47,7 @@ impl Runner {
                 });
             }
             ("stop" | "quit", _) => {
+                c.resume = false;
                 c.relaunch = kind == "stop"; // stopped: the agents end but the menu stays. quit: everything closes
                 c.event(if kind == "stop" {
                     "Building stopped by you"
@@ -121,11 +122,27 @@ impl Runner {
                 return Ok(why);
             }
             ("undo", Some(f)) => return Ok(c.undo(f, &field(d, "repo"), &field(d, "sha"))),
-            ("push", Some(f)) => return Ok(self.push(c, f, &d["shas"])),
+            ("push", Some(f)) => {
+                let why = self.push(c, f, &d["shas"]);
+                if why.is_none() && !text.is_empty() {
+                    c.fm(f).git.advice = text;
+                }
+                return Ok(why);
+            }
+            ("push-stop", Some(f)) => return Ok(c.stop_push(f)),
             ("draft", Some(f)) => return Ok(self.draft(c, f, &d["repos"])),
+            ("land", Some(f)) => {
+                if let Some(why) = c.set_land(f, d) {
+                    return Ok(Some(why));
+                }
+            }
             ("alerts", _) => c.s.alerts = truthy(d.get("on")),
             ("auto", _) => c.s.auto = truthy(d.get("on")),
             ("auto_mode", _) => return Ok(c.set_auto_mode(d)),
+            ("daily", _) => {
+                let (day, cost) = self.found().today();
+                return Ok(c.set_daily(d, &day, cost));
+            }
             ("revise", Some(f)) if !text.is_empty() => {
                 if c.f(f).git.busy {
                     // a push may be merging in its folder
@@ -151,6 +168,8 @@ impl Runner {
             }
             ("add", _) => return Ok(c.add(d)),
             ("edit", Some(f)) => return Ok(c.edit(f, d)),
+            // skipping one that is being merged turns that off
+            ("skip", Some(f)) if c.f(f).landing() => c.halt(f, "skip"),
             ("skip", Some(f)) => match c.f(f).status.as_str() {
                 "building" => c.halt(f, "skip"),
                 "ready" | "waiting" => c.fm(f).status = "skipped".into(),
