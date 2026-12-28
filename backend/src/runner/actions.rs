@@ -126,6 +126,10 @@ impl Runner {
             ("alerts", _) => c.s.alerts = truthy(d.get("on")),
             ("auto", _) => c.s.auto = truthy(d.get("on")),
             ("auto_mode", _) => return Ok(c.set_auto_mode(d)),
+            ("daily", _) => {
+                let (day, cost) = self.found().today();
+                return Ok(c.set_daily(d, &day, cost));
+            }
             ("revise", Some(f)) if !text.is_empty() => {
                 if c.f(f).git.busy {
                     // a push may be merging in its folder

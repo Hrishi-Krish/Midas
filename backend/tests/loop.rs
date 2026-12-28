@@ -5,9 +5,10 @@
     reason = "a test should stop at the first surprise"
 )]
 mod common;
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::time::Duration;
 
@@ -519,28 +520,47 @@ fn page_shows_agent_states() {
     w.only(1);
     w.flag("ask-BE-1");
     w.flag("hang-FE-1");
-    let seen = std::cell::RefCell::new(std::collections::HashSet::new());
-    w.go("the end", |w| {
-        for a in w.r.view()["agents"].as_array().unwrap() {
-            seen.borrow_mut().insert(format!(
-                "{} {}",
-                a["name"].as_str().unwrap(),
-                a["state"].as_str().unwrap()
-            ));
+    let seen = Arc::new(Mutex::new(HashSet::new()));
+    // Between the builders and the tester the agents pass in moments, too fast to catch by looking now and then.
+    let (r, at_checks) = (Arc::downgrade(&w.r), seen.clone());
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        if let Some(r) = r.upgrade() {
+            at_checks.lock().unwrap().extend(agent_states(&r));
         }
-        if seen.borrow().contains("FE-1 working") {
+    }));
+    w.go("the end", |w| {
+        let mut seen = seen.lock().unwrap();
+        seen.extend(agent_states(&w.r));
+        if seen.contains("FE-1 working") {
             w.r.lock().send(&(F.into(), "FE-1".into()), "go on");
         }
         w.st(F) == "built"
     });
+    let seen = seen.lock().unwrap();
     for x in [
         "brainstorm finished",
         "FE-1 working",
         "planner standby",
         "tester upcoming",
     ] {
-        assert!(seen.borrow().contains(x), "{x}: {seen:?}");
+        assert!(seen.contains(x), "{x}: {seen:?}");
     }
+}
+
+/// Every agent on the page with its state, such as "FE-1 working".
+fn agent_states(r: &Runner) -> Vec<String> {
+    r.view()["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            format!(
+                "{} {}",
+                a["name"].as_str().unwrap(),
+                a["state"].as_str().unwrap()
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -1402,4 +1422,192 @@ fn auto_mode_is_checked_and_kept() {
         (&a["on"], &a["most"], &a["ideas"], &a["findings"]),
         (&json!(true), &json!(3), &json!(false), &json!(true))
     );
+}
+
+// ---- daily spending limit ----
+fn daily(w: &World, amount: impl Into<Value>) -> Option<String> {
+    act(&w.r, json!({"action": "daily", "limit": amount.into()}))
+}
+fn paused(w: &World) -> Option<String> {
+    w.r.lock().s.paused.clone()
+}
+fn hit(w: &World) -> Option<String> {
+    w.r.lock().s.limit.daily_hit.clone()
+}
+fn today() -> String {
+    chrono::Local::now().date_naive().to_string()
+}
+/// Building has paused at a limit of $0.30, before the builders.
+fn at_the_limit() -> World {
+    let mut w = World::new();
+    w.only(1);
+    assert_eq!(daily(&w, "0.3"), None);
+    w.go("the limit", |w| paused(w).is_some());
+    w
+}
+
+#[test]
+fn the_daily_limit_holds_the_next_turn_and_pauses_only_once_a_day() {
+    let mut w = at_the_limit();
+    let text = "Today's spending limit of $0.30 is reached ($0.30 so far). Running agents finish their turn first. Go on to continue without a limit until midnight.";
+    assert_eq!(paused(&w).as_deref(), Some(text));
+    assert_eq!(w.calls().len(), 3);
+    ms(300);
+    assert_eq!(w.calls().len(), 3, "no further turn starts");
+    assert_eq!(w.ws.alerts().len(), 1, "{:?}", w.ws.alerts());
+    assert!(w.r.lock().s.events.iter().any(|e| e.contains(text)));
+    assert!(w.needs().contains(&("program".into(), true)));
+
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.to(F, "built");
+    w.r.watch_day();
+    assert_eq!((paused(&w), hit(&w)), (None, Some(today())));
+}
+
+#[test]
+fn starting_a_task_lifts_the_daily_limit_as_well() {
+    let mut w = at_the_limit();
+    assert_eq!(w.on("start", "MV2-003", json!({})), None);
+    w.to("MV2-003", "built");
+    w.r.watch_day();
+    assert_eq!(paused(&w), None);
+}
+
+#[test]
+fn approving_with_resume_lifts_the_daily_limit_as_well() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.stops = vec!["brainstorm".into()]);
+    w.only(1);
+    assert_eq!(daily(&w, "0.2"), None);
+    w.go("the summary", World::gated);
+    w.r.watch_day();
+    assert!(paused(&w).is_some());
+    w.ok("ok", json!({"resume": true}));
+    w.to(F, "built");
+    w.r.watch_day();
+    assert_eq!(paused(&w), None);
+}
+
+#[test]
+fn running_agents_finish_their_turn_at_the_daily_limit() {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("hang-BE-1");
+    assert_eq!(daily(&w, "0.4"), None);
+    w.go("the builder", |w| w.heard_from(F, "BE-1"));
+    w.go("the limit", |w| {
+        w.r.watch_day();
+        paused(w).is_some()
+    });
+    assert!(w.r.lock().live.keys().any(|k| k.1 == "BE-1"));
+    w.ok("message", json!({"agent": "BE-1", "text": "hello"}));
+    w.go("its end", |w| {
+        !w.r.lock().live.keys().any(|k| k.1 == "BE-1")
+    });
+    ms(300);
+    assert_eq!(w.calls().len(), 5, "{:?}", w.names());
+}
+
+#[test]
+fn the_daily_limit_applies_again_the_next_day() {
+    let w = at_the_limit();
+    {
+        let mut c = w.r.lock();
+        c.s.paused = None;
+        c.s.limit.daily_hit = Some("2000-01-01".into());
+        c.s.limit.daily = Some(0.1); // below what is spent, whatever the builders do meanwhile
+    }
+    w.r.watch_day();
+    assert!(paused(&w).is_some());
+    assert_eq!(hit(&w), Some(today()));
+}
+
+#[test]
+fn changing_the_daily_limit_after_it_paused() {
+    let mut w = World::new();
+    w.quiet();
+    w.r.watch_day(); // ordering the queue has cost $0.10
+    assert_eq!(daily(&w, "0.05"), None);
+    assert!(paused(&w).unwrap().contains("of $0.05 is reached ($0.10"));
+    assert_eq!(hit(&w), Some(today()));
+
+    assert_eq!(daily(&w, "20"), None);
+    assert_eq!(
+        paused(&w).as_deref(),
+        Some(
+            "Today's spending limit was reached. It is now $20.00, and $0.10 is spent so far. Go on to continue up to that amount."
+        )
+    );
+    assert_eq!(hit(&w), None);
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.r.watch_day();
+    assert_eq!(paused(&w), None);
+
+    assert_eq!(daily(&w, "0.05"), None);
+    assert!(paused(&w).is_some(), "the new amount held today");
+    assert_eq!(daily(&w, "0.08"), None);
+    assert!(paused(&w).unwrap().contains("of $0.08 is reached"));
+    assert_eq!(daily(&w, ""), None);
+    assert_eq!(
+        paused(&w).as_deref(),
+        Some(
+            "Today's spending limit was reached, and you have removed it since. Go on to continue."
+        )
+    );
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    assert_eq!(daily(&w, "0.05"), None);
+    assert_eq!(paused(&w), None, "no second pause that day");
+}
+
+#[test]
+fn a_pause_of_the_users_own_stays_and_the_daily_limit_follows_it() {
+    let mut w = World::new();
+    w.quiet();
+    w.r.watch_day();
+    assert_eq!(act(&w.r, json!({"action": "pause"})), None);
+    assert_eq!(daily(&w, "0.05"), None);
+    assert_eq!(
+        (paused(&w).as_deref(), hit(&w)),
+        (Some("you pressed Pause"), None)
+    );
+    let n = w.calls().len();
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.ok("start", json!({}));
+    w.go("the limit", |w| hit(w).is_some());
+    ms(300);
+    assert_eq!(w.calls().len(), n, "the next turn did not start");
+}
+
+#[test]
+fn the_daily_limit_is_checked_and_kept() {
+    let mut w = World::new();
+    assert_eq!(daily(&w, 12.25), None);
+    for bad in [
+        json!("x"),
+        json!(-1),
+        json!("nan"),
+        json!(100_000),
+        json!(null),
+    ] {
+        says(daily(&w, bad), "Give an amount in dollars");
+    }
+    says(
+        act(&w.r, json!({"action": "daily"})),
+        "Give an amount in dollars",
+    );
+    w.again(true);
+    assert_eq!(w.r.view()["limit"]["daily"], json!(12.25));
+}
+
+#[test]
+fn no_daily_limit_pause_without_one_or_while_shutting_down() {
+    let mut w = World::new();
+    w.quiet();
+    w.r.watch_day();
+    assert_eq!(paused(&w), None);
+    assert!(w.r.view()["limit"].get("daily").is_none());
+    w.r.lock().s.limit.daily = Some(0.05);
+    w.end();
+    w.r.watch_day();
+    assert_eq!((paused(&w), hit(&w)), (None, None));
 }

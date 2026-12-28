@@ -114,6 +114,7 @@ An example with two repositories in one folder:
 
 **Dashboard**
 - The strip on top shows what needs you, how many tasks stand where, what was spent today, and your Claude usage. Click a figure to go there.
+- *Set a limit* beside *Spent today* pauses building when today has cost that much. Agents that are working finish their turn first, so the day can end over it. Going on after that lifts the limit until midnight; the next day it applies again. It is per project and also in *Settings*. Questions you ask and commit drafts count towards the day but are not stopped, and the project's own AI calls during testing are not counted.
 - **Needs you** holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. While a task is being built it stands at the side. It takes the big place when something holds up work, when building is paused or off, and for 15 minutes after you pause a task.
 - The number on the tab is everything that needs you: gold when work is held up, teal when it can wait. Desktop alerts come only when work is held up and can be switched off there.
 - **The crew**: one small figure per agent. Open eyes and moving: working. Closed eyes: on standby. A raised "!": it needs you. Every agent takes messages; one that is resting reads yours at its next turn.
@@ -163,7 +164,7 @@ An example with two repositories in one folder:
 
 - **Decisions:** the brainstorm needs no OK, and a question gets the answer the agent recommends. A question that is unsafe to guess sets its task aside for you, and waits you set yourself on a task stay.
 - **When the queue is empty** it takes the backlog, then makes one task of the new findings under *Worth improving* on the Usage page, then has an agent think of up to five new tasks. Each has its own switch.
-- **Limits:** it adds no more tasks once 10 of its own are not merged or deleted yet (you can change the number). The usage limit, the budgets and the stop after three failures in a row work as always.
+- **Limits:** it adds no more tasks once 10 of its own are not merged or deleted yet (you can change the number). The usage limit, the daily spending limit, the budgets and the stop after three failures in a row work as always.
 - It never approves, commits, pushes or merges a result.
 
 ## Built with

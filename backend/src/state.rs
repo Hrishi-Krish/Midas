@@ -95,6 +95,12 @@ pub struct Limit {
     pub until: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_until: Option<f64>,
+    /// Dollars a day may cost before building pauses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<f64>,
+    /// The day on which the daily limit last paused building.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_hit: Option<String>,
 }
 
 impl Limit {
@@ -640,6 +646,12 @@ mod tests {
             slugify("ADD-002", "A (big) list, of many small new words"),
             "add-002-a-list-of-many-small"
         );
+    }
+
+    #[test]
+    fn a_limit_without_the_daily_fields_loads_and_stays_without_them() {
+        let limit: Limit = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_string(&limit).unwrap(), "{}");
     }
 
     #[test]
