@@ -9,6 +9,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -96,12 +97,17 @@ fn opens_the_browser_signed_in() {
     let w = World::new();
     let (a, b) = (task("A", w.d.path()), task("B", w.d.path()));
     up(&w.d.path().join("A"));
-    for place in ["dev", "try"] {
+    for (opened, place) in (1..).zip(["dev", "try"]) {
         assert_eq!(
             sign_in(&w.ctx, Some(&a), Some(&b), place, "l@example.com").unwrap(),
             None
         );
-        std::thread::sleep(std::time::Duration::from_millis(300)); // the browser is started, not waited for
+        // The browser is started, not waited for: without this the second can write before the first.
+        let end = Instant::now() + Duration::from_secs(10);
+        while w.lines("opened").len() < opened {
+            assert!(Instant::now() < end, "no browser was opened for {place}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     assert_eq!(
         w.lines("opened"),
