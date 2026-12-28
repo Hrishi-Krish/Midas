@@ -135,6 +135,7 @@ An example with two repositories in one folder:
 - **Switch to this branch** runs your own services from that task's folder, Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
 - **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
+- The message after approving, marking as merged and deleting offers **Undo**. A deleted task that was in the queue goes back to its place there, also with *Restore*. A task deleted while it was being built comes back On hold.
 - *Try it* starts a finished build on ports of its own, so it does not disturb yours.
 
 **Saving the work**, on a task's page under *Save the work*

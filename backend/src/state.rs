@@ -61,6 +61,10 @@ impl Limit {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags, saved by name in state.json"
+)]
 pub struct Feature {
     pub id: String,
     pub title: String,
@@ -118,6 +122,9 @@ pub struct Feature {
     pub skip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was: Option<String>,
+    /// It was in the queue when it was deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_queued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -360,6 +367,7 @@ impl Feature {
             next_round: false,
             skip: None,
             was: None,
+            was_queued: false,
             before: None,
             now: false,
             other: Map::new(),

@@ -106,6 +106,7 @@ impl Core {
             _ => ("skipped", "skipped"),
         };
         (f.queued, f.status, f.was) = (false, status.into(), Some("paused".into()));
+        f.was_queued = false; // a stopped task comes back on hold
         self.event(&format!("{fid}: {text}"));
     }
 
@@ -228,7 +229,8 @@ impl Core {
             "delete" if st == "building" => self.halt(fid, "delete"),
             "delete" if st != "deleted" => {
                 let f = self.fm(fid);
-                (f.was, f.status, f.queued) = (Some(st), "deleted".into(), false);
+                f.was_queued = std::mem::take(&mut f.queued);
+                (f.was, f.status) = (Some(st), "deleted".into());
             }
             "approve" => {
                 if !["built", "in_progress"].contains(&st.as_str()) {
@@ -266,6 +268,10 @@ impl Core {
                     let ws = self.ws.clone();
                     std::thread::spawn(move || ws.slim(&env));
                 }
+            }
+            // the Undo of a message: only the step it was shown for
+            "reopen" if !field(d, "undo").is_empty() && field(d, "undo") != st => {
+                return no(format!("{fid} has moved on since, so nothing was undone."));
             }
             "reopen" if ["approved", "merged"].contains(&st.as_str()) => {
                 let f = self.fm(fid);
@@ -310,9 +316,14 @@ impl Core {
                     .inputs
                     .retain(|x| x.id != id || !x.to.is_empty());
             }
+            // its agents are still stopping: hold it instead. It may have finished meanwhile.
+            "restore" if self.f(fid).skip.as_deref() == Some("delete") => {
+                self.fm(fid).skip = Some("hold".into());
+            }
             "restore" if st == "deleted" => {
                 let f = self.fm(fid);
                 f.status = f.was.clone().unwrap_or_else(|| "ready".into());
+                f.queued = std::mem::take(&mut f.was_queued);
             }
             _ => {}
         }
