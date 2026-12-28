@@ -12,7 +12,10 @@ use std::process::exit;
 
 use serde_json::{Value, json};
 
-fn emit(d: Value) {
+fn emit(mut d: Value) {
+    if d["type"] == "result" {
+        d["written_at"] = json!(chrono::Utc::now().to_rfc3339()); // as claude does: it dates the run
+    }
     println!("{d}");
 }
 

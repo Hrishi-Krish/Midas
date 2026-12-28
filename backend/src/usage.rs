@@ -556,6 +556,14 @@ impl Found {
             })
             .collect()
     }
+
+    /// Today's date and what it has cost so far, the same figure as in [`Found::days`].
+    pub fn today(&self) -> (String, f64) {
+        self.days()
+            .last()
+            .map(|d| (field(d, "day"), number(d, "cost")))
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Default)]

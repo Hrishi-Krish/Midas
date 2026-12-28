@@ -8,6 +8,7 @@ mod alone;
 mod build;
 mod choose;
 mod craft;
+mod daily;
 mod explain;
 mod land;
 mod marks;
@@ -216,13 +217,20 @@ impl Runner {
         )
     }
 
-    /// Every agent turn passes here: stop, skip, pause and usage limits.
+    /// Every agent turn passes here: stop, skip, pause, usage limits and the user's daily spending limit.
     fn gate(&self, fid: Option<&str>) -> Go<()> {
-        let mut since = None;
+        let (mut since, mut counted) = (None, false);
         let mut c = self.lock();
         loop {
             c.halted_now(fid)?;
             if c.s.paused.is_none() && now() >= c.s.limit.until() {
+                if !counted && c.s.limit.daily.is_some() {
+                    drop(c); // reading the logs must not hold up the page
+                    self.watch_day();
+                    counted = true;
+                    c = self.lock();
+                    continue;
+                }
                 if let (Some(since), Some(e)) = (since, fid.and_then(|x| c.fm(x).trail.last_mut()))
                 {
                     let start = f64::max(since, e.at).max(e.held_to.unwrap_or(0.0));
@@ -231,6 +239,7 @@ impl Runner {
                 }
                 return Ok(());
             }
+            counted = false; // more may have been spent while it waited
             since.get_or_insert_with(now);
             c = self.nap(c, Duration::from_secs(5));
         }
@@ -578,7 +587,7 @@ impl Runner {
                     self.look(&id);
                 }
             }
-            self.count();
+            self.watch_day();
             std::thread::sleep(Duration::from_secs(3));
         }
     }
