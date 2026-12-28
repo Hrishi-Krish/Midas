@@ -71,6 +71,9 @@ Before every push the user asks for, whatever the branch, pull first: fetch, and
 
 These are in `dev` and hold for all work, whatever the branch is about. If your branch does not have one yet, build so that it fits once `dev` is merged in, and do not bring back what it replaced. Newest first. Keep each entry to what another branch has to do differently, and remove it when it no longer matters.
 
+- **Merge conflicts with the target branch are settled by an agent** (December 2026, `conflict.rs`, `runner/settle.rs`).
+  - `saving::pull` returns `Pulled`. Hand a `Pulled::Conflict` to `Runner::settle` instead of reporting it as an error; it runs the checks and puts everything back if it fails.
+  - A push can therefore take many minutes. `f.git.busy` stays set for all of it, and `f.git.doing` says what is going on.
 - **Auto mode and a Settings page** (December 2026, `runner/alone.rs`, `State::auto_mode`, `settings()` in the page).
   - The Settings page is there: a setting that people change goes on it as another `.opt` row, not in a window of its own.
   - While `auto_mode.decides()` is true nobody is there. A new step that waits for the user has to go on by itself then, or set the task aside; it must not hold up the loop.

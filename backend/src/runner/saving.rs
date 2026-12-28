@@ -7,22 +7,23 @@ use tracing::warn;
 
 use super::agents::{begin, claude, follow};
 use super::choose::Refused;
+use super::settle::For;
 use super::{Core, Go, Halt, Held, Runner};
 use crate::panel;
 use crate::process::Proc;
-use crate::saving::{self, Status};
-use crate::state::{Draft, Feature, Texts};
+use crate::saving::{self, Pulled, Status};
+use crate::state::{Draft, Env, Feature, Texts};
 use crate::util::{field, head, now, number, strings, tail, truthy};
 
 /// A message to start from when nobody drafts one.
-fn plain(f: &Feature, repo: &str, st: &Status) -> String {
+pub(super) fn plain(f: &Feature, repo: &str, st: &Status) -> String {
     f.git
         .msg
         .get(repo)
         .filter(|x| !x.is_empty())
         .cloned()
         .unwrap_or_else(|| {
-            let kind = if f.is(&["built", "approved"]) {
+            let kind = if f.is(&["built", "approved"]) || f.landing() {
                 "feat"
             } else {
                 "wip"
@@ -249,11 +250,11 @@ impl Runner {
         let (me, fid) = (self.clone(), fid.to_string());
         std::thread::spawn(move || {
             for (repo, sha) in shas {
-                let pulled = saving::pull(&mut env, &repo, &sha);
-                if pulled.is_ok() {
+                let pulled = me.pull(&fid, &mut env, &repo, &sha);
+                if let Ok((_, merged)) = &pulled {
                     let mut c = me.lock();
                     c.fm(&fid).env = Some(env.clone());
-                    if matches!(pulled, Ok(Some(_))) {
+                    if *merged {
                         c.event(&format!(
                             "{fid}: merged the latest {} into its branch in {repo}, before the push",
                             env.target(&repo)
@@ -261,14 +262,18 @@ impl Runner {
                     }
                     c.save(); // the branch has moved, whatever comes of the push
                 }
-                let done = pulled
-                    .and_then(|new| saving::push(&env, &repo, new.as_deref().unwrap_or(&sha)));
+                let done =
+                    pulled.and_then(|(sha, _)| saving::push(&env, &repo, &sha).map_err(Halt::from));
                 let mut c = me.lock();
                 let g = &mut c.fm(&fid).git;
                 match done {
                     Ok(Some(link)) => drop(g.links.insert(repo, link)),
                     Ok(None) => {}
-                    Err(e) => drop(g.error.insert(repo, tail(&e.0, 900).into())),
+                    Err(Halt::Failed(e)) => drop(g.error.insert(repo, head(&e, 2500).into())),
+                    Err(_) => drop(g.error.insert(
+                        repo,
+                        "The push was stopped before it was done. Push again.".into(),
+                    )),
                 }
             }
             me.look(&fid);
@@ -288,6 +293,16 @@ impl Runner {
             }
         });
         None
+    }
+
+    /// Bring in the latest of the target branch before a push. Conflicts are settled by an agent.
+    /// Returns the commit to push, and whether git merged something in by itself.
+    fn pull(&self, fid: &str, env: &mut Env, repo: &str, sha: &str) -> Go<(String, bool)> {
+        Ok(match saving::pull(env, repo, sha)? {
+            Pulled::Same => (sha.into(), false),
+            Pulled::Merged(new) => (new, true),
+            Pulled::Conflict(x) => (self.settle(fid, env, repo, sha, &x, For::Push)?, false),
+        })
     }
 
     /// Have a small model write the messages. It gets the changes as text and has no tools.
@@ -328,30 +343,36 @@ impl Runner {
         });
         let (me, fid) = (self.clone(), fid.to_string());
         std::thread::spawn(move || {
-            let mut d = Draft {
-                state: "failed".into(),
-                text: Texts::default(),
-                error: String::new(),
-                cost: 0.0,
-            };
-            if let Err(Halt::Failed(e)) = me.write_draft(&fid, &repos, &mut d) {
-                d.error = head(&e, 300).into();
-            }
+            let d = me.drafted(&fid, &repos);
             let mut c = me.lock();
-            if let Some(Some(p)) = c.asking.remove(&format!("{fid}:draft")) {
-                std::thread::spawn(move || p.kill()); // does nothing if it has ended
-            }
-            if !d.text.is_empty() {
-                (d.state, d.error) = ("done".into(), String::new());
-            } else if d.error.is_empty() {
-                d.error = "No draft came. Try again, or write it yourself.".into();
-            }
-            let f = c.fm(&fid);
-            f.spent += d.cost;
-            f.git.draft = Some(d);
+            c.fm(&fid).git.draft = Some(d);
             c.save();
         });
         None
+    }
+
+    /// Have the messages written and tidy up afterwards. The cost counts for the task.
+    pub(super) fn drafted(&self, fid: &str, repos: &[(String, Vec<String>)]) -> Draft {
+        let mut d = Draft {
+            state: "failed".into(),
+            text: Texts::default(),
+            error: String::new(),
+            cost: 0.0,
+        };
+        if let Err(Halt::Failed(e)) = self.write_draft(fid, repos, &mut d) {
+            d.error = head(&e, 300).into();
+        }
+        let mut c = self.lock();
+        if let Some(Some(p)) = c.asking.remove(&format!("{fid}:draft")) {
+            std::thread::spawn(move || p.kill()); // does nothing if it has ended
+        }
+        if !d.text.is_empty() {
+            (d.state, d.error) = ("done".into(), String::new());
+        } else if d.error.is_empty() {
+            d.error = "No draft came. Try again, or write it yourself.".into();
+        }
+        c.fm(fid).spent += d.cost;
+        d
     }
 
     fn write_draft(&self, fid: &str, repos: &[(String, Vec<String>)], out: &mut Draft) -> Go<()> {

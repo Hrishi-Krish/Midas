@@ -46,6 +46,27 @@ fn end() -> ! {
     exit(0)
 }
 
+/// Settles a merge conflict: the n-th answer writes the files in `settle-n` and says what `settle-say` holds.
+fn settle(sc: &Path, args: &str, msg: &str) -> ! {
+    let log = sc.join("settles.log");
+    let n = fs::read_to_string(&log).map_or(0, |x| x.lines().count()) + 1;
+    note(log, json!({"args": args, "msg": msg}));
+    if fs::remove_file(sc.join("settle-slow")).is_ok() {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    }
+    if let Ok(text) = fs::read_to_string(sc.join(format!("settle-{n}"))) {
+        let files: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+        for (file, text) in files {
+            fs::write(file, text.as_str().unwrap()).unwrap();
+        }
+    }
+    let say = fs::read_to_string(sc.join("settle-say")).unwrap_or_else(|_| "Both fit now.".into());
+    emit(
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": say, "total_cost_usd": 0.1 * n as f64}),
+    );
+    end();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let has = |x: &str| args.iter().any(|a| a == x);
@@ -58,6 +79,29 @@ fn main() {
     let sid = after("--resume").or_else(|| after("--session-id")).unwrap();
     emit(json!({"type": "system", "subtype": "init", "session_id": sid}));
     let msg = heard();
+    if after("--tools").is_some_and(|x| x.contains("Write")) {
+        // writes a skill or plugin: the files in `craft`, into the folder it was started in
+        note(sc.join("asks.log"), json!({"args": args[1..], "msg": msg}));
+        if msg.contains("slow") {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
+        let text = fs::read_to_string(sc.join("craft")).unwrap_or_else(|_| "{}".into());
+        let files: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+        for (file, text) in files {
+            fs::create_dir_all(Path::new(&file).parent().unwrap()).unwrap();
+            fs::write(file, text.as_str().unwrap()).unwrap();
+        }
+        let cost = if has("--resume") { 0.5 } else { 0.3 }; // the bill of the whole session
+        emit(
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "I wrote it.", "total_cost_usd": cost, "modelUsage": {"x": {"inputTokens": 10, "outputTokens": 5}}}),
+        );
+        end();
+    }
+    if std::env::var("AUTOBUILD_WRITABLE")
+        .is_ok_and(|x| Path::new(&x).extension().is_some_and(|x| x == "merge"))
+    {
+        settle(&sc, args.join(" ").as_str(), &msg);
+    }
     if has("--tools") {
         // a question from the user: read-only, and never the original conversation
         note(sc.join("asks.log"), json!({"args": args[1..], "msg": msg}));
@@ -156,7 +200,19 @@ fn main() {
             .unwrap()
             .extend(more.as_object().unwrap().clone());
     };
-    match name.split("-r").next().unwrap() {
+    let kind = if name.starts_with("reviewer-") {
+        "reviewer"
+    } else {
+        name.split("-r").next().unwrap()
+    };
+    match kind {
+        "reviewer" if flag("garbled") => {}
+        "reviewer" if flag("must") => add(
+            json!({"must": [{"at": "mimir-backend/a.txt:1", "text": "a wrong number"}], "remarks": []}),
+        ),
+        "reviewer" => {
+            add(json!({"must": [], "remarks": [{"at": "a.txt:1", "text": "a remark"}]}));
+        }
         "triage" => add(
             json!({"queue": [{"id": "MV2-002", "status": "ready"}, {"id": "MV2-001", "status": "ready", "depends_on": ["MV2-002"]}, {"id": "MV2-003", "status": "ready"}, {"id": "MV2-072", "status": "in_progress"}]}),
         ),

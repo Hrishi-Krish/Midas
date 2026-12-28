@@ -8,81 +8,24 @@ mod common;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
-use common::{BACKEND, FRONTEND, REPOS, Scripted, act, ctx, kinds, says, script, until};
-use midas::config::{Ctx, Slot};
-use midas::envs::{self, Failures, Files, Services};
-use midas::process::Res;
+use common::{
+    BACKEND, FRONTEND, OnlyGit, REPOS, Scripted, act, ctx, git, kinds, says, script, until,
+};
+use midas::config::Ctx;
+use midas::envs;
 use midas::runner::Runner;
-use midas::saving;
+use midas::saving::{self, Pulled};
 use midas::state::{Env, Feature};
 use midas::usage::Usage;
 use midas::util::{merged, round};
 use midas::workspace::Workspace;
 
 const F: &str = "MV2-900";
-
-fn git(d: &Path, args: &[&str]) -> String {
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(d)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        o.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    String::from_utf8(o.stdout).unwrap()
-}
-
-/// Real git, but no database, no services and no desktop.
-struct OnlyGit(Arc<Scripted>);
-impl Workspace for OnlyGit {
-    fn new_work_item(&self, slug: &str) -> Res<String> {
-        self.0.new_work_item(slug)
-    }
-    fn create(&self, fid: &str, slug: &str, base: Option<&str>) -> Res<Env> {
-        self.0.create(fid, slug, base)
-    }
-    fn adopt(&self, env: &mut Env) -> Res<()> {
-        envs::adopt(env)
-    }
-    fn assert_untouched(&self, env: &Env) -> Res<()> {
-        envs::assert_untouched(env)
-    }
-    fn changed(&self, env: &Env, whole: bool) -> Res<Files> {
-        envs::changed(env, whole)
-    }
-    fn discard(&self, env: &Env) -> Res<bool> {
-        self.0.discard(env)
-    }
-    fn slim(&self, _: &Env) {}
-    fn commit(&self, env: &mut Env, message: &str) -> Res<()> {
-        envs::commit(env, message)
-    }
-    fn checks(&self, env: &Env, c: &(dyn Fn() -> bool + Sync)) -> Res<Failures> {
-        self.0.checks(env, c)
-    }
-    fn ready(&self, _: &Env) -> Res<()> {
-        Ok(())
-    }
-    fn stack(&self, env: &Env, slot: Slot) -> Res<Arc<dyn Services>> {
-        self.0.stack(env, slot)
-    }
-    fn ai_spend(&self, env: &Env) -> Res<f64> {
-        self.0.ai_spend(env)
-    }
-    fn notify(&self, text: &str) {
-        self.0.notify(text);
-    }
-}
 
 struct World {
     d: PathBuf,
@@ -621,23 +564,168 @@ fn a_push_brings_the_latest_target_branch_in_first() {
     assert_eq!((sum.local, sum.pushed), (0, 2));
 }
 
-#[test]
-fn a_conflict_stops_the_push_and_leaves_the_files_alone() {
+/// A committed and approved task whose a.txt says 2, where the server's development says "theirs".
+fn conflicting() -> World {
     let w = World::new();
     w.commit(&["naïve new.py"], "feat(x): do it");
     w.act("approve", json!({}));
-    let top = w.top(BACKEND);
     w.colleague("a.txt", "theirs\n");
-    w.push(&[BACKEND]);
-    let why = w.f().git.error[BACKEND].clone();
-    assert!(
-        why.contains("a.txt") && why.contains("Nothing was pushed"),
-        "{why}"
+    w
+}
+
+impl World {
+    /// What the agent writes in its n-th answer.
+    fn settles(&self, n: usize, text: &str) {
+        let files = json!({"a.txt": text}).to_string();
+        fs::write(self.d.join(format!("settle-{n}")), files).unwrap();
+    }
+    /// What the agent was told, one text per answer.
+    fn asked(&self) -> Vec<String> {
+        fs::read_to_string(self.d.join("settles.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|x| serde_json::from_str::<Value>(x).unwrap()["msg"].to_string())
+            .collect()
+    }
+    /// The push failed for this reason, and left nothing behind.
+    #[track_caller]
+    fn untouched(&self, top: &str, why: &str) {
+        let error = self.f().git.error[BACKEND].clone();
+        assert!(
+            error.contains(why) && error.contains("Nothing was pushed"),
+            "{error}"
+        );
+        assert_eq!(
+            (self.sent(), self.top(BACKEND)),
+            (String::new(), top.into())
+        );
+        assert_eq!(fs::read_to_string(self.be.join("a.txt")).unwrap(), "2\n");
+        assert!(self.be.join("naïve new.py").exists());
+        // not committed before, and still there
+        let left = git(&self.be, &["diff", "--name-only", "HEAD"]);
+        assert_eq!(left, ".gitignore\n");
+        self.no_desk();
+        let git = self.f().git;
+        assert!(git.back.is_none() && git.doing.is_empty(), "{git:?}");
+    }
+    #[track_caller]
+    fn no_desk(&self) {
+        assert!(!self.d.join("ws.merge").exists());
+        let all = git(&self.be, &["worktree", "list"]);
+        assert_eq!(all.lines().count(), 1, "{all}");
+    }
+}
+
+#[test]
+fn a_conflict_is_settled_by_an_agent_and_pushed() {
+    let w = conflicting();
+    w.settles(1, "2 and theirs\n");
+    // a tool of the agent rewrites a file that is never committed
+    let files = json!({"a.txt": "2 and theirs\n", "CLAUDE.md": "made up\n"}).to_string();
+    fs::write(w.d.join("settle-1"), files).unwrap();
+    assert_eq!(w.push(&[BACKEND]), None);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    assert_eq!(git(&w.bare(), &["show", "feat/x:a.txt"]), "2 and theirs\n");
+    assert_eq!(count(&w.bare(), "feat/x..development"), 0);
+    assert_eq!(git(&w.bare(), &["ls-tree", "feat/x", "CLAUDE.md"]), "");
+    assert_eq!(
+        fs::read_to_string(w.be.join("a.txt")).unwrap(),
+        "2 and theirs\n"
     );
-    assert_eq!((w.sent(), w.top(BACKEND)), (String::new(), top));
-    assert_eq!(fs::read_to_string(w.be.join("a.txt")).unwrap(), "2\n");
     assert!(w.be.join("naïve new.py").exists());
-    assert_eq!(git(&w.be, &["diff", "--name-only", "--diff-filter=U"]), "");
+    assert_eq!(w.env().bases[BACKEND], w.top(BACKEND));
+    assert!(git(&w.be, &["log", "-1", "--format=%B"]).contains("a.txt"));
+    assert_eq!(w.asked().len(), 1);
+    assert!(w.asked()[0].contains("- `a.txt`"), "{:?}", w.asked());
+    assert!((w.f().spent - 0.1).abs() < 1e-9, "{}", w.f().spent);
+    w.no_desk();
+}
+
+#[test]
+fn the_agent_hears_what_is_still_wrong() {
+    let w = conflicting();
+    w.settles(2, "2 but theirs broke\n"); // the first answer leaves the marks
+    w.settles(3, "2 and theirs\n");
+    w.seen.fail("mimir-backend: lint", "bad line");
+    w.push(&[BACKEND]);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    assert_eq!(git(&w.bare(), &["show", "feat/x:a.txt"]), "2 and theirs\n");
+    // the two tries are one merge
+    assert_eq!(count(&w.bare(), "development..feat/x"), 2);
+    let asked = w.asked();
+    assert!(
+        asked.len() == 3 && asked[1].contains("marks of the conflict"),
+        "{asked:?}"
+    );
+    assert!(asked[2].contains("bad line"), "{asked:?}");
+}
+
+#[test]
+fn a_conflict_the_agent_cannot_settle_leaves_everything_as_it_was() {
+    let w = conflicting();
+    let top = w.top(BACKEND);
+    w.push(&[BACKEND]); // the marks stay
+    assert_eq!(w.asked().len(), 3);
+    w.untouched(&top, "conflicts are left in a.txt");
+}
+
+#[test]
+fn a_merge_that_breaks_the_checks_is_taken_back() {
+    let w = conflicting();
+    let top = w.top(BACKEND);
+    for n in 1..=3 {
+        w.settles(n, &format!("try {n}\n"));
+        w.seen.fail("mimir-backend: lint", "bad line");
+    }
+    w.push(&[BACKEND]);
+    w.untouched(&top, "bad line");
+}
+
+#[test]
+fn a_choice_only_the_user_can_make_is_put_to_them() {
+    let w = conflicting();
+    let top = w.top(BACKEND);
+    fs::write(w.d.join("settle-say"), "CANNOT: keep the limit or drop it").unwrap();
+    w.push(&[BACKEND]);
+    assert_eq!(w.asked().len(), 1);
+    w.untouched(&top, "keep the limit or drop it");
+}
+
+#[test]
+fn a_merge_that_was_not_checked_when_the_program_ended_is_taken_back() {
+    let w = conflicting();
+    let old = w.top(BACKEND);
+    git(&w.be, &["commit", "-q", "--allow-empty", "-m", "unchecked"]);
+    let new = w.top(BACKEND);
+    w.edit(|f| {
+        f.git.busy = true;
+        f.git.back = Some(midas::state::Move {
+            repo: BACKEND.into(),
+            from: new,
+            to: old.clone(),
+        });
+    });
+    fs::create_dir(w.d.join("ws.merge")).unwrap();
+    w.r.lock().save();
+    let r = Runner::new(w.ctx.clone(), w.ws.clone(), true).unwrap();
+    assert_eq!(w.top(BACKEND), old);
+    assert!(r.lock().f(F).git.back.is_none());
+    w.no_desk();
+}
+
+#[test]
+fn a_conflict_in_a_file_agents_may_not_edit_stops_the_push_and_leaves_the_files_alone() {
+    let w = World::new();
+    // the user committed this one, as Midas never does
+    git(&w.be, &["add", "CLAUDE.md"]);
+    git(&w.be, &["commit", "-qm", "rules"]);
+    w.commit(&["naïve new.py"], "feat(x): do it");
+    w.act("approve", json!({}));
+    let top = w.top(BACKEND);
+    w.colleague("CLAUDE.md", "theirs\n");
+    w.push(&[BACKEND]);
+    assert!(w.asked().is_empty());
+    w.untouched(&top, "CLAUDE.md");
     // settled by hand, as the message says
     let merge = [
         "merge",
@@ -674,7 +762,8 @@ fn a_task_built_on_another_keeps_its_starting_point() {
     let other = w.top(BACKEND); // stands for the other task's commit, which development does not have
     env.start = Some([(BACKEND.to_string(), other.clone())].into());
     w.colleague("theirs.txt", "t\n");
-    assert!(saving::pull(&mut env, BACKEND, &other).unwrap().is_some());
+    let pulled = saving::pull(&mut env, BACKEND, &other).unwrap();
+    assert!(matches!(pulled, Pulled::Merged(_)), "{pulled:?}");
     assert_eq!(env.start(BACKEND), other);
 }
 
