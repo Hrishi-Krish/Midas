@@ -7,11 +7,12 @@ use tracing::warn;
 
 use super::agents::{begin, claude, follow};
 use super::choose::Refused;
+use super::settle::For;
 use super::{Core, Go, Halt, Held, Runner};
 use crate::panel;
 use crate::process::Proc;
-use crate::saving::{self, Status};
-use crate::state::{Draft, Feature, Texts};
+use crate::saving::{self, Pulled, Status};
+use crate::state::{Draft, Env, Feature, Texts};
 use crate::util::{field, head, now, number, strings, tail, truthy};
 
 /// A message to start from when nobody drafts one.
@@ -249,11 +250,11 @@ impl Runner {
         let (me, fid) = (self.clone(), fid.to_string());
         std::thread::spawn(move || {
             for (repo, sha) in shas {
-                let pulled = saving::pull(&mut env, &repo, &sha);
-                if pulled.is_ok() {
+                let pulled = me.pull(&fid, &mut env, &repo, &sha);
+                if let Ok((_, merged)) = &pulled {
                     let mut c = me.lock();
                     c.fm(&fid).env = Some(env.clone());
-                    if matches!(pulled, Ok(Some(_))) {
+                    if *merged {
                         c.event(&format!(
                             "{fid}: merged the latest {} into its branch in {repo}, before the push",
                             env.target(&repo)
@@ -261,14 +262,18 @@ impl Runner {
                     }
                     c.save(); // the branch has moved, whatever comes of the push
                 }
-                let done = pulled
-                    .and_then(|new| saving::push(&env, &repo, new.as_deref().unwrap_or(&sha)));
+                let done =
+                    pulled.and_then(|(sha, _)| saving::push(&env, &repo, &sha).map_err(Halt::from));
                 let mut c = me.lock();
                 let g = &mut c.fm(&fid).git;
                 match done {
                     Ok(Some(link)) => drop(g.links.insert(repo, link)),
                     Ok(None) => {}
-                    Err(e) => drop(g.error.insert(repo, tail(&e.0, 900).into())),
+                    Err(Halt::Failed(e)) => drop(g.error.insert(repo, head(&e, 2500).into())),
+                    Err(_) => drop(g.error.insert(
+                        repo,
+                        "The push was stopped before it was done. Push again.".into(),
+                    )),
                 }
             }
             me.look(&fid);
@@ -288,6 +293,16 @@ impl Runner {
             }
         });
         None
+    }
+
+    /// Bring in the latest of the target branch before a push. Conflicts are settled by an agent.
+    /// Returns the commit to push, and whether git merged something in by itself.
+    fn pull(&self, fid: &str, env: &mut Env, repo: &str, sha: &str) -> Go<(String, bool)> {
+        Ok(match saving::pull(env, repo, sha)? {
+            Pulled::Same => (sha.into(), false),
+            Pulled::Merged(new) => (new, true),
+            Pulled::Conflict(x) => (self.settle(fid, env, repo, sha, &x, For::Push)?, false),
+        })
     }
 
     /// Have a small model write the messages. It gets the changes as text and has no tools.

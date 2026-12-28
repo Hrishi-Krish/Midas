@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::conflict::Conflict;
 use crate::envs::{keep_out, web_url};
 use crate::process::{EnvError, Out, Res, capture};
 use crate::re;
@@ -35,7 +36,13 @@ fn run(
 }
 
 /// [`run`] in any folder of a repo.
-fn run_in(dir: &Path, args: &[&str], extra: Extra, input: Option<&str>, limit: u64) -> Res<Out> {
+pub(crate) fn run_in(
+    dir: &Path,
+    args: &[&str],
+    extra: Extra,
+    input: Option<&str>,
+    limit: u64,
+) -> Res<Out> {
     let mut c = Command::new("git");
     c.args([
         "--no-optional-locks",
@@ -453,7 +460,7 @@ fn message(env: &Env, repo: &str, sha: &str) -> Res<String> {
         .into())
 }
 
-fn on_branch(env: &Env, repo: &str) -> Res<()> {
+pub(crate) fn on_branch(env: &Env, repo: &str) -> Res<()> {
     if git(env, repo, &["branch", "--show-current"])?.trim() == env.branch {
         return Ok(());
     }
@@ -559,9 +566,20 @@ fn newest(env: &Env, repo: &str) -> Res<String> {
         .into())
 }
 
+/// What came of merging the latest target branch into the task's branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pulled {
+    /// Everything was in it already.
+    Same,
+    /// The merge commit.
+    Merged(String),
+    /// Both changed the same places. Nothing was done.
+    Conflict(Conflict),
+}
+
 /// Merge the latest of the branch this work is meant for into the task's branch, which the user saw at `sha`.
-/// Returns the merge commit, or None if everything was in it already. If it cannot be merged, the files stay as they were.
-pub fn pull(env: &mut Env, repo: &str, sha: &str) -> Res<Option<String>> {
+/// If it cannot be merged, the files stay as they were.
+pub fn pull(env: &mut Env, repo: &str, sha: &str) -> Res<Pulled> {
     on_branch(env, repo)?;
     let new = newest(env, repo)?;
     if head(env, repo)? != sha {
@@ -569,45 +587,49 @@ pub fn pull(env: &mut Env, repo: &str, sha: &str) -> Res<Option<String>> {
             "Something was committed in the meantime, so nothing was pushed. Look again before you push.".into(),
         ));
     }
-    let merged = if is_in(env, repo, &new, "HEAD")? {
-        None
-    } else {
-        merge(env, repo, &new)?;
-        Some(head(env, repo)?)
-    };
-    let ours = is_in(env, repo, &env.start(repo), &new)?;
+    if is_in(env, repo, &new, "HEAD")? {
+        took_in(env, repo, &new, None)?;
+        return Ok(Pulled::Same);
+    }
+    if let Some(conflict) = merge(env, repo, &new)? {
+        return Ok(Pulled::Conflict(conflict));
+    }
+    let merged = head(env, repo)?;
+    took_in(env, repo, &new, Some(&merged))?;
+    Ok(Pulled::Merged(merged))
+}
+
+/// Remember that the task's branch holds `new` of the target branch, through the commit `merged` if it was not there yet.
+pub fn took_in(env: &mut Env, repo: &str, new: &str, merged: Option<&str>) -> Res<()> {
+    let ours = is_in(env, repo, &env.start(repo), new)?;
     let start = env.start.get_or_insert_with(|| env.bases.clone());
     // From here on, what came in with the merge does not count as the task's own changes.
     // A task that is built on another one keeps its start, which is not in that branch yet.
     if ours {
-        start.insert(repo.into(), new);
+        start.insert(repo.into(), new.into());
     }
-    if let Some(sha) = &merged {
-        env.bases.insert(repo.into(), sha.clone());
+    if let Some(sha) = merged {
+        env.bases.insert(repo.into(), sha.into());
     }
-    Ok(merged)
+    Ok(())
 }
 
-fn merge(env: &Env, repo: &str, new: &str) -> Res<()> {
+/// Returns the conflict if there is one. Then, and after an error, the files are as they were.
+fn merge(env: &Env, repo: &str, new: &str) -> Res<Option<Conflict>> {
     let name = aim(env, repo);
     let text = format!("Merge branch '{name}' into {}", env.branch);
     // --ff: a branch without commits of its own only moves forward, so merging it into the target adds nothing
     let args = ["merge", "-q", "--ff", "-m", &text, new];
     let r = run(env, repo, &args, &[], None, 300)?;
     if r.ok {
-        return Ok(());
+        return Ok(None);
     }
-    let both = git(env, repo, &["diff", "--name-only", "--diff-filter=U"])?;
-    let all: Vec<&str> = both.lines().collect();
-    let mut both = all
-        .iter()
-        .take(NAMED)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if all.len() > NAMED {
-        let _ = write!(both, " and {} more", all.len() - NAMED);
-    }
+    let both = git(env, repo, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
+    let files: Vec<String> = both
+        .split('\0')
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect();
     if run(
         env,
         repo,
@@ -620,13 +642,23 @@ fn merge(env: &Env, repo: &str, new: &str) -> Res<()> {
     {
         git(env, repo, &["merge", "--abort"])?;
     }
-    let why = if !both.is_empty() {
-        format!(
-            "The latest {name} and this task changed the same places in {both}. Merge {} into {} in the task's folder, for example from the Terminal button, settle these files and commit. Then push again.",
+    if !files.is_empty() {
+        let mut both = files[..files.len().min(NAMED)].join(", ");
+        if files.len() > NAMED {
+            let _ = write!(both, " and {} more", files.len() - NAMED);
+        }
+        let why = format!(
+            "The latest {name} and this task changed the same places in {both}. Merge {} into {} in the task's folder, for example from the Terminal button, settle these files and commit. Then push again.\nNothing was pushed, and the task's files are as they were.",
             env.target(repo),
             env.branch
-        )
-    } else if r.err.contains("would be overwritten") {
+        );
+        return Ok(Some(Conflict {
+            new: new.into(),
+            files,
+            why,
+        }));
+    }
+    let why = if r.err.contains("would be overwritten") {
         format!(
             "The latest {name} also changes files that are not committed here. Commit them first, then push again.\n{}",
             tail(r.err.trim(), 600)

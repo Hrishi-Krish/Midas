@@ -11,10 +11,11 @@ use serde_json::{Value, json};
 use super::agents::Job;
 use super::choose::Refused;
 use super::saving::plain;
+use super::settle::{For, few};
 use super::{Core, Dev, Go, Halt, Runner};
-use crate::envs::{self, new_failures};
+use crate::envs;
 use crate::process::capture;
-use crate::saving::{self, Landed};
+use crate::saving::{self, Landed, Pulled};
 use crate::services;
 use crate::state::{Env, Feature, Land, Point, Review, Stop, Texts};
 use crate::util::{field, head, now, number, tail, truthy};
@@ -52,7 +53,7 @@ fn begun(land: &Land) -> bool {
 }
 
 /// The names of the branches the task is meant for: `dev` for `origin/dev`.
-fn devs(env: &Env) -> String {
+pub(super) fn devs(env: &Env) -> String {
     let mut all: Vec<&str> = Vec::new();
     for repo in env.bases.keys() {
         let name = env.target(repo).trim_start_matches("origin/");
@@ -111,7 +112,15 @@ fn results(f: &Feature) -> String {
             number(test, "manual")
         )
     };
-    format!("{checks} {tested}")
+    let settled = f.land.as_ref().map(|x| &x.settled);
+    let settled: Vec<String> = settled
+        .into_iter()
+        .flatten()
+        .map(|(repo, files)| {
+            format!(" After that, an agent settled a merge conflict in {repo}, in these files: {files}. Make sure that nothing of either side was lost there.")
+        })
+        .collect();
+    format!("{checks} {tested}{}", settled.concat())
 }
 
 impl Core {
@@ -355,7 +364,13 @@ impl Runner {
         }
         let mut moved = false;
         loop {
-            if !self.bring_in(fid)? || !self.go_on(fid, "push")? {
+            let Some(settled) = self.bring_in(fid)? else {
+                return Ok(false);
+            };
+            // nobody has read what an agent made of a conflict
+            if settled && (!self.review(fid)? || !self.commit_reviewed(fid)?)
+                || !self.go_on(fid, "push")?
+            {
                 return Ok(false);
             }
             self.push_branch(fid)?;
@@ -589,22 +604,31 @@ impl Runner {
     }
 
     /// Merge the latest target branch into the task's branch, and check again if that brought something in.
-    fn bring_in(&self, fid: &str) -> Go<bool> {
+    /// Returns whether a conflict was settled, which has to be reviewed; None if the user ended it.
+    fn bring_in(&self, fid: &str) -> Go<Option<bool>> {
         let remembered = self.landing_of(fid).check;
         // saved first: if the program ends in the middle, the checks run anyway
         self.note_land(fid, |x| x.check = true);
         if !self.go_on(fid, "update")? {
-            return Ok(false);
+            return Ok(None);
         }
         let mut env = self.env(fid)?;
         let repos: Vec<String> = env.bases.keys().cloned().collect();
-        let mut came = false;
+        let (mut came, mut settled) = (false, false);
         for repo in &repos {
             if self.landing_of(fid).merged.contains_key(repo) {
                 continue;
             }
             let sha = saving::head(&env, repo)?;
-            saving::pull(&mut env, repo, &sha)?;
+            if let Pulled::Conflict(x) = saving::pull(&mut env, repo, &sha)? {
+                self.settle(fid, &mut env, repo, &sha, &x, For::Landing)?;
+                // its checks have passed, and `print` stays, so that the review sees something new
+                self.note_land(fid, |l| {
+                    l.settled.insert(repo.clone(), x.files.join(", "));
+                });
+                settled = true;
+                continue;
+            }
             let tree = saving::tree(&env, repo, &saving::head(&env, repo)?)?;
             let mut c = self.lock();
             let f = c.fm(fid);
@@ -619,49 +643,22 @@ impl Runner {
         self.busy(fid, false);
         self.note_land(fid, |x| x.check = remembered || came);
         if !(remembered || came) {
-            return Ok(true);
+            return Ok(Some(settled));
         }
-        let passed_over = self.read(fid, |f| {
-            f.skips.iter().any(|x| x == "checks") || f.mark("checks").is_some()
-        });
-        if !passed_over {
-            if !self.go_on(fid, "checks")? {
-                return Ok(false);
-            }
-            let found = self.ws.checks(&env, &|| self.cancelled(fid))?;
-            let bad = {
-                let mut c = self.lock();
-                c.halted_now(Some(fid))?; // stopped meanwhile: these results mean nothing
-                let before = c
-                    .f(fid)
-                    .baseline_key
-                    .as_ref()
-                    .and_then(|k| c.s.baseline.get(k))
-                    .cloned()
-                    .unwrap_or_default();
-                let bad = new_failures(found, &before);
-                if let Some(t) = c.fm(fid).trail.last_mut() {
-                    let mut names: Vec<String> = bad.keys().cloned().collect();
-                    names.sort();
-                    t.bad = Some(names);
-                }
-                bad
-            };
-            if !bad.is_empty() {
-                let names = bad.keys().cloned().collect::<Vec<_>>().join(", ");
-                let lines: Vec<String> = bad
-                    .iter()
-                    .map(|(k, v)| format!("{k}:\n{}", v[..v.len().min(5)].join("\n")))
-                    .collect();
-                return Err(Halt::Failed(format!(
-                    "With the latest {} these checks fail: {names}.\n{}",
-                    devs(&env),
-                    lines.join("\n")
-                )));
-            }
+        if !self.go_on(fid, "checks")? {
+            return Ok(None);
+        }
+        let bad = self.checked(fid, &env, For::Landing)?;
+        if !bad.is_empty() {
+            let names = bad.keys().cloned().collect::<Vec<_>>().join(", ");
+            return Err(Halt::Failed(format!(
+                "With the latest {} these checks fail: {names}.\n{}",
+                devs(&env),
+                few(&bad, 5)
+            )));
         }
         self.note_land(fid, |x| x.check = false);
-        Ok(true)
+        Ok(Some(settled))
     }
 
     /// The task's head in a repo, which has to hold exactly what was reviewed.

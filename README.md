@@ -142,10 +142,20 @@ An example with two repositories in one folder:
 **Saving the work**, on a task's page under *Save the work*
 - **Commit**: *Review and commit* shows every changed file with its changes. Untick what should stay out. Each repo gets its own message; *Draft with AI* writes them from the ticked changes with a small model (`draft_model`, at most `draft_budget_usd`, $0.25, per draft; usually well under a cent). What you see is exactly what is committed. If files change while the window is open, it asks you to look again.
 - A commit stays on this computer. *Undo* takes back the last one made in Midas as long as it is not pushed; the changes and the message are kept. Tasks that are built, approved, paused or failed can be committed; not while agents work on them.
-- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. First the latest of the branch the work is meant for (such as `dev`) is fetched and merged into the task's branch, so that conflicts show up here and not on the server. If they conflict, nothing is pushed, the files stay as they were, and the card names the files to settle. The checks are not run again after the merge. *Push* sends the task's own branch, never forces, and opens no merge or pull request.
+- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. First the latest of the branch the work is meant for (such as `dev`) is fetched and merged into the task's branch, so that conflicts show up here and not on the server. If both changed the same places, [an agent settles it](#merge-conflicts). After a merge without conflicts the checks are not run again. *Push* sends the task's own branch, never forces, and opens no merge or pull request.
 - **Merge** happens on your git server, unless you use *Review and merge for me*. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged.
 - `.env` files, keys, `CLAUDE.md`, `AGENTS.md`, `.gitignore`, `.claude/` and `graphify-out/` are always left out.
 - Commits you make in an editor or a terminal show up here too.
+
+### Merge conflicts
+
+When the latest dev and a task changed the same places, a push and *Review and merge for me* settle it by themselves:
+
+1. An agent (Opus, at most `settle_budget_usd`, $5, per conflict; set it in `config.json`) merges the two sides in a folder of its own. The task's files stay as they are meanwhile.
+2. Midas commits the merge and runs the project's checks, unless you skipped them for this task. If something fails, or marks of the conflict are left, the agent hears it and tries again, three times in all.
+3. If it still does not work, or only you can decide between the two sides, the task's branch goes back to where it was, nothing is pushed, and the card says why.
+
+A push does this also while building is paused, as you asked for it. The merge commit names the files that were settled, and the history says how. A conflict in a file that agents may not edit, such as `CLAUDE.md` or `.gitignore`, is left for you.
 
 ### Review and merge for me
 
@@ -156,14 +166,14 @@ You can ask Midas to do everything after "built" for you, one task at a time. On
 1. **Before it starts:** failed checks or test cases, or testing that was cut short, stop it. So do commits on your own local dev that the server does not have. Checks or a test that you skipped or marked as done do not.
 2. **Review:** a new agent (Opus, at most `review_budget_usd`, $3, per review; set it in `config.json`) reads the brief, plan, test results and all changes. It changes nothing. It lists what must be fixed, and smaller remarks that do not hold anything up.
 3. **Commit:** exactly the files that were reviewed, with a drafted message.
-4. **Update:** the latest dev is merged into the task's branch, in every repo. If that brought something in, the project's checks run again.
+4. **Update:** the latest dev is merged into the task's branch, in every repo. [Conflicts](#merge-conflicts) are settled by an agent, and the result is reviewed again. If something came in, the project's checks run again.
 5. **Merge:** the task's branch is pushed, then merged into dev with a merge commit, which is pushed. Nothing is ever forced. The task moves to *Merged*.
 6. **Your dev:** your local dev is moved forward. A checkout that is on another branch, or has changes in the way, is left as it is, and you are told.
 7. **After the merge:** the project's `after_merge` commands run. Then those of your own services that were running from an updated checkout are restarted.
 
 It takes its turn like any other work, so *Pause*, *Stop building* and the usage limit apply, and after a restart it goes on where it was. *Turn off* stops it until the merge begins.
 
-**What stops it:** a finding that must be fixed (*Send back to be fixed* starts a change round, after which it is reviewed again), files that change during the review, a conflict with dev, failing checks, a server that refuses the push to dev (the task's branch is pushed, so merge it there and press *Mark merged*), dev moving twice while it merges, or a command or service that fails after the merge. *Needs you* says which, and *Try again* does only what is missing.
+**What stops it:** a finding that must be fixed (*Send back to be fixed* starts a change round, after which it is reviewed again), files that change during the review, a conflict with dev that the agent could not settle, failing checks, a server that refuses the push to dev (the task's branch is pushed, so merge it there and press *Mark merged*), dev moving twice while it merges, or a command or service that fails after the merge. *Needs you* says which, and *Try again* does only what is missing.
 
 **`after_merge`** holds the commands that build or install your project. They run in the task's folder, which then holds what dev holds, and without the variables under `env`. Each may take up to 30 minutes. A command that leaves something running must send its output elsewhere (`> log 2>&1 &`), or Midas keeps waiting for it. A changed `after_merge` counts after the next start of Midas, and a Midas older than this field refuses a project file that has it.
 

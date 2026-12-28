@@ -13,6 +13,7 @@ mod land;
 mod marks;
 mod report;
 mod saving;
+mod settle;
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -23,6 +24,7 @@ use serde_json::{Value, json};
 use tracing::{error, warn};
 
 use crate::config::{Ctx, TRY};
+use crate::conflict;
 use crate::envs::{Files, Services};
 use crate::panel;
 use crate::process::{EnvError, Proc, hold};
@@ -467,7 +469,7 @@ impl Runner {
             .ordered()
             .map(|f| {
                 json!({"id": f.id, "title": f.title, "tier": f.tier, "status": f.status, "stage": f.stage, "note": f.note, "round": f.round, "result": f.result, "work": f.work, "queued": f.queued, "since": f.since, "made": f.made,
-                    "stops": f.stops, "skips": f.skips, "git": {"busy": f.git.busy, "sum": f.git.sum, "failed": !f.git.error.is_empty()}, "text": panel::words(f), "stopping": f.skip.is_some(),
+                    "stops": f.stops, "skips": f.skips, "git": {"busy": f.git.busy, "doing": f.git.doing, "sum": f.git.sum, "failed": !f.git.error.is_empty()}, "text": panel::words(f), "stopping": f.skip.is_some(),
                     "gate": f.gate.as_ref().map(|g| &g.step), "tokens": found.totals.get(&f.id).map_or(0, |t| t.tokens), "runnable": f.env.is_some() && services::runnable(ctx, f),
                     "land": f.land.as_ref().map(|l| json!({"on": l.on, "going": l.going, "step": l.step, "stop": l.stop})),
                     "branch": f.env.as_ref().map(|e| &e.branch), "ws": f.env.as_ref().map(|e| &e.ws), "waits": if f.status == "ready" { c.unmet(f) } else { vec![] }, "cost": util::round(f.cost(), 2)})
@@ -523,7 +525,7 @@ impl Runner {
         let repos = git.then(|| self.look(fid));
         let c = self.lock();
         let g = &c.f(fid).git;
-        out["git"] = repos.map_or(Value::Null, |r| json!({"repos": r, "why": c.busy_git(fid, false), "whyPush": c.busy_git(fid, true), "busy": g.busy, "error": g.error.get("push").map_or("", String::as_str)}));
+        out["git"] = repos.map_or(Value::Null, |r| json!({"repos": r, "why": c.busy_git(fid, false), "whyPush": c.busy_git(fid, true), "busy": g.busy, "doing": g.doing, "error": g.error.get("push").map_or("", String::as_str)}));
         out
     }
 
@@ -692,6 +694,18 @@ impl Core {
                     "The program was stopped before the answer came. Ask again.".into(),
                 );
             }
+            // a merge that was being checked is taken back, and what it was made in is removed
+            if let Some(env) = &f.env {
+                if let Some(x) = f.git.back.take()
+                    && let Err(e) = conflict::jump(env, &x.repo, &x.from, &x.to)
+                {
+                    warn!(task = f.id, error = %e, "an unfinished merge was not taken back");
+                }
+                if let Err(e) = conflict::clear(env) {
+                    warn!(task = f.id, error = %e, "the folder of a merge was not removed");
+                }
+            }
+            f.git.doing.clear();
             // a landing goes on by itself
             if std::mem::take(&mut f.git.busy) && !f.landing() {
                 f.git.error = [("push".to_string(), "The program was stopped during the push. Push again; what is already there is not sent twice.".to_string())].into();

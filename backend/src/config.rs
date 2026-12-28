@@ -17,7 +17,7 @@ const PAGE: &str = include_str!("../../ui/index.html");
 const ICON: &[u8] = include_bytes!("../../ui/midas.png");
 const BROWSER: &str = include_str!("../browser.mjs");
 const SETTINGS: &str = include_str!("../default-config.json");
-const PROMPTS: [(&str, &str); 11] = [
+const PROMPTS: [(&str, &str); 12] = [
     ("build", include_str!("../prompts/build.md")),
     ("commit", include_str!("../prompts/commit.md")),
     ("explain", include_str!("../prompts/explain.md")),
@@ -29,6 +29,7 @@ const PROMPTS: [(&str, &str); 11] = [
     ("test", include_str!("../prompts/test.md")),
     ("triage", include_str!("../prompts/triage.md")),
     ("review", include_str!("../prompts/review.md")),
+    ("settle", include_str!("../prompts/settle.md")),
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -71,6 +72,9 @@ pub struct Config {
     /// Limit for one review before a merge.
     #[serde(default = "review_budget")]
     pub review_budget_usd: f64,
+    /// Limit for settling one conflict with the target branch.
+    #[serde(default = "settle_budget")]
+    pub settle_budget_usd: f64,
     /// After which steps a new task waits for the user. Not a setting; tests change it.
     #[serde(skip, default = "stops")]
     pub stops: Vec<String>,
@@ -100,6 +104,9 @@ fn skill_budget() -> f64 {
 }
 fn review_budget() -> f64 {
     3.0
+}
+fn settle_budget() -> f64 {
+    5.0
 }
 fn stops() -> Vec<String> {
     vec!["brainstorm".into()]
