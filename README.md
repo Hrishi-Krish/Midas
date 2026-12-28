@@ -217,7 +217,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 - *Appearance* has seven themes, each light and dark: Midas, Lapis, Graphite, Verdigris, Aubergine, Garnet and High contrast. It follows the system's light or dark setting unless you pick one. *Calm* stops the movement, which is also off when your system asks for less motion. There is a compact spacing. The choice is kept in the window, not in the project.
 - The daily spending limit, desktop alerts, auto mode and the list of keys are there too.
 
-**Keys**: ⌘K or Ctrl+K finds a task, page or command. `?` lists the others, such as `J` and `K` for the next and previous card, `A` for its gold button, `L` for *Later*, `N` for a new task and `P` to pause.
+**Keys**: ⌘K or Ctrl+K finds a task, page or command. `?` lists the others, such as `J` and `K` for the next and previous card, `A` for its gold button, `L` for *Later*, `N` for a new task and `P` to pause. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
 
 ### Auto mode
 
