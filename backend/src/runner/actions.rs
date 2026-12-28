@@ -150,6 +150,7 @@ impl Runner {
                 return Ok(Some(why.join(" ")).filter(|x| !x.is_empty()));
             }
             ("add", _) => return Ok(c.add(d)),
+            ("edit", Some(f)) => return Ok(c.edit(f, d)),
             ("skip", Some(f)) => match c.f(f).status.as_str() {
                 "building" => c.halt(f, "skip"),
                 "ready" | "waiting" => c.fm(f).status = "skipped".into(),

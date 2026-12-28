@@ -641,6 +641,155 @@ fn add_delete_restore() {
     assert_eq!(w.st("ADD-001"), "built");
 }
 
+/// What an edit can change.
+fn editable(w: &World, fid: &str) -> (String, String, String, String, Vec<String>) {
+    let f = w.r.lock().f(fid).clone();
+    (f.title, f.line, f.slug, f.tier, f.depends_on)
+}
+
+#[test]
+fn edited_words_priority_and_waits_are_used() {
+    let mut w = World::new();
+    w.quiet();
+    let edit = json!({"title": "New *name*", "text": "First\nsecond", "tier": "Should have",
+        "depends_on": ["MV2-010", "nope", "MV2-010"]});
+    assert_eq!(w.on("edit", "MV2-003", edit), None);
+    let line = "**MV2-003 New name** First second";
+    let want = (
+        "New name".to_string(),
+        line.to_string(),
+        "mv2-003-new-name".to_string(),
+        "Should have".to_string(),
+        vec!["MV2-010".to_string()],
+    );
+    assert_eq!(editable(&w, "MV2-003"), want);
+    let view = w.r.view();
+    let shown = view["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "MV2-003")
+        .unwrap();
+    assert_eq!(shown["depends_on"], json!(["MV2-010"]));
+    assert_eq!(shown["waits"], json!(["MV2-010"]));
+
+    w.again(true);
+    assert_eq!(editable(&w, "MV2-003"), want, "after a restart");
+    w.again(false);
+
+    says(w.on("start", "MV2-003", json!({})), "waits for MV2-010");
+    assert_eq!(w.on("edit", "MV2-003", json!({"depends_on": []})), None);
+    assert_eq!(w.on("start", "MV2-003", json!({})), None);
+    w.to("MV2-003", "built");
+    let branch = w.r.lock().f("MV2-003").env.clone().unwrap().branch;
+    assert_eq!(branch, "feat/mv2-003-new-name");
+    assert!(
+        w.calls()
+            .iter()
+            .any(|x| x["name"] == "brainstorm" && x["line"] == line)
+    );
+}
+
+#[test]
+fn a_refused_edit_saves_nothing() {
+    let mut w = World::new();
+    w.quiet();
+    // MV2-001 waits for MV2-002 already
+    assert_eq!(
+        w.on("edit", "MV2-003", json!({"depends_on": ["MV2-001"]})),
+        None
+    );
+    let circle = "wait for each other";
+    for (fid, bad, why) in [
+        ("MV2-002", json!({"depends_on": ["MV2-001"]}), circle),
+        ("MV2-002", json!({"depends_on": ["MV2-003"]}), circle),
+        ("MV2-002", json!({"depends_on": ["MV2-002"]}), circle),
+        (
+            "MV2-002",
+            json!({"title": " ** "}),
+            "Give the task a title.",
+        ),
+        (
+            "MV2-002",
+            json!({"tier": "Whenever"}),
+            "priority does not exist",
+        ),
+    ] {
+        let before = editable(&w, fid);
+        let edit = midas::util::merged(
+            json!({"title": "Other", "text": "Other", "tier": "Could have"}),
+            bad.clone(),
+        );
+        says(w.on("edit", fid, edit), why);
+        assert_eq!(editable(&w, fid), before, "{bad}");
+    }
+}
+
+#[test]
+fn a_circle_made_by_agents_does_not_block_edits() {
+    let mut w = World::new();
+    w.quiet();
+    w.edit(|f| f.depends_on = vec!["MV2-001".into()]);
+    w.ok("edit", json!({"tier": "Could have"}));
+    w.ok("edit", json!({"depends_on": ["MV2-001", "MV2-003"]}));
+    w.ok("edit", json!({"depends_on": []}));
+    assert!(w.f().depends_on.is_empty());
+}
+
+#[test]
+fn words_are_fixed_once_agents_have_read_them() {
+    let mut w = World::new();
+    w.held("planner");
+    let before = editable(&w, F);
+    says(
+        w.act("edit", json!({"title": "Other", "tier": "Could have"})),
+        "Agents have read",
+    );
+    assert_eq!(editable(&w, F), before);
+    let f = w.f();
+    w.ok(
+        "edit",
+        json!({"title": format!("  {} ", f.title), "text": midas::panel::words(&f).replace(' ', "  "),
+            "tier": "Could have", "depends_on": ["MV2-010"]}),
+    );
+    let after = editable(&w, F);
+    assert_eq!(
+        (&after.0, &after.1, &after.2),
+        (&before.0, &before.1, &before.2)
+    );
+    assert_eq!(after.3, "Could have");
+    assert_eq!(after.4, ["MV2-010"]);
+}
+
+#[test]
+fn words_are_fixed_while_building_starts() {
+    let mut w = World::new();
+    w.quiet();
+    w.end(); // nothing picks it up
+    w.edit(|f| f.status = "building".into());
+    says(w.act("edit", json!({"text": "Other"})), "Agents have read");
+}
+
+#[test]
+fn a_finished_task_cannot_be_edited() {
+    let mut w = World::new();
+    w.quiet();
+    for status in ["approved", "merged", "already_done", "deleted"] {
+        w.edit(|f| f.status = status.into());
+        says(w.act("edit", json!({"tier": "Could have"})), "is finished");
+    }
+}
+
+#[test]
+fn a_priority_no_longer_in_the_settings_can_be_kept() {
+    let mut w = World::new();
+    w.quiet();
+    let old = w.f().tier;
+    w.ctx.set(|c| c.tiers.retain(|t| *t != old));
+    w.ok("edit", json!({"title": "Other", "tier": old}));
+    assert_eq!((w.f().title, w.f().tier), ("Other".to_string(), old));
+}
+
 #[test]
 fn delete_and_hold_while_running() {
     let mut w = World::new();
