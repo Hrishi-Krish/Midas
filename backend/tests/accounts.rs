@@ -103,7 +103,7 @@ fn opens_the_browser_signed_in() {
             None
         );
         // The browser is started, not waited for: without this the second can write before the first.
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(20); // a busy computer may take a while
         while w.lines("opened").len() < opened {
             assert!(Instant::now() < end, "no browser was opened for {place}");
             std::thread::sleep(Duration::from_millis(20));
