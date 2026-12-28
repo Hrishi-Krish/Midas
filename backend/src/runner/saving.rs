@@ -14,6 +14,11 @@ use crate::saving::{self, Status};
 use crate::state::{Draft, Feature, Texts};
 use crate::util::{field, head, now, number, strings, tail, truthy};
 
+/// Why a draft failed when the AI's answer held no usable message.
+const UNREADABLE: &str = "The AI answered, but not in a form Midas can use. Press Draft with AI to try again, or write the message yourself.";
+/// Why a draft failed when no answer came, or a blank one.
+const NO_ANSWER: &str = "The AI ended without an answer. Press Draft with AI to try again, or write the message yourself.";
+
 /// A message to start from when nobody drafts one.
 fn plain(f: &Feature, repo: &str, st: &Status) -> String {
     f.git
@@ -344,7 +349,7 @@ impl Runner {
             if !d.text.is_empty() {
                 (d.state, d.error) = ("done".into(), String::new());
             } else if d.error.is_empty() {
-                d.error = "No draft came. Try again, or write it yourself.".into();
+                d.error = NO_ANSWER.into();
             }
             let f = c.fm(&fid);
             f.spent += d.cost;
@@ -415,11 +420,11 @@ impl Runner {
                 out.cost = number(d, "total_cost_usd");
                 if failed {
                     out.error = head(&text, 200).into();
-                } else {
+                } else if !text.trim().is_empty() {
                     out.text = saving::drafts(&text, &self.ctx.project.keys());
                     out.text.retain(|r, _| repos.iter().any(|x| x.0 == *r));
                     out.error = if out.text.is_empty() {
-                        "The draft could not be read.".into()
+                        UNREADABLE.into()
                     } else {
                         String::new()
                     };

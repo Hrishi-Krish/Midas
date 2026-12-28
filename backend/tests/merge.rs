@@ -833,6 +833,40 @@ fn drafts() {
 }
 
 #[test]
+fn a_failed_draft_says_what_to_do() {
+    let w = World::new();
+    let unreadable = "The AI answered, but not in a form Midas can use. Press Draft with AI to try again, or write the message yourself.";
+    let no_answer = "The AI ended without an answer. Press Draft with AI to try again, or write the message yourself.";
+    let files = w.files();
+    let result = |text: &str, cost: f64| {
+        let answer =
+            json!({"type": "result", "is_error": false, "total_cost_usd": cost, "result": text});
+        format!("printf '%s\\n' '{answer}'\n")
+    };
+    for (prints, error, spent) in [
+        (result("Sorry, I cannot do that.", 0.25), unreadable, 0.25),
+        (result(" ", 0.5), no_answer, 0.75),
+        (String::new(), no_answer, 0.75),
+    ] {
+        script(
+            &w.d.join("claude"),
+            &format!("#!/bin/sh\nread -r x\n{prints}"),
+        );
+        assert_eq!(w.act("draft", json!({"repos": {BACKEND: ["a.txt"]}})), None);
+        until(&w.r, "the draft", 10, || {
+            w.f().git.draft.is_some_and(|d| d.state != "working")
+        });
+        let f = w.f();
+        let d = f.git.draft.unwrap();
+        assert_eq!(
+            (d.state.as_str(), d.error.as_str(), json!(d.text), f.spent),
+            ("failed", error, json!({}), spent)
+        );
+        assert_eq!(w.files(), files);
+    }
+}
+
+#[test]
 fn web_address() {
     let w = World::new();
     for (remote, web) in [
