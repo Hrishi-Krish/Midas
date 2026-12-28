@@ -21,7 +21,7 @@ use crate::util::{
     whole,
 };
 
-const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
+pub(super) const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
 
 enum Outcome {
     Ok,
@@ -68,6 +68,11 @@ impl Job<'_> {
             decided: true,
         }
     }
+}
+
+/// Whether Claude ended because the usage is used up.
+pub(super) fn limit_said(text: &str) -> bool {
+    re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached").is_match(text)
 }
 
 fn new_id() -> String {
@@ -419,9 +424,7 @@ impl Runner {
                     Outcome::Budget
                 } else if !truthy(d.get("is_error")) {
                     Outcome::Ok
-                } else if re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached")
-                    .is_match(&said)
-                {
+                } else if limit_said(&said) {
                     if c.s.limit.until() < now() {
                         c.s.limit.until = Some(now() + 1800.0);
                     }

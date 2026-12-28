@@ -624,7 +624,7 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
                 "checks" => (&["fix"], &["checks", "fix"]),
                 "test" => (&["test", "retest"], &["test"]),
                 "setup" => (&[], &["setup"]),
-                _ => (&["review"], &["review", "land"]),
+                _ => (&["review", "settle"], &["review", "land"]),
             };
             let mine: Vec<&&Row> = runs.iter().filter(|x| kinds.contains(&x.step.as_str())).collect();
             let time: f64 = f.trail.iter().filter(|t| own.contains(&t.step.as_str())).map(|t| t.end.unwrap_or_else(now) - t.at - t.held.unwrap_or(0.0)).sum();

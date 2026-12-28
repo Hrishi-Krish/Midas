@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 
 use common::{ctx, git, script};
 use midas::envs;
-use midas::saving::{self, Landed};
+use midas::saving::{self, Landed, Pulled};
 use midas::state::Env;
 
 const APP: &str = "app";
@@ -192,7 +192,9 @@ fn a_repo_the_task_did_not_change_gets_no_merge_commit() {
     let theirs = w.colleague("theirs.txt");
     let sha = at(&w.task, "HEAD");
 
-    let pulled = saving::pull(&mut w.env, APP, &sha).unwrap().unwrap();
+    let Pulled::Merged(pulled) = saving::pull(&mut w.env, APP, &sha).unwrap() else {
+        panic!("nothing was merged");
+    };
 
     assert_eq!(pulled, theirs, "moved forward without a commit");
     assert_eq!(w.merged(&pulled), theirs);

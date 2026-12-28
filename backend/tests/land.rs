@@ -355,7 +355,41 @@ fn files_changed_during_the_review_are_not_committed() {
 }
 
 #[test]
-fn a_conflict_with_the_latest_branch_sends_nothing() {
+fn a_conflict_is_settled_reviewed_again_and_merged() {
+    let mut w = World::new();
+    w.colleague("a.txt", "theirs\n");
+    let files = json!({"a.txt": "2 and theirs\n"}).to_string();
+    fs::write(w.d.join("settle-1"), files).unwrap();
+    w.start();
+    w.on();
+    w.merged();
+    assert_eq!(w.counts(), (1, 1));
+    let bare = w.bare(BACKEND);
+    assert_eq!(git(&bare, &["show", "development:a.txt"]), "2 and theirs\n");
+    assert_eq!(w.reviewers(), ["reviewer-1", "reviewer-2"]);
+    assert_eq!(w.land().settled[BACKEND], "a.txt");
+}
+
+#[test]
+fn a_task_paused_while_a_conflict_is_settled_goes_on_later() {
+    let mut w = World::new();
+    w.colleague("a.txt", "theirs\n");
+    let files = json!({"a.txt": "2 and theirs\n"}).to_string();
+    fs::write(w.d.join("settle-2"), files).unwrap();
+    w.flag("settle-slow");
+    w.start();
+    w.on();
+    until(&w.r, "the agent", 30, || w.d.join("settles.log").exists());
+    assert_eq!(w.act(json!({"action": "hold"})), None);
+    until(&w.r, "the pause", 30, || w.f().status == "paused");
+    assert!(!w.d.join("ws.merge").exists());
+    assert_eq!(w.act(json!({"action": "queue"})), None);
+    w.merged();
+    assert_eq!(w.counts(), (1, 1));
+}
+
+#[test]
+fn a_conflict_nobody_can_settle_sends_nothing() {
     let mut w = World::new();
     w.colleague("a.txt", "theirs\n");
     w.start();

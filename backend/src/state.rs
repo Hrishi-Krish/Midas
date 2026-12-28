@@ -250,6 +250,8 @@ pub struct Land {
     pub n: usize,
     /// Repo to the tree that was reviewed. It moves along with a merge from the target branch.
     pub print: Texts,
+    /// Repo to the files in which an agent settled a conflict with the target branch.
+    pub settled: Texts,
     /// None until the reviewer has answered.
     pub review: Option<Review>,
     /// The target branch came in, and the checks have not passed since.
@@ -425,6 +427,20 @@ pub struct Git {
     pub draft: Option<Draft>,
     pub sum: Option<Tally>,
     pub at: Option<f64>,
+    /// What a push is doing beyond pushing, such as settling a conflict.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doing: String,
+    /// A merge that is not checked yet, and where the branch goes back to if the program ends now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<Move>,
+}
+
+/// A task's branch in `repo` that goes from one commit to another.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Move {
+    pub repo: String,
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -642,7 +658,7 @@ pub fn stage_step(text: &str) -> &'static str {
         (re!(r"^reviewing the changes"), "review"),
         (
             re!(
-                r"^(getting ready to review|committing the changes|bringing in the latest|pushing its branch|merging into|updating your own|running the project's commands|restarting your services)"
+                r"^(getting ready to review|committing the changes|bringing in the latest|settling the conflict|pushing its branch|merging into|updating your own|running the project's commands|restarting your services)"
             ),
             "land",
         ),
@@ -819,6 +835,7 @@ mod tests {
             ("reviewing the changes (Opus)", "review"),
             ("committing the changes", "land"),
             ("bringing in the latest dev", "land"),
+            ("settling the conflict with the latest dev (Opus)", "land"),
             (
                 "running lint, tests and builds again, with the latest dev (no AI)",
                 "checks",
