@@ -254,11 +254,21 @@ impl Core {
                 if !f.here() {
                     return no("This task's folder is not here, so it cannot be merged from here.");
                 }
-                if f.git.busy {
-                    return no("It is being pushed. Wait a moment.");
-                }
                 if let Some(why) = blocked(f) {
                     return Some(why);
+                }
+                let (busy, advice) = (f.git.busy, field(d, "text").trim().to_string());
+                if !advice.is_empty() {
+                    self.fm(fid).git.advice = advice;
+                }
+                if busy {
+                    // it begins when the push is done
+                    let land = self.fm(fid).land.get_or_insert_with(Land::default);
+                    (land.on, land.stop) = (true, None);
+                    self.event(&format!(
+                        "{fid}: it will be reviewed and merged when the push is done"
+                    ));
+                    return None;
                 }
                 self.begin_land(fid);
             }

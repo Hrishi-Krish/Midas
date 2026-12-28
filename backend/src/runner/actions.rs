@@ -122,7 +122,14 @@ impl Runner {
                 return Ok(why);
             }
             ("undo", Some(f)) => return Ok(c.undo(f, &field(d, "repo"), &field(d, "sha"))),
-            ("push", Some(f)) => return Ok(self.push(c, f, &d["shas"])),
+            ("push", Some(f)) => {
+                let why = self.push(c, f, &d["shas"]);
+                if why.is_none() && !text.is_empty() {
+                    c.fm(f).git.advice = text;
+                }
+                return Ok(why);
+            }
+            ("push-stop", Some(f)) => return Ok(c.stop_push(f)),
             ("draft", Some(f)) => return Ok(self.draft(c, f, &d["repos"])),
             ("land", Some(f)) => {
                 if let Some(why) = c.set_land(f, d) {

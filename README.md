@@ -114,11 +114,14 @@ An example with two repositories in one folder:
 
 ## On the page
 
-**Dashboard**
-- The strip on top shows what needs you, how many tasks stand where, what was spent today, and your Claude usage. Click a figure to go there.
+The **sidebar** leads to every page and shows the crew and the task that is being built, with a button to pause. It can be narrowed to icons. On a phone it is a bar at the bottom.
+
+**Home**
+- The stage on top shows King Midas and his crew at work: who is busy, who rests, and the finished tasks as bars of gold. Click a figure to go there. Below it are the cards that wait for you, and beside them what comes next, today's spending, your Claude usage and the latest events.
+- The cards lie in a pile. *Later* puts one at the back; a swipe to the right takes the gold button, one to the left is *Later*.
 - *Set a limit* beside *Spent today* pauses building when today has cost that much. Agents that are working finish their turn first, so the day can end over it. Going on after that lifts the limit until midnight; the next day it applies again. It is per project and also in *Settings*. Questions you ask, commit drafts, skills written with Claude and conflicts settled for a push count towards the day but are not stopped, and the project's own AI calls during testing are not counted.
-- **Needs you** holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. While a task is being built it stands at the side. It takes the big place when something holds up work, when building is paused or off, and for 15 minutes after you pause a task.
-- The number on the tab is everything that needs you: gold when work is held up, teal when it can wait. Desktop alerts come only when work is held up and can be switched off there.
+- **Needs you**, the pile, holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. What holds up work comes first.
+- The number on the tab is everything that needs you: gold when work is held up. Desktop alerts come only when work is held up and can be switched off in *Settings*.
 - **The crew**: one small figure per agent. Open eyes and moving: working. Closed eyes: on standby. A raised "!": it needs you. Every agent takes messages; one that is resting reads yours at its next turn.
 - **Approving a brainstorm**: the summary says what will be built, the features and screens, and everything new or changed. *Approve* starts the plan. *Send back with my reply* returns it with your changes or question, and it comes to you again. No reply is never taken as a yes: after 30 minutes the task is set aside and other work goes on, until three summaries wait (`max_waiting_approvals`, add it to `config.json` to change it).
 - **Questions**: click an option or type a reply. After 30 minutes the recommendation is used, or the task is set aside if going ahead would be unsafe.
@@ -129,8 +132,9 @@ An example with two repositories in one folder:
 
 **A task's own page** (click any task) shows its steps with time, tokens and cost. Between steps you can add input and choose *Wait here for my OK*. You can skip the checks or the test, and do a finished step again. *Mark as done* is for steps you did yourself: unfinished steps before it are marked too, nothing starts by itself, and the agents go on from the next step when you continue the task. They are told what you did if you write it down. If nothing is left, the task is ready for your review, and its results say *done by you*. *Undo* takes it back until something has run since. Pause a running task first. Its documents, changed files, agents and history are there too.
 
-**Tasks**, as a board (the default) or a list
-- The coloured **priority tags** filter both views; pick one or several. Moving a task while filtered places it next to the tasks you can see.
+**Tasks**, as a board (the default), a list, or a map of what waits for what
+- A column of the board can be folded away.
+- The **priority tags** filter every view; pick one or several. Moving a task while filtered places it next to the tasks you can see.
 - **Backlog** runs in its own order when the queue is empty. Untick *Carry on with the backlog* to build only what you queue.
 - **Queue** holds your picks. They are built first, in the order shown. Tick tasks in the list and press *Add to queue*, or drag cards on the board.
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
@@ -156,7 +160,7 @@ When the latest dev and a task changed the same places, a push and *Review and m
 2. Midas commits the merge and runs the project's checks, unless you skipped them for this task. If something fails, or marks of the conflict are left, the agent hears it and tries again, three times in all.
 3. If it still does not work, or only you can decide between the two sides, the task's branch goes back to where it was, nothing is pushed, and the card says why.
 
-A push does this also while building is paused, as you asked for it. The merge commit names the files that were settled, and the history says how. A conflict in a file that agents may not edit, such as `CLAUDE.md` or `.gitignore`, is left for you.
+A push does this also while building is paused, as you asked for it. The task's page shows what the agent is doing and for how long, and *Stop the push* ends it. After a failure you can tell the agent how to settle it when you try again. If you ask for *Review and merge for me* during a push, it starts when the push is done. The merge commit names the files that were settled, and the history says how. A conflict in a file that agents may not edit, such as `CLAUDE.md` or `.gitignore`, is left for you.
 
 ### Review and merge for me
 
@@ -195,24 +199,29 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
 - *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
+- *Test accounts* lists the project's accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
 **Skills** lists the skills and plugins of this project (`.claude/skills`) and your personal ones (`~/.claude/skills`), and says what is wrong with them.
-- Click one to edit its files, add or delete files, check it, copy it to the other place, or delete it. Text you did not save stays while the page is open. A file that changed on disk meanwhile is not overwritten.
+- Click one to read it beside the list. *Open and edit* lets you edit its files, add or delete files, check it, copy it to the other place, or delete it. Text you did not save stays while the page is open. A file that changed on disk meanwhile is not overwritten.
 - **New**: *Start from a template* makes a small one to fill in, free. *Write it with Claude* writes it from your description; *Change with Claude* does the same for one you have. Claude works on a copy, can only read and write files, and runs nothing. You see every change, can ask for more, and press *Apply* or *Discard*. Nothing is used before you apply it. Each request costs at most `skill_budget_usd` ($3, Opus; add it to `config.json` to change it).
 - The project's skills and plugins reach Midas's agents from their next turn on, except MCP servers in plugins, which the agents do not start. Personal ones are for your own Claude Code sessions.
 - Hooks, scripts and servers in them run programs on your computer. Read them before you apply a draft.
 - They are files in your own checkout, and Midas never commits `.claude/`: commit them yourself to share them.
 - Plugins installed from a marketplace are not listed, because an update would overwrite your changes. Of anything you delete or replace, a copy is kept in `removed-skills/` in Midas's folder for the project.
 
-**Appearance**, at the bottom of the sidebar (or ⌘, on macOS, Ctrl+, elsewhere), has five themes, each light and dark: Midas, Graphite, Verdigris, Aubergine and High contrast. It follows the system's light or dark setting unless you pick one, and has a compact spacing. The choice is kept in the window, not in the project.
+**History** lists what happened, newest first.
 
-**Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
+**Settings** (⌘, on macOS, Ctrl+, elsewhere)
+- *Appearance* has seven themes, each light and dark: Midas, Lapis, Graphite, Verdigris, Aubergine, Garnet and High contrast. It follows the system's light or dark setting unless you pick one. *Calm* stops the movement, which is also off when your system asks for less motion. There is a compact spacing. The choice is kept in the window, not in the project.
+- The daily spending limit, desktop alerts, auto mode and the list of keys are there too.
+
+**Keys**: ⌘K or Ctrl+K finds a task, page or command. `?` lists the others, such as `J` and `K` for the next and previous card, `A` for its gold button, `L` for *Later*, `N` for a new task and `P` to pause. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
 
 ### Auto mode
 
-*Settings*, above *Appearance* in the side bar, holds what Midas may do while you are away. Auto mode is off until you turn it on.
+*Settings* holds what Midas may do while you are away. Auto mode is off until you turn it on.
 
 - **Decisions:** the brainstorm needs no OK, and a question gets the answer the agent recommends. A question that is unsafe to guess sets its task aside for you, and waits you set yourself on a task stay.
 - **When the queue is empty** it takes the backlog, then makes one task of the new findings under *Worth improving* on the Usage page, then has an agent think of up to five new tasks. Each has its own switch.

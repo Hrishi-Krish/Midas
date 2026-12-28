@@ -71,9 +71,17 @@ Before every push the user asks for, whatever the branch, pull first: fetch, and
 
 These are in `dev` and hold for all work, whatever the branch is about. If your branch does not have one yet, build so that it fits once `dev` is merged in, and do not bring back what it replaced. Newest first. Keep each entry to what another branch has to do differently, and remove it when it no longer matters.
 
+- **The page was redesigned** (December 2026, `ui/index.html`). It replaces the earlier sidebar with toolbar and its dashboard. If your branch changed the old page, build the feature again in the new one; do not bring back old markup or styles.
+  - The tabs are `dash` (*Home*), `tasks`, `usage`, `services`, `skills`, `events` (*History*) and `settings`. *Help* is gone: test accounts are on *Services*, the keys in *Settings*.
+  - What waits for the user is one entry in `NEED`: it returns the label, heading, body and buttons of a card. A new kind also needs `NAMEOF`, and `RANK` if it does not hold up work.
+  - Take colours from the variables, by their role: `--key` and `--keyfill` for what can be pressed or chosen, `--gold` only for what is the user's turn, `--live` and `--livefill` for what runs. Never fixed ones. There are seven themes (`data-theme`), each light and dark; text needs a contrast of 4.5.
+  - King Midas and the crew are drawn by `fig(role, mood)`; a new agent needs a face in `FACE`. Movement has to stop with `data-motion="calm"` and `prefers-reduced-motion`; ask `still()`.
+  - A command people look for goes in the palette (⌘K), a key in the list in *Settings*.
+  - Nothing may overflow from 375 px wide up to fullscreen on a large display, also in the smallest Mac window (980 by 620).
 - **Merge conflicts with the target branch are settled by an agent** (December 2026, `conflict.rs`, `runner/settle.rs`).
   - `saving::pull` returns `Pulled`. Hand a `Pulled::Conflict` to `Runner::settle` instead of reporting it as an error; it runs the checks and puts everything back if it fails.
-  - A push can therefore take many minutes. `f.git.busy` stays set for all of it, and `f.git.doing` says what is going on.
+  - A push can therefore take many minutes. `f.git.busy` stays set for all of it. `f.git.since`, `doing` and `last` say what is going on; the task's page shows them and has *Stop the push* (`push-stop`).
+  - *Review and merge for me* may be asked for during a push: `land.on` is then set without `going`, and `land_after_push` starts it.
 - **Auto mode and a Settings page** (December 2026, `runner/alone.rs`, `State::auto_mode`, `settings()` in the page).
   - The Settings page is there: a setting that people change goes on it as another `.opt` row, not in a window of its own.
   - While `auto_mode.decides()` is true nobody is there. A new step that waits for the user has to go on by itself then, or set the task aside; it must not hold up the loop.
@@ -85,9 +93,6 @@ These are in `dev` and hold for all work, whatever the branch is about. If your 
   - The Dock badge comes from the page's title, `(3) Midas`. Keep that form.
   - `<html data-shell="mac">` means the page is in the app. The top of the sidebar is then kept free for the window's buttons (not in fullscreen, `data-full`), and `data-tauri-drag-region` marks where the window can be dragged. Keep both.
   - A change in `desktop/` is finished when `cargo fmt --check`, `cargo clippy --all-targets --all-features --locked -- -D warnings` and `cargo test --locked` pass there. The Rust rules below hold there too.
-- **The page has a new layout and five themes** (December 2026). There is a sidebar (`.side`), a toolbar (`.top`) and one part that scrolls (`main`); the old header with tabs is gone.
-  - Take colours from the variables (`--gold` is the accent of the theme, not always gold), never fixed ones, and check every theme in light and dark.
-  - Nothing may overflow from 375 px wide up to fullscreen on a large display.
 
 ## Rust (everything in `backend/`)
 
