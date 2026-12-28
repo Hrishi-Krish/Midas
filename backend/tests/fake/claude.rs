@@ -146,7 +146,9 @@ fn main() {
         .collect();
     note(
         sc.join("calls.log"),
-        json!({"f": task, "name": name, "n": st["n"], "resume": has("--resume"), "model": after("--model"), "msg": tail}),
+        json!({"f": task, "name": name, "n": st["n"], "resume": has("--resume"), "model": after("--model"), "msg": tail,
+            // the task's own words, which come early in a long message
+            "line": msg.lines().find(|l| l.starts_with("**MV2-"))}),
     );
     fs::write(&mem, st.to_string()).unwrap();
 

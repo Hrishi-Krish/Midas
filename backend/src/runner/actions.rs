@@ -167,6 +167,7 @@ impl Runner {
                 return Ok(Some(why.join(" ")).filter(|x| !x.is_empty()));
             }
             ("add", _) => return Ok(c.add(d)),
+            ("edit", Some(f)) => return Ok(c.edit(f, d)),
             // skipping one that is being merged turns that off
             ("skip", Some(f)) if c.f(f).landing() => c.halt(f, "skip"),
             ("skip", Some(f)) => match c.f(f).status.as_str() {

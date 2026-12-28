@@ -484,7 +484,7 @@ impl Runner {
                     "stops": f.stops, "skips": f.skips, "git": {"busy": f.git.busy, "doing": f.git.doing, "since": f.git.since, "last": f.git.last, "clash": f.git.clash, "sum": f.git.sum, "failed": !f.git.error.is_empty()}, "text": panel::words(f), "stopping": f.skip.is_some(),
                     "gate": f.gate.as_ref().map(|g| &g.step), "tokens": found.totals.get(&f.id).map_or(0, |t| t.tokens), "runnable": f.env.is_some() && services::runnable(ctx, f),
                     "land": f.land.as_ref().map(|l| json!({"on": l.on, "going": l.going, "step": l.step, "stop": l.stop})),
-                    "branch": f.env.as_ref().map(|e| &e.branch), "ws": f.env.as_ref().map(|e| &e.ws), "waits": if f.status == "ready" { c.unmet(f) } else { vec![] }, "cost": util::round(f.cost(), 2)})
+                    "branch": f.env.as_ref().map(|e| &e.branch), "ws": f.env.as_ref().map(|e| &e.ws), "waits": if f.status == "ready" { c.unmet(f) } else { vec![] }, "depends_on": f.depends_on, "cost": util::round(f.cost(), 2)})
             })
             .collect();
         let cur =
