@@ -1,9 +1,19 @@
 //! Choosing what is built next, and the board's moves on a task. A move returns the reason if it is not possible.
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use super::{Core, MARKS, STOPS, belongs, end_all, records};
-use crate::state::{Feature, From};
+use crate::panel;
+use crate::state::{Feature, From, slugify};
 use crate::util::{field, now, strings, truthy};
+
+/// The user takes over: the task is no longer merged by itself.
+fn by_hand_now(f: &mut Feature) {
+    if let Some(land) = f.land.as_mut() {
+        (land.on, land.going, land.stop) = (false, false, None);
+    }
+}
 
 /// None: done. Otherwise why it cannot be done, for the user.
 pub type Refused = Option<String>;
@@ -14,6 +24,14 @@ pub type Refused = Option<String>;
 )]
 fn no(why: impl Into<String>) -> Refused {
     Some(why.into())
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+/// A title as it is kept: one line, without the stars that mark it in the list of requirements.
+pub(super) fn title_of(text: &str) -> String {
+    crate::util::head(&one_line(&text.replace('*', "")), 140).to_string()
 }
 
 impl Core {
@@ -33,7 +51,9 @@ impl Core {
             .filter(|d| !self.landed(d))
             .cloned()
             .collect();
-        if self.ctx.cfg().local_commits
+        // a task to be merged by itself must not take another's unmerged work along
+        if !f.landing()
+            && self.ctx.cfg().local_commits
             && open.len() == 1
             && self.s.features[&open[0]].is(&["built", "approved"])
         {
@@ -42,15 +62,38 @@ impl Core {
         open
     }
 
+    /// Whether following the waits from these tasks arrives at `fid`.
+    fn leads_to(&self, from: &[&String], fid: &str) -> bool {
+        let mut next = from.to_vec();
+        let mut seen = HashSet::new();
+        while let Some(id) = next.pop() {
+            if id == fid {
+                return true;
+            }
+            // circles that are there already must not go round for ever
+            if seen.insert(id)
+                && let Some(f) = self.s.features.get(id)
+            {
+                next.extend(&f.depends_on);
+            }
+        }
+        false
+    }
+
     /// What was started comes first, then the user's queue, then (if allowed) the backlog in its own order.
     pub(super) fn next_feature(&self, backlog: bool) -> Option<String> {
         if let Some(f) = self.ordered().find(|f| f.status == "building") {
+            return Some(f.id.clone());
+        }
+        if let Some(f) = self.ordered().find(|f| f.status == "merged" && f.landing()) {
             return Some(f.id.clone());
         }
         let full = self.full(); // don't pile up summaries nobody has read
         let read = |f: &&Feature| {
             !full
                 || f.now
+                || self.s.auto_mode.decides()
+                || f.landing()
                 || !f.stops.iter().any(|x| x == "brainstorm")
                 || f.passed.iter().any(|x| x == "0-brainstorm")
                 || f.gate.is_some()
@@ -99,14 +142,28 @@ impl Core {
     }
 
     pub(super) fn halted(&mut self, fid: &str) {
+        // skipping a landing turns it off
+        if self.f(fid).landing() && !matches!(self.f(fid).skip.as_deref(), Some("hold" | "delete"))
+        {
+            let f = self.fm(fid);
+            f.skip = None;
+            if let Some(land) = f.land.as_mut() {
+                land.on = false;
+            }
+            return self.end_land(fid);
+        }
         let f = self.fm(fid);
+        let merged = f.status == "merged";
         let (status, text) = match f.skip.take().as_deref() {
+            // its delete was undone while the work after the merge was stopping
+            Some("hold") if merged => ("merged", "restored by you. It goes on after its merge"),
             Some("hold") => ("paused", "paused by you. It continues from the same point"),
             Some("delete") => ("deleted", "deleted by you"),
             _ => ("skipped", "skipped"),
         };
-        (f.queued, f.status, f.was) = (false, status.into(), Some("paused".into()));
-        f.was_queued = false; // a stopped task comes back on hold
+        let was = if merged { "merged" } else { "paused" };
+        (f.queued, f.status, f.was) = (false, status.into(), Some(was.into()));
+        f.was_queued = false; // a stopped task comes back on hold, or merged
         self.event(&format!("{fid}: {text}"));
     }
 
@@ -226,7 +283,12 @@ impl Core {
                 }
                 _ => return no(format!("{fid} is not running or waiting to run.")),
             },
-            "delete" if st == "building" => self.halt(fid, "delete"),
+            "delete"
+                if st == "building"
+                    || self.f(fid).landing() && self.current.as_deref() == Some(fid) =>
+            {
+                self.halt(fid, "delete");
+            }
             "delete" if st != "deleted" => {
                 let f = self.fm(fid);
                 f.was_queued = std::mem::take(&mut f.queued);
@@ -242,6 +304,7 @@ impl Core {
                 }
                 let f = self.fm(fid);
                 (f.before, f.status) = (Some(st), "approved".into());
+                by_hand_now(f);
                 self.event(&format!("{fid}: approved by you"));
             }
             "merged" => {
@@ -258,6 +321,7 @@ impl Core {
                 let f = self.fm(fid);
                 f.status = "merged".into();
                 f.git.error.clear();
+                by_hand_now(f);
                 self.event(&format!("{fid}: marked by you as merged to development"));
                 if let Some(env) = self
                     .f(fid)
@@ -274,6 +338,9 @@ impl Core {
                 return no(format!("{fid} has moved on since, so nothing was undone."));
             }
             "reopen" if ["approved", "merged"].contains(&st.as_str()) => {
+                if self.f(fid).landing() {
+                    return no(format!("{fid} is being merged. Wait a moment."));
+                }
                 let f = self.fm(fid);
                 if f.git.busy {
                     return no(format!("{fid} is being pushed. Wait a moment."));
@@ -331,20 +398,21 @@ impl Core {
     }
 
     pub(super) fn add(&mut self, d: &Value) -> Refused {
-        let line = |k: &str| {
-            field(d, k)
-                .replace('*', if k == "title" { "" } else { "*" })
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let (title, text) = (
-            crate::util::head(&line("title"), 140).to_string(),
-            line("text"),
-        );
+        let title = title_of(&field(d, "title"));
         if title.is_empty() {
             return no("Give the task a title.");
         }
+        let fid = self.create(&title, &field(d, "text"), &field(d, "tier"));
+        self.event(&format!("{fid}: added by you: {title}"));
+        let to = Some(field(d, "to"))
+            .filter(|t| ["start", "queue", "backlog"].contains(&t.as_str()))
+            .unwrap_or_else(|| "queue".into());
+        self.organise(&to, &fid, &Value::Null)
+    }
+
+    /// A new task at the end of the backlog. An unknown tier becomes the first one.
+    pub(super) fn create(&mut self, title: &str, text: &str, tier: &str) -> String {
+        let text = one_line(text);
         let n = 1 + self
             .s
             .features
@@ -355,9 +423,11 @@ impl Core {
         let (tier, stops) = {
             let cfg = self.ctx.cfg();
             (
-                Some(field(d, "tier"))
-                    .filter(|t| cfg.tiers.contains(t))
-                    .unwrap_or_else(|| cfg.tiers[0].clone()),
+                cfg.tiers
+                    .iter()
+                    .find(|t| *t == tier)
+                    .unwrap_or(&cfg.tiers[0])
+                    .clone(),
                 cfg.stops.clone(),
             )
         };
@@ -366,18 +436,85 @@ impl Core {
             fid.clone(),
             Feature::new(
                 &fid,
-                &title,
+                title,
                 &tier,
                 &format!("**{fid} {title}** {text}"),
                 &stops,
             ),
         );
         self.s.order.push(fid.clone());
-        self.event(&format!("{fid}: added by you: {title}"));
-        let to = Some(field(d, "to"))
-            .filter(|t| ["start", "queue", "backlog"].contains(&t.as_str()))
-            .unwrap_or_else(|| "queue".into());
-        self.organise(&to, &fid, &Value::Null)
+        fid
+    }
+
+    /// Change a task's words, priority or waits: all of it, or nothing. What `d` leaves out stays.
+    pub(super) fn edit(&mut self, fid: &str, d: &Value) -> Refused {
+        let f = self.f(fid);
+        if f.is(&["approved", "merged", "already_done", "deleted"]) {
+            return no(format!("{fid} is finished, so it cannot be edited."));
+        }
+
+        // cleaned on both sides, so that saving what is there changes nothing
+        let (old_title, old_text) = (title_of(&f.title), one_line(&panel::words(f)));
+        let title = d
+            .get("title")
+            .map_or_else(|| old_title.clone(), |_| title_of(&field(d, "title")));
+        let text = d
+            .get("text")
+            .map_or_else(|| old_text.clone(), |_| one_line(&field(d, "text")));
+        if title.is_empty() {
+            return no("Give the task a title.");
+        }
+        let reworded = title != old_title || text != old_text;
+        if reworded && (f.env.is_some() || f.work.is_some() || f.status == "building") {
+            return no(
+                "Agents have read the title and text already, so those are fixed. Nothing was saved. To change what is built, use Request a change or add input before a step.",
+            );
+        }
+
+        let tier = d
+            .get("tier")
+            .map(|_| field(d, "tier"))
+            .filter(|t| *t != f.tier);
+        if tier
+            .as_ref()
+            .is_some_and(|t| !self.ctx.cfg().tiers.contains(t))
+        {
+            return no("That priority does not exist.");
+        }
+
+        let waits = d.get("depends_on").filter(|x| x.is_array()).map(|_| {
+            let mut seen = HashSet::new();
+            let mut ids = strings(d, "depends_on");
+            ids.retain(|i| self.s.features.contains_key(i) && seen.insert(i.clone()));
+            ids
+        });
+        let old: HashSet<&String> = f.depends_on.iter().collect();
+        let waits = waits.filter(|w| w.iter().collect::<HashSet<_>>() != old);
+        // only a new wait can close a circle, so removing one always works
+        if let Some(w) = &waits {
+            let added: Vec<&String> = w.iter().filter(|i| !old.contains(i)).collect();
+            if self.leads_to(&added, fid) {
+                return no("These tasks would wait for each other, so none of them could start.");
+            }
+        }
+
+        if !reworded && tier.is_none() && waits.is_none() {
+            return None;
+        }
+        let f = self.fm(fid);
+        if reworded {
+            f.line = format!("**{fid} {title}** {text}");
+            f.slug = slugify(fid, &title);
+            f.title = title;
+        }
+        if let Some(tier) = tier {
+            f.tier = tier;
+        }
+        if let Some(waits) = waits {
+            f.depends_on = waits;
+        }
+        self.event(&format!("{fid}: edited by you"));
+        None
     }
 
     // ---- the user's words on a task ----
@@ -418,7 +555,9 @@ impl Core {
             let keys: Vec<super::Key> = self
                 .live
                 .keys()
-                .filter(|k| k.0 == fid && !k.1.starts_with("tester"))
+                .filter(|k| {
+                    k.0 == fid && !k.1.starts_with("tester") && !k.1.starts_with("reviewer")
+                })
                 .cloned()
                 .collect();
             let sent = keys
@@ -481,6 +620,9 @@ impl Core {
             .retain(|k| !keys.iter().any(|x| Some(x.as_str()) == k.split('#').next()));
         f.marked.retain(|k, _| !keys.contains(k));
         f.gate = None;
+        if let Some(land) = f.land.as_mut() {
+            land.again();
+        }
         f.from = Some(From {
             step: step.into(),
             at: now(),
