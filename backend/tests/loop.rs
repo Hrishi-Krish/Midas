@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 
 use common::{Scripted, act, ctx, kinds, says, until};
 use midas::config::Ctx;
-use midas::runner::{IDLE, Runner};
-use midas::state::{Feature, Gate, Trail};
+use midas::runner::{Core, IDLE, Runner};
+use midas::state::{Feature, Gate, Question, Trail};
 use midas::util::now;
 use midas::workspace::Workspace;
 
@@ -210,6 +210,28 @@ impl World {
         });
         self.r.lock().s.questions[0].id.clone()
     }
+    /// As if `secs` went by with the computer awake.
+    fn later(&self, secs: f64) {
+        pass(&mut self.r.lock(), secs);
+    }
+    /// As if the computer slept for `secs`. The next look at the state notices it.
+    fn asleep(&self, secs: f64) {
+        let mut c = self.r.lock();
+        pass(&mut c, secs);
+        c.clocks.wall -= secs;
+    }
+    /// How long the first question still has, in seconds.
+    fn left(&self) -> f64 {
+        self.r.lock().s.questions[0].deadline - now()
+    }
+    /// How long the summary has waited, in seconds.
+    fn waited(&self) -> f64 {
+        now() - self.f().gate.unwrap().since
+    }
+    /// Why an agent's last turn went wrong.
+    fn error(&self, agent: &str) -> Option<String> {
+        self.f().agents[agent].error.clone()
+    }
     fn step(&self, id: &str) -> Value {
         self.r.task(F)["steps"]
             .as_array()
@@ -227,6 +249,20 @@ impl World {
     }
     fn marked(&self) -> Vec<String> {
         self.f().marked.keys().cloned().collect()
+    }
+}
+
+/// Everything a limit is measured from gets `secs` older.
+fn pass(c: &mut Core, secs: f64) {
+    for q in c.s.questions.iter_mut().filter(|q| q.state == "open") {
+        q.deadline -= secs;
+    }
+    let gates = c.s.features.values_mut().filter_map(|f| f.gate.as_mut());
+    for g in gates.filter(|g| g.answer.is_none()) {
+        g.since -= secs;
+    }
+    for at in c.heard.values_mut() {
+        *at -= secs;
     }
 }
 
@@ -1937,6 +1973,176 @@ fn pause_and_delete_work_while_stopped() {
     w.ok("restore", json!({}));
     w.ok("start", json!({}));
     w.to(F, "built");
+}
+
+/// About this many seconds: the tests themselves take a moment.
+#[track_caller]
+fn near(got: f64, expected: f64) {
+    assert!(
+        (got - expected).abs() < 10.0,
+        "{got} seconds, expected about {expected}"
+    );
+}
+
+/// A question that has waited ten minutes of thirty, then an hour of sleep.
+fn asked_then_slept(on_timeout: &str) -> (World, String) {
+    let mut w = World::new();
+    w.only(1);
+    w.ctx.set(|c| c.reply_minutes = 30.0);
+    fs::write(w.d.join("ask-brainstorm"), on_timeout).unwrap();
+    let id = w.question();
+    w.later(600.0);
+    w.asleep(3600.0);
+    (w, id)
+}
+
+#[test]
+fn sleep_does_not_use_up_the_time_for_a_question() {
+    let (mut w, id) = asked_then_slept("");
+    let view = w.r.view();
+    let need = &view["needs"][0];
+    assert_eq!(need["kind"], "question");
+    near(
+        need["since"].as_f64().unwrap() - view["now"].as_f64().unwrap(),
+        1200.0,
+    );
+    w.ok("answer", json!({"id": id, "text": "B"}));
+    w.to(F, "built");
+    assert!(w.told("brainstorm")[1].contains("The user says: B"));
+}
+
+#[test]
+fn a_question_still_times_out_after_the_time_awake() {
+    let (mut w, _) = asked_then_slept("");
+    near(w.left(), 1200.0);
+    w.later(1260.0);
+    w.go("the report", |w| w.report().contains("Went with: A"));
+}
+
+#[test]
+fn a_question_that_must_not_be_guessed_still_sets_the_task_aside() {
+    let (mut w, _) = asked_then_slept("skip");
+    near(w.left(), 1200.0);
+    w.later(1260.0);
+    w.to(F, "waiting");
+}
+
+#[test]
+fn sleep_does_not_use_up_the_time_for_an_ok() {
+    let mut w = World::new();
+    w.only(1);
+    w.ctx
+        .set(|c| (c.stops, c.reply_minutes) = (vec!["brainstorm".into()], 30.0));
+    w.go("the summary", World::gated);
+    w.later(600.0);
+    w.asleep(3600.0);
+    ms(500);
+    assert_eq!(w.st(F), "building", "it still waits for the OK");
+    near(w.waited(), 600.0);
+    w.later(1260.0);
+    w.to(F, "waiting");
+}
+
+/// The first builder at work, waiting for a message.
+fn building() -> World {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("hang-BE-1");
+    w.go("the builder", |w| w.heard_from(F, "BE-1"));
+    w
+}
+
+#[test]
+fn an_agent_is_not_silent_while_the_computer_sleeps() {
+    let mut w = building();
+    w.later(60.0);
+    w.asleep(3600.0);
+    ms(6000); // the watchdog looks every 5 seconds
+    assert_eq!(w.error("BE-1"), None);
+    w.ok("message", json!({"agent": "BE-1", "text": "go on"}));
+    w.to(F, "built");
+    assert_eq!(w.count("BE-1"), 1);
+}
+
+#[test]
+fn an_agent_silent_for_45_minutes_awake_is_ended() {
+    let mut w = building();
+    w.later(46.0 * 60.0);
+    w.go("the watchdog", |w| {
+        w.error("BE-1").as_deref() == Some("silent for 45 minutes")
+    });
+}
+
+fn waiting_question(id: &str, state: &str, deadline: f64) -> Question {
+    Question {
+        id: id.into(),
+        feature: "MV2-003".into(),
+        agent: "planner".into(),
+        question: "Which?".into(),
+        why: String::new(),
+        options: vec![],
+        recommended: "A".into(),
+        on_timeout: "recommended".into(),
+        deadline,
+        answer: None,
+        state: state.into(),
+    }
+}
+
+#[test]
+fn several_sleeps_move_every_open_question_and_nothing_else() {
+    let mut w = World::new();
+    w.only(1);
+    w.ctx.set(|c| c.reply_minutes = 30.0);
+    w.flag("ask-brainstorm");
+    w.question();
+    let (deadline, past) = (now() + 1000.0, now() - 100.0);
+    {
+        let mut c = w.r.lock();
+        for state in ["open", "answered", "auto", "parked"] {
+            c.s.questions.push(waiting_question(state, state, deadline));
+        }
+        c.s.limit.until = Some(past);
+    }
+    // A real sleep: the wall clock got ahead and the saved times are as they were.
+    w.r.lock().clocks.wall -= 600.0;
+    w.r.lock().clocks.wall -= 900.0;
+    let c = w.r.lock();
+    let by_id = |id: &str| c.s.questions.iter().find(|q| q.id == id).unwrap().deadline;
+    near(by_id("open"), deadline + 1500.0);
+    for id in ["answered", "auto", "parked"] {
+        assert!((by_id(id) - deadline).abs() < 1e-3, "{id} moved");
+    }
+    assert!((c.s.limit.until.unwrap() - past).abs() < 1e-3);
+}
+
+#[test]
+fn moved_times_are_saved() {
+    let mut w = World::new();
+    w.only(1);
+    w.ctx
+        .set(|c| (c.stops, c.reply_minutes) = (vec!["brainstorm".into()], 30.0));
+    w.go("the summary", World::gated);
+    let (deadline, since) = {
+        let mut c = w.r.lock();
+        let deadline = now() + 1000.0;
+        c.s.questions.push(waiting_question("q", "open", deadline));
+        let since = c.f(F).gate.as_ref().unwrap().since - 4000.0;
+        c.fm(F).gate.as_mut().unwrap().since = since;
+        c.clocks.wall -= 3600.0;
+        (deadline, since)
+    };
+    drop(w.r.lock());
+    // Read the file itself: starting again would renew the deadline.
+    let saved: Value = serde_json::from_slice(&fs::read(w.ctx.state()).unwrap()).unwrap();
+    near(
+        saved["questions"][0]["deadline"].as_f64().unwrap(),
+        deadline + 3600.0,
+    );
+    near(
+        saved["features"][F]["gate"]["since"].as_f64().unwrap(),
+        since + 3600.0,
+    );
 }
 
 // ---- auto mode ----

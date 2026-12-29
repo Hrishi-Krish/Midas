@@ -10,11 +10,11 @@ use crate::util::{home, which};
 
 #[cfg(unix)]
 pub use unix::{
-    end_group, free_disk, group, link, listen_for_quit, may_run, private, replace, started,
+    awake, end_group, free_disk, group, link, listen_for_quit, may_run, private, replace, started,
 };
 #[cfg(windows)]
 pub use windows::{
-    end_group, free_disk, group, link, listen_for_quit, may_run, private, replace, started,
+    awake, end_group, free_disk, group, link, listen_for_quit, may_run, private, replace, started,
 };
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -483,8 +483,9 @@ mod unix {
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::Command;
+    use std::sync::LazyLock;
     use std::sync::atomic::{AtomicI32, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::Quit;
 
@@ -561,6 +562,13 @@ mod unix {
         Err(cmd.exec())
     }
 
+    /// Seconds on a clock that stands still while the computer sleeps. Only differences mean something.
+    pub fn awake() -> f64 {
+        // `Instant` does not count time asleep on macOS and Linux.
+        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+        START.elapsed().as_secs_f64()
+    }
+
     /// These sizes are 32 bits wide on macOS and 64 on Linux.
     fn size(n: impl Into<u64>) -> u64 {
         n.into()
@@ -596,6 +604,7 @@ mod windows {
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetProcessTimes, OpenProcess,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
+    use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
     use windows_sys::core::BOOL;
 
     use super::Quit;
@@ -682,6 +691,14 @@ mod windows {
         cmd.spawn().map(drop)
     }
 
+    /// Seconds on a clock that stands still while the computer sleeps. Only differences mean something.
+    pub fn awake() -> f64 {
+        let mut t = 0u64;
+        // SAFETY: the call only writes one number, to a place that is ours.
+        unsafe { QueryUnbiasedInterruptTime(&raw mut t) };
+        t as f64 / 1e7 // it counts in units of 100 ns
+    }
+
     pub fn free_disk(dir: &Path) -> Option<u64> {
         let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
         let mut free = 0;
@@ -751,6 +768,14 @@ mod tests {
             fs::metadata(b.join("in/x")).unwrap().modified().unwrap(),
             old
         );
+    }
+
+    #[test]
+    fn the_clock_for_time_awake_moves_on() {
+        let before = awake();
+        std::thread::sleep(Duration::from_millis(200));
+        let passed = awake() - before;
+        assert!((0.19..5.0).contains(&passed), "{passed} seconds");
     }
 
     #[test]

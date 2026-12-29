@@ -4,7 +4,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use indexmap::IndexSet;
@@ -19,7 +18,7 @@ use crate::re;
 use crate::state::{Agent, Pending, Question};
 use crate::util::{
     field, fill, first, head, list, now, number, quoted, random_hex, realpath, strings, tail, text,
-    truthy, whole,
+    truthy,
 };
 
 pub(super) const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
@@ -350,24 +349,24 @@ impl Runner {
             let mut c = self.lock();
             c.procs.insert(key.clone(), p.clone());
             c.live.insert(key.clone(), true);
+            c.heard.insert(key.clone(), now());
             c.fm(fid).agents[name].status = "working".into();
             c.halted_now(Some(fid)).is_err()
         };
         if stopped {
             p.kill();
         }
-        let heard = Arc::new(AtomicU64::new(whole(now()).unsigned_abs()));
-        self.watchdog(&key, &p, &heard);
+        self.watchdog(&key, &p);
         self.lock().send(&key, msg);
         let mut outcome = Outcome::Error;
         let rest = follow(pipe, &mut raw, |d| {
-            heard.store(whole(now()).unsigned_abs(), Ordering::Relaxed);
             self.hear(&key, step, d, &p, &mut outcome);
         });
         p.wait();
         let mut c = self.lock();
         c.procs.remove(&key);
         c.live.remove(&key);
+        c.heard.remove(&key);
         if let Some(a) = c.fm(fid).agents.get_mut(name) {
             a.status = "idle".into();
             if matches!(outcome, Outcome::Error) && !rest.is_empty() {
@@ -379,14 +378,16 @@ impl Runner {
     }
 
     /// Ends an agent that has said nothing for 45 minutes.
-    fn watchdog(self: &Arc<Self>, key: &Key, p: &Arc<Proc>, heard: &Arc<AtomicU64>) {
-        let (me, key, p, heard) = (self.clone(), key.clone(), p.clone(), heard.clone());
+    fn watchdog(self: &Arc<Self>, key: &Key, p: &Arc<Proc>) {
+        let (me, key, p) = (self.clone(), key.clone(), p.clone());
         std::thread::spawn(move || {
             while p.wait_for(Duration::from_secs(5)).is_none() {
-                if now() - heard.load(Ordering::Relaxed) as f64 > 45.0 * 60.0 {
-                    if let Some(a) = me.lock().fm(&key.0).agents.get_mut(&key.1) {
+                let mut c = me.lock();
+                if c.heard.get(&key).is_some_and(|at| now() - at > 45.0 * 60.0) {
+                    if let Some(a) = c.fm(&key.0).agents.get_mut(&key.1) {
                         a.error = Some("silent for 45 minutes".into());
                     }
+                    drop(c); // ending it can take a while
                     p.kill();
                 }
             }
@@ -396,6 +397,9 @@ impl Runner {
     /// One line of an agent's output.
     fn hear(&self, key: &Key, step: &str, d: &Value, p: &Proc, outcome: &mut Outcome) {
         let mut c = self.lock();
+        if let Some(at) = c.heard.get_mut(key) {
+            *at = now();
+        }
         let (fid, name) = (&key.0, &key.1);
         match d["type"].as_str().unwrap_or("") {
             "system" if d["subtype"] == "init" => {

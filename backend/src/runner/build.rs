@@ -221,16 +221,18 @@ impl Runner {
                 break (answer, g.text, g.n);
             }
             self.gate(Some(fid))?;
-            if self.lock().go_ahead(fid) {
+            let mut c = self.lock();
+            if c.go_ahead(fid) {
                 continue; // auto mode was turned on meanwhile, however long it has waited
             }
-            if now() > g.since + self.ctx.cfg().reply_minutes * 60.0 {
+            // read again: the copy above is from before a possible sleep
+            let Some(since) = c.f(fid).waiting().map(|g| g.since) else {
+                continue; // answered meanwhile
+            };
+            if now() > since + self.ctx.cfg().reply_minutes * 60.0 {
                 return Err(Halt::Parked);
             }
-            let c = self.lock();
-            if c.f(fid).waiting().is_some() {
-                drop(self.nap(c, Duration::from_secs(5)));
-            }
+            drop(self.nap(c, Duration::from_secs(5)));
         };
         let ok = answer != "change";
         if !ok {

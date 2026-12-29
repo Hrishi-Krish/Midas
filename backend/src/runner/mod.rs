@@ -16,6 +16,7 @@ mod marks;
 mod report;
 mod saving;
 mod settle;
+mod sleep;
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -37,6 +38,7 @@ use crate::state::{
 use crate::usage::{Found, Task, Usage};
 use crate::util::{self, clock, now, truthy};
 use crate::workspace::Workspace;
+use sleep::Clocks;
 
 pub const IDLE: &str = "Building is stopped";
 /// Steps the user can mark as done.
@@ -120,6 +122,10 @@ pub struct Core {
     pub phase: String,
     built_now: usize,
     fail_streak: usize,
+    /// Shows how long the computer slept.
+    pub clocks: Clocks,
+    /// When each running agent last said something.
+    pub heard: HashMap<Key, f64>,
     /// Auto mode looks for new ideas again after this.
     rest_until: f64,
 }
@@ -183,6 +189,8 @@ impl Runner {
             phase: if idle { "stopped" } else { "starting" }.into(),
             built_now: 0,
             fail_streak: 0,
+            clocks: Clocks::read(),
+            heard: HashMap::new(),
             rest_until: 0.0,
         };
         core.s.project = ctx.project.clone();
@@ -214,7 +222,9 @@ impl Runner {
     }
 
     pub fn lock(&self) -> Held<'_> {
-        Held(hold(&self.core))
+        let mut c = Held(hold(&self.core));
+        c.slept(); // before anything is checked against a time
+        c
     }
 
     /// Look at one task.
@@ -224,12 +234,14 @@ impl Runner {
 
     /// Wait until something changes, for at most this long.
     fn nap<'a>(&self, c: Held<'a>, limit: Duration) -> Held<'a> {
-        Held(
+        let mut c = Held(
             self.wake
                 .wait_timeout(c.0, limit)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0,
-        )
+        );
+        c.slept();
+        c
     }
 
     /// Every agent turn passes here: stop, skip, pause, usage limits, the user's daily spending limit and a task list
