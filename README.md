@@ -146,7 +146,7 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 **A task's own page** (click any task) shows its steps with time, tokens and cost. Between steps you can add input and choose *Wait here for my OK*. You can skip the checks or the test, and do a finished step again. *Mark as done* is for steps you did yourself: unfinished steps before it are marked too, nothing starts by itself, and the agents go on from the next step when you continue the task. They are told what you did if you write it down. If nothing is left, the task is ready for your review, and its results say *done by you*. *Undo* takes it back until something has run since. Pause a running task first. Its documents, changed files, agents and history are there too. A document opens in a reader with its reading time, an outline if it is long, a list to switch to the task's other documents, and *Copy* for its Markdown.
 
 **Tasks**, as a board (the default), a list, or a map of what waits for what
-- A column of the board can be folded away.
+- Press a **column's name** on the board to fold it to a narrow strip, and again to unfold it. A folded column still takes a dropped card, and your browser remembers which ones are folded.
 - The **priority tags** filter every view; pick one or several. Moving a task while filtered places it next to the tasks you can see.
 - **Backlog** runs in its own order when the queue is empty. Untick *Carry on with the backlog* to build only what you queue.
 - **Queue** holds your picks. They are built first, in the order shown. Tick tasks in the list and press *Add to queue*, or drag cards on the board.
