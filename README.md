@@ -149,6 +149,7 @@ An example with two repositories in one folder:
 
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
+- *Logs* shows the last 2,000 lines. *Find in this log* and *Only problems* hide the other lines, and *Copy* takes exactly what is shown. While you read further up, the log stands still.
 - *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
