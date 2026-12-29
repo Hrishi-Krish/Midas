@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 
-use crate::config::{Ctx, Slot, TEST};
+use crate::config::{Ctx, DEV, Slot, TEST};
 use crate::os;
 use crate::process::{EnvError, Out, Proc, Res, capture, hold};
 use crate::project::{Check, Service};
@@ -466,6 +466,50 @@ pub fn checks(ctx: &Ctx, env: &Env, cancelled: &(dyn Fn() -> bool + Sync)) -> Re
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)),
     }
+}
+
+/// Runs one of the project's commands after a merge, in the task's folder. It acts for the user's own copy,
+/// so it gets none of the variables that are for a task's. Its output and errors come together.
+pub fn after_merge(ctx: &Ctx, env: &Env, line: &str) -> Res<Out> {
+    /// As long as the other commands of the project may take.
+    const LIMIT: Duration = Duration::from_secs(1800);
+    let cmd = ctx.command(line, Path::new(&env.ws), None, DEV);
+    let (p, mut pipe) = Proc::piped(cmd)?;
+    hold(&ctx.running).push(p.clone());
+    let timer = p.end_after(LIMIT);
+    let mut raw = Vec::new();
+    let began = now();
+    let _ = std::io::Read::read_to_end(&mut pipe, &mut raw);
+    let ok = p.wait();
+    drop(timer);
+    hold(&ctx.running).retain(|x| !Arc::ptr_eq(x, &p));
+    let mut out = String::from_utf8_lossy(&raw).into_owned();
+    if !ok && now() - began >= LIMIT.as_secs_f64() {
+        out.push_str("\ntimed out after 30 minutes");
+    }
+    Ok(Out {
+        ok,
+        out,
+        err: String::new(),
+    })
+}
+
+/// What tells one version of a file from another: size, time of change and, on Unix, its number on the disk.
+/// "" if it cannot be read.
+pub fn stamp(file: &Path) -> String {
+    let Ok(x) = fs::metadata(file) else {
+        return String::new();
+    };
+    let at = x
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&x);
+    #[cfg(not(unix))]
+    let number = 0;
+    format!("{}-{at}-{number}", x.len())
 }
 
 pub fn new_failures(now: Failures, before: &Failures) -> Failures {
