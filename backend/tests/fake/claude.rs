@@ -101,7 +101,7 @@ fn main() {
         .collect();
     note(
         sc.join("calls.log"),
-        json!({"f": task, "name": name, "n": st["n"], "resume": has("--resume"), "model": after("--model"), "msg": tail}),
+        json!({"f": task, "name": name, "n": st["n"], "resume": has("--resume"), "model": after("--model"), "settings": after("--settings"), "msg": tail}),
     );
     fs::write(&mem, st.to_string()).unwrap();
 

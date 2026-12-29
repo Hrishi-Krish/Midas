@@ -290,10 +290,55 @@ pub fn whole(ctx: &Ctx, env: &Env) -> bool {
             .all(|(at, own)| at.exists() || !own.exists())
 }
 
+/// Whether a file of this name holds the user's own settings, perhaps with passwords. The example is for everyone.
+pub fn is_env(name: &str) -> bool {
+    name == ".env" || name.starts_with(".env.") && name != ".env.example"
+}
+
+/// The .env files in these folders, at any depth, each once. Leaves out `.git` and the folder `skip`, and follows no links.
+pub fn env_files(starts: &[PathBuf], skip: &Path) -> BTreeSet<PathBuf> {
+    let (mut found, mut seen) = (BTreeSet::new(), HashSet::new());
+    let mut todo = starts.to_vec();
+    while let Some(dir) = todo.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let missed = |e: std::io::Error| {
+            tracing::warn!(folder = %dir.display(), error = %e, "a folder was not searched for .env files");
+        };
+        let all = match fs::read_dir(&dir) {
+            Ok(all) => all,
+            Err(e) => {
+                missed(e);
+                continue;
+            }
+        };
+        for x in all {
+            let x = match x {
+                Ok(x) => x,
+                Err(e) => {
+                    missed(e);
+                    continue;
+                }
+            };
+            let (at, name) = (x.path(), x.file_name());
+            // The type is the entry's own, so a link to a folder is not one.
+            if x.file_type().is_ok_and(|t| t.is_dir()) {
+                if name != ".git" && at != skip {
+                    todo.push(at);
+                }
+            } else if is_env(&name.to_string_lossy()) {
+                found.insert(at);
+            }
+        }
+    }
+    found
+}
+
 /// Never committed: the user's standing files, and anything that looks like a secret or a leftover.
 pub fn keep_out(file: &str) -> bool {
     let name = file.rsplit('/').next().unwrap_or(file);
-    name == ".env" || name.starts_with(".env.") && name != ".env.example"
+    is_env(name)
         || re!(r"(^|/)(CLAUDE|AGENTS)\.md$|(^|/)\.gitignore$|^\.(claude|gitnexus|run)/|^graphify-out/|^logs/|\.(pem|key|p12|pfx|dump|sqlite3?)$|(^|/)id_(rsa|ed25519)").is_match(file)
 }
 
@@ -623,6 +668,61 @@ mod tests {
         ] {
             assert!(!keep_out(x), "{x}");
         }
+    }
+
+    #[test]
+    fn env_files_are_found_at_any_depth() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        let put = |at: &Path| {
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, "").unwrap();
+        };
+        let mut wanted: BTreeSet<PathBuf> = [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "apps/web/.env",
+            "apps/web/.env.local",
+            "node_modules/x/.env",
+        ]
+        .iter()
+        .map(|x| a.join(x))
+        .collect();
+        // A folder of that name is searched, not listed.
+        wanted.extend([b.join(".env"), a.join("py/.env/.env.local")]);
+        for x in &wanted {
+            put(x);
+        }
+        for x in [
+            ".env.example",
+            "apps/web/.env.example",
+            ".envrc",
+            "a.txt",
+            ".git/.env",
+            "data/copy/.env",
+        ] {
+            put(&a.join(x));
+        }
+        let skip = a.join("data");
+        let find = |starts: &[PathBuf]| env_files(starts, &skip);
+        assert_eq!(find(&[a.clone(), b.clone()]), wanted);
+        // a start inside another, and one that is not there
+        let more = [a.join("apps"), d.path().join("none"), a.clone(), b];
+        assert_eq!(find(&more), wanted);
+    }
+
+    #[test]
+    fn linked_folders_are_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().to_path_buf();
+        fs::write(a.join("real"), "").unwrap();
+        os::link(Path::new("real"), &a.join(".env.local")).unwrap();
+        os::link(&a, &a.join("round")).unwrap();
+        assert_eq!(
+            env_files(std::slice::from_ref(&a), &a.join("data")),
+            BTreeSet::from([a.join(".env.local")])
+        );
     }
 
     #[test]

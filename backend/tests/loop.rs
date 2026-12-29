@@ -43,9 +43,15 @@ fn ms(n: u64) {
 
 impl World {
     fn new() -> World {
+        World::with(|_| {})
+    }
+    /// With other settings than usual, changed before the program starts.
+    fn with(change: impl FnOnce(&mut Ctx)) -> World {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().canonicalize().unwrap();
-        let (ctx, ws) = (Arc::new(ctx(&d)), Scripted::new(&d));
+        let mut ctx = ctx(&d);
+        change(&mut ctx);
+        let (ctx, ws) = (Arc::new(ctx), Scripted::new(&d));
         let r = Runner::new(ctx.clone(), ws.clone(), false).unwrap();
         World {
             d,
@@ -303,6 +309,87 @@ fn explain_is_read_only_and_leaves_the_agent_alone() {
     assert!(w.needs().contains(&("answer".into(), false)));
     w.ok("seen", json!({}));
     assert!(!w.needs().iter().any(|x| x.0 == "answer"));
+}
+
+#[test]
+fn agents_may_not_read_any_env_file() {
+    let secret = [
+        "Mimir/.env",
+        "Mimir/.env.local",
+        "Mimir/.env.production",
+        "Mimir/apps/web/.env",
+        "Mimir/apps/web/.env.local",
+        "Mimir/app/[id]/.env.local",
+        "other/.env.local",
+    ];
+    let open = [
+        "Mimir/.env.example",
+        "Mimir/apps/web/.env.example",
+        "Mimir/.envrc",
+        "Mimir/a.txt",
+        "Mimir/data/features/X/mimir-frontend/.env",
+    ];
+    let mut w = World::with(|ctx| {
+        // the backend beside the project folder, Midas's own folders inside it
+        let project = Arc::get_mut(&mut ctx.project).unwrap();
+        let repo = |r: &&mut midas::project::Repo| r.key == "mimir-backend";
+        project.repos.iter_mut().find(repo).unwrap().path = "../other".into();
+        ctx.data = ctx.root.join("data");
+        ctx.features = ctx.data.join("features");
+        fs::create_dir_all(&ctx.features).unwrap();
+        let d = ctx.root.parent().unwrap();
+        for x in secret.iter().chain(&open) {
+            let at = d.join(x);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, "").unwrap();
+        }
+    });
+    w.only(1);
+    w.done("built");
+    w.ok("explain", json!({"text": "Why?"}));
+    w.go("the answer", |w| {
+        w.f().asks.len() == 1 && w.r.lock().asking.is_empty()
+    });
+
+    let calls = w.calls();
+    let building = |name: &str| {
+        let call = calls.iter().find(|x| x["name"] == name).unwrap();
+        call["settings"].as_str().unwrap().to_string()
+    };
+    let asked = lines(&w.d.join("asks.log"));
+    let args = asked[0]["args"].as_array().unwrap();
+    let at = args.iter().position(|x| x == "--settings").unwrap();
+    let all = [
+        building("planner"),
+        building("BE-1"),
+        args[at + 1].as_str().unwrap().to_string(),
+    ];
+
+    let rule = |x: &str| format!("Read(/{})", midas::os::rule_path(&w.d.join(x)));
+    for settings in all {
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        let list = |of: &str| -> Vec<&str> {
+            let all = settings["permissions"][of].as_array().unwrap();
+            all.iter().map(|x| x.as_str().unwrap()).collect()
+        };
+        let never = list("deny");
+        // and the top .env of each repo, which is not there
+        for x in secret
+            .iter()
+            .chain(&["other/.env", "Mimir/mimir-frontend/.env"])
+        {
+            assert!(never.contains(&rule(x).as_str()), "{x} in {never:?}");
+        }
+        assert!(rule("Mimir/app/[id]/.env.local").contains(r"\[id\]"));
+        for x in open {
+            assert!(!never.contains(&rule(x).as_str()), "{x} in {never:?}");
+        }
+        assert!(!never.iter().any(|x| x.contains("..")), "{never:?}");
+        let once: std::collections::HashSet<_> = never.iter().collect();
+        assert_eq!(once.len(), never.len(), "{never:?}");
+        let project = format!("Read(/{}/**)", midas::os::rule_path(&w.ctx.root));
+        assert!(list("allow").contains(&project.as_str()));
+    }
 }
 
 #[test]
