@@ -102,9 +102,10 @@ fn opens_the_browser_signed_in() {
             sign_in(&w.ctx, Some(&a), Some(&b), place, "l@example.com").unwrap(),
             None
         );
-        // The browser is started, not waited for. Its line has to be there before the next one starts.
-        let start = Instant::now();
-        while w.lines("opened").len() < opened && start.elapsed() < Duration::from_secs(10) {
+        // The browser is started, not waited for: without this the second can write before the first.
+        let end = Instant::now() + Duration::from_secs(20); // a busy computer may take a while
+        while w.lines("opened").len() < opened {
+            assert!(Instant::now() < end, "no browser was opened for {place}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
