@@ -193,7 +193,7 @@ fn a_project_without_a_file_works_too() {
     r.lock().s.features.insert("ADD-001".into(), f);
     let more: Vec<(&str, String)> = [
         "out", "fields", "lane", "repo", "note", "budget", "ai", "places", "known", "question",
-        "about", "recent", "changes",
+        "about", "recent", "changes", "checks",
     ]
     .map(|k| (k, format!("<{k}>")))
     .into();
@@ -207,6 +207,43 @@ fn a_project_without_a_file_works_too() {
         );
     }
     assert!(ctx.browser().is_file() && ctx.page().contains("<html"));
+}
+
+#[test]
+fn a_builder_is_told_which_checks_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let mut file = shop(ports());
+    file["repos"][0]["checks"] = json!([
+        {"name": "page", "run": "grep -q hello page.html"},
+        {"name": "braces", "run": "test {a} = '{{b}}'", "when": "other.txt"}]);
+    let ctx = open(&d, &project(&d, Some(&file)));
+    let r = Runner::new(ctx.clone(), Real::new(ctx), true).unwrap();
+    let f = Feature::new("ADD-001", "T", "", "a line", &[]);
+    r.lock().s.features.insert("ADD-001".into(), f);
+    let none = "The program runs no checks on this repo for this task, so run the project's own tests yourself.";
+    let told = r.checks_after("ADD-001", "shop");
+    assert!(
+        told.ends_with("\n- page: `grep -q hello page.html`\n- braces: `test {a} = '{{b}}'` (only if other.txt changed)"),
+        "{told}"
+    );
+    assert_eq!(r.checks_after("ADD-001", "other"), none);
+    let more = ["out", "fields", "lane", "repo"].map(|k| (k, String::new()));
+    let mut more = more.to_vec();
+    more.push(("checks", told));
+    let prompt = r.fill("build", "ADD-001", &more).unwrap();
+    assert!(prompt.contains("`test {a} = '{{b}}'`"), "{prompt}");
+    r.lock().s.features["ADD-001"].skips = vec!["checks".into()];
+    assert_eq!(r.checks_after("ADD-001", "shop"), none);
+    // a repo without any checks
+    file["repos"][0]["checks"] = json!([]);
+    let d = d.join("bare");
+    fs::create_dir(&d).unwrap();
+    let ctx = open(&d, &project(&d, Some(&file)));
+    let r = Runner::new(ctx.clone(), Real::new(ctx), true).unwrap();
+    let f = Feature::new("ADD-001", "T", "", "a line", &[]);
+    r.lock().s.features.insert("ADD-001".into(), f);
+    assert_eq!(r.checks_after("ADD-001", "shop"), none);
 }
 
 /// Everything is real except Claude: the copy, the checks, the services and git.

@@ -18,5 +18,5 @@ With the verdict `build`, the user approves your result before anything is plann
 - `"features"`: what people will be able to do, at most 5 lines of under 15 words.
 - `"screens"`: each screen that is added or looks different, and how. One line each.
 - `"changes"`: everything new or altered: screens, settings, database tables, API, emails, packages, limits. `[{{"kind": "new" | "changed", "what": "under 12 words"}}]`
-- `"findings"`: at most 3 things you found that could change their mind (overlap, risk, cost, something already there).
+- `"findings"`: at most 3 things you found that could change their mind (overlap, risk, cost, something already there). If the task is large (several parts that would each be useful alone, or more than one builder's work), one of them offers a smaller first version: what it has and what waits.
 - `"reply"`: empty, unless they asked you something.
