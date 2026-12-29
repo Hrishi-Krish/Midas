@@ -560,8 +560,13 @@ impl Runner {
     /// What the page needs to know about the project.
     fn about(&self) -> Value {
         let p = &self.ctx.project;
-        json!({"name": p.name, "root": self.ctx.root, "repos": p.repos.iter().map(|r| json!({"key": r.key, "id": r.id, "name": r.name})).collect::<Vec<_>>(), "base": p.base(), "server": p.server_name(), "after_merge": !p.after_merge.is_empty(),
-            "actions": p.actions.iter().map(|a| json!({"id": a.id, "name": a.name, "ask": a.ask})).collect::<Vec<_>>(), "open": p.front().map(|s| &s.name), "accounts": !p.accounts.is_empty(), "requirements": p.requirements})
+        let mut out = json!({"name": p.name, "root": self.ctx.root, "repos": p.repos.iter().map(|r| json!({"key": r.key, "id": r.id, "name": r.name})).collect::<Vec<_>>(), "base": p.base(), "server": p.server_name(), "after_merge": !p.after_merge.is_empty(),
+            "actions": p.actions.iter().map(|a| json!({"id": a.id, "name": a.name, "ask": a.ask})).collect::<Vec<_>>(), "open": p.front().map(|s| &s.name), "accounts": !p.accounts.is_empty(), "requirements": p.requirements});
+        // only in the demo: the page labels it
+        if self.ctx.demo {
+            out["demo"] = json!(true);
+        }
+        out
     }
 
     /// Everything the task screen shows.
@@ -1181,4 +1186,33 @@ fn requirements(text: &str, tiers: &[String]) -> Vec<[String; 4]> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Real;
+
+    #[test]
+    fn only_a_demo_says_that_it_is_one() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, marked) in [("real", false), ("demo", true)] {
+            let at = d.path().join(name);
+            std::fs::create_dir_all(at.join("project/app/.git")).unwrap();
+            std::fs::write(
+                at.join("project/midas.json"),
+                r#"{"base": "trunk", "repos": [{"key": "app"}]}"#,
+            )
+            .unwrap();
+            if marked {
+                std::fs::write(at.join(crate::demo::MARK), "").unwrap();
+            }
+            let mut cfg = crate::demo::settings(&at).unwrap();
+            cfg.min_free_disk_gb = 0.0;
+            let ctx = Arc::new(Ctx::new(&at, cfg).unwrap());
+            let r = Runner::new(ctx.clone(), Real::new(ctx), true).unwrap();
+            let about = r.about();
+            assert_eq!(about.get("demo").is_some(), marked, "{about}");
+        }
+    }
 }

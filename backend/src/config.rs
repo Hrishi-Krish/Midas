@@ -7,18 +7,18 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::os;
 use crate::process::{Proc, hold};
 use crate::project::{Project, Repo};
 use crate::skills;
 use crate::state::Feature;
 use crate::util::{expand, realpath, round, short_hash, whole};
+use crate::{demo, os};
 
 /// What Midas needs besides its program, for when its folder is not there.
 const PAGE: &str = include_str!("../../ui/index.html");
 const ICON: &[u8] = include_bytes!("../../ui/midas.png");
 const BROWSER: &str = include_str!("../browser.mjs");
-const SETTINGS: &str = include_str!("../default-config.json");
+pub(crate) const SETTINGS: &str = include_str!("../default-config.json");
 const PROMPTS: [(&str, &str); 12] = [
     ("build", include_str!("../prompts/build.md")),
     ("commit", include_str!("../prompts/commit.md")),
@@ -422,6 +422,8 @@ pub struct Ctx {
     /// The page's token, if this is a restart: open windows keep working.
     pub token: Option<String>,
     pub tools: Tools,
+    /// This is the made-up project of `midas demo`, with scripted agents.
+    pub demo: bool,
     cfg: RwLock<Config>,
     /// Checks in progress, so that Stop and Skip can end them.
     pub running: Mutex<Vec<Arc<Proc>>>,
@@ -446,20 +448,26 @@ impl Ctx {
 
     /// config.json with the project chosen.
     pub fn settings(home: &Path, project: Option<&str>) -> Result<Config, String> {
+        let named = project.map(|x| realpath(&expand(x)));
+        // the demo has settings of its own, so config.json is not even read
+        let from = named.clone().or_else(|| std::env::current_dir().ok());
+        if let Some(demo) = from.and_then(|x| demo::folder(&realpath(&x))) {
+            return demo::settings(&demo);
+        }
         let file = home.join("config.json");
         let raw = raw_settings(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let mut cfg: Config =
             serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", file.display()))?;
         let set = cfg.project.as_deref().map(|x| realpath(&expand(x)));
         let here = || project_at(&std::env::current_dir().ok()?, home);
-        if let Some(named) = project.map(|x| realpath(&expand(x))).or_else(here)
+        if let Some(named) = named.or_else(here)
             && set.as_ref() != Some(&named)
         {
             // the file and the folder in the settings belong to the project there
             (cfg.profile, cfg.data) = (None, None);
             cfg.project = Some(named.to_string_lossy().into_owned());
         }
-        Ok(cfg)
+        demo::of(&cfg).map_or(Ok(cfg), |demo| demo::settings(&demo))
     }
 
     /// [`Ctx::read`], and makes the project's data folder.
@@ -471,11 +479,18 @@ impl Ctx {
 
     /// Reads the project that the settings name. Creates nothing.
     pub fn read(home: &Path, cfg: Config) -> Result<Ctx, String> {
-        let root = match &cfg.project {
+        let mut root = match &cfg.project {
             Some(x) => realpath(&expand(x)),
             // not in a repository: perhaps the folder holds some
             None => std::env::current_dir().map_err(|e| e.to_string())?,
         };
+        // decided here, where every Ctx is made: real Claude must never run in the demo
+        let demo = demo::folder(&realpath(&root));
+        let mut cfg = cfg;
+        if let Some(demo) = &demo {
+            cfg = demo::settings(demo)?;
+            root = realpath(&demo.join("project"));
+        }
         if !root.is_dir() {
             return Err(format!(
                 "There is no folder {}. Set \"project\" in {} to your project's folder, or name one with `midas --project <folder>`.",
@@ -495,19 +510,31 @@ impl Ctx {
             },
             |x| realpath(&expand(x)),
         );
+        let program = std::env::current_exe().unwrap_or_else(|_| "midas".into());
+        let mut tools = Tools::default();
+        if demo.is_some() {
+            tools.claude = program.to_string_lossy().into_owned();
+        }
         Ok(Ctx {
             home: home.to_path_buf(),
             features: data.join("features"),
-            personal: skills::personal_dir(),
-            program: std::env::current_exe().unwrap_or_else(|_| "midas".into()),
+            // the demo leaves the user's own skills alone
+            personal: if demo.is_some() {
+                data.join("personal-skills")
+            } else {
+                skills::personal_dir()
+            },
+            program,
+            // a MIDAS_URL_FILE that is set belongs to a real project
             url_file: std::env::var_os("MIDAS_URL_FILE")
-                .filter(|x| !x.is_empty())
+                .filter(|x| !x.is_empty() && demo.is_none())
                 .map_or_else(|| data.join("midas.url"), PathBuf::from),
             root,
             project: Arc::new(project),
             data,
             token: None,
-            tools: Tools::default(),
+            tools,
+            demo: demo.is_some(),
             cfg: RwLock::new(cfg),
             running: Mutex::default(),
         })
@@ -530,6 +557,12 @@ impl Ctx {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
     }
+    /// Where the page's settings are kept. The demo has a file of its own, so that the user's stays as it is.
+    fn settings_file(&self) -> PathBuf {
+        let folder = if self.demo { &self.data } else { &self.home };
+        folder.join("config.json")
+    }
+
     /// The settings that the page can change: what is in use, and the built-in value.
     pub fn settings_view(&self) -> Value {
         let usual = serde_json::from_str::<Config>(SETTINGS).ok();
@@ -542,7 +575,7 @@ impl Ctx {
                     "value": s.shown(&cfg), "usual": usual.as_ref().and_then(|c| s.shown(c))})
             })
             .collect();
-        json!({"file": self.home.join("config.json"), "settings": rows})
+        json!({"file": self.settings_file(), "settings": rows})
     }
 
     /// Saves the settings that the page changed, to config.json and for the next step.
@@ -566,7 +599,7 @@ impl Ctx {
             return Ok(vec![]);
         }
         // the file as it is, not the running settings: a project named for this run stays out of it
-        let file = self.home.join("config.json");
+        let file = self.settings_file();
         let unread = |e: &dyn std::fmt::Display| {
             format!(
                 "Nothing was saved, because config.json cannot be read: {}: {e}",
@@ -575,6 +608,11 @@ impl Ctx {
         };
         let raw = raw_settings(&file).map_err(|e| unread(&e))?;
         let mut fields: Map<String, Value> = serde_json::from_str(&raw).map_err(|e| unread(&e))?;
+        if self.demo {
+            // the demo begins without this limit, which the built-in text does not say
+            let free = self.cfg().min_free_disk_gb;
+            fields.insert("min_free_disk_gb".into(), json!(free));
+        }
         for (s, value) in &changed {
             fields.insert(s.key.into(), value.clone());
         }
@@ -666,6 +704,7 @@ impl Ctx {
             ("profile", self.project.dir.to_string_lossy()),
             ("task", task.unwrap_or("").into()),
             ("slot", slot.name.into()),
+            ("program", self.program.to_string_lossy()),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v.into_owned()))
