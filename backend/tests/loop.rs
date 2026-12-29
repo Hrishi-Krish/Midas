@@ -867,6 +867,21 @@ fn dependency_needs_a_yes() {
 }
 
 #[test]
+fn the_page_gets_every_wait() {
+    let mut w = World::new();
+    w.quiet();
+    let waits = |w: &World| {
+        let view = w.r.view();
+        let fs = view["features"].as_array().unwrap();
+        let f = fs.iter().find(|f| f["id"] == "MV2-001").unwrap();
+        (f["depends_on"].clone(), f["waits"].clone())
+    };
+    assert_eq!(waits(&w), (json!(["MV2-002"]), json!(["MV2-002"])));
+    w.r.lock().fm("MV2-001").status = "paused".into();
+    assert_eq!(waits(&w), (json!(["MV2-002"]), json!([])));
+}
+
+#[test]
 fn add_delete_restore() {
     let mut w = World::new();
     assert_eq!(
