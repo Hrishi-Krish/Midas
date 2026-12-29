@@ -182,6 +182,14 @@ dialog{border:0;border-radius:28px;background:var(--card);color:var(--ink);paddi
 @media(max-width:560px){.bento>.r2{grid-template-columns:minmax(0,1fr)}.stack i{height:7px}.said .md{margin-left:0}}
 /* inside the Mac app: the window's own buttons stand on the sidebar */
 [data-shell=mac]:not([data-full]) .side{padding-top:44px}
+/* Midas does not answer: a row above everything, in the top layer so that an open window does not hide it. --off is its height */
+#offline{inset:0 0 auto;width:100%;max-width:none;margin:0;border:0;padding:11px 20px;background:var(--red);color:var(--card);text-align:center;overflow-wrap:anywhere}#offline code{color:inherit;background:none}
+.away main{margin-top:var(--off,0px);height:calc(100dvh - var(--off,0px))}.away .side{margin-top:var(--off,0px)}.away #tray{max-height:calc(100dvh - var(--off,0px) - 20px)}@media(min-width:861px){.away #p-tasks:has(.board){height:calc(100dvh - 46px - var(--off,0px))}}@media(max-width:860px){.away #tray{max-height:calc(100dvh - var(--off,0px) - 160px)}}
+.away :is(main>*,#tray>*,#nowb,#new,#palb,#isl .rb){opacity:.6}.away :is(.mi *,.belt,.dust i,.ore svg,.ore i,.ing i,.road i),.away .lamp::after{animation-play-state:paused!important}
+.away dialog[open]{margin-top:calc(var(--off,0px) + 10px);max-height:min(88dvh,calc(100dvh - var(--off,0px) - 24px))}
+@media(min-width:861px) and (max-height:700px){.slim .away .quick{display:none}}
+[data-shell=mac]:not([data-full]) #offline{padding:14px 90px}[data-shell=mac]:not([data-full]) .away .side{padding-top:16px}
+.sr{position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 /* motion: calm, by choice or because the computer asks for it */
 [data-motion=calm] *,[data-motion=calm] *::before,[data-motion=calm] *::after{animation-duration:.01ms!important;animation-delay:0s!important;animation-iteration-count:1!important;transition-duration:.01ms!important}[data-motion=calm] :is(.dust,.ore i,.mi .zz){display:none}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-delay:0s!important;animation-iteration-count:1!important;transition-duration:.01ms!important}.dust,.ore i{display:none!important}}
@@ -216,7 +224,7 @@ html{overflow-x:clip}
 <div id="p-events" role="tabpanel" aria-labelledby="tab-events" hidden><div id="events"></div></div>
 <div id="p-settings" role="tabpanel" aria-labelledby="tab-settings" hidden class="in1"><header class="head" data-tauri-drag-region="deep"><h1>Settings</h1><button class="push" id="again" title="Load the page again (Ctrl+R)"></button></header><section class="card" id="set-look"></section><div class="set2" id="settings"></div></div>
 <div id="p-task" hidden><div id="t-head"></div><div id="t-road"></div><div id="t-ask"></div><div class="task"><div><div id="t-land"></div><div id="t-git"></div><div id="t-talk" class="card"></div><div class="card"><h2 style="margin-bottom:8px">Agents</h2><div id="t-agents" class="crew"></div></div></div><div class="c2"><div class="x1"><div class="card"><h2 style="margin-bottom:12px">Steps</h2><div id="t-hint"></div><ol class="way" id="t-way"></ol></div></div><div class="x2"><div id="t-side"></div><div id="t-more"></div></div></div></div></div>
-</main><section id="tray" hidden aria-label="The crew at work"><div id="trayh"></div><div id="agents" class="crew"></div></section><div id="isl"></div><dialog id="dlg"></dialog><dialog id="pal" aria-label="Search and commands"></dialog><div id="toast" role="status"></div><canvas id="fx" aria-hidden="true"></canvas>
+</main><section id="tray" hidden aria-label="The crew at work"><div id="trayh"></div><div id="agents" class="crew"></div></section><div id="isl"></div><dialog id="dlg"></dialog><dialog id="pal" aria-label="Search and commands"></dialog><div id="offline" popover="manual" data-tauri-drag-region="deep"></div><div id="toast" role="status"></div><canvas id="fx" aria-hidden="true"></canvas>
 <script>
 const $=i=>document.getElementById(i),token=location.hash.slice(1)
 const el=(t,a={},...k)=>{const e=document.createElement(t);for(const[n,v]of Object.entries(a||{}))if(v==null||v===false)continue;else n.startsWith('on')?e[n]=v:n==='class'?e.className=v:e.setAttribute(n,v);e.append(...k.flat(9).filter(x=>x!=null&&x!==false&&x!==''&&x!==0));return e}
@@ -231,14 +239,15 @@ const pill=(c,t)=>el('span',{class:'pill c-'+c},t),tc=t=>'t-'+t.split(' ')[0].to
 const tier=t=>{const i=S?S.tiers.indexOf(t):-1,n=i<0?0:Math.max(0,3-i);return el('span',{class:'tier'},el('span',{class:'bars',title:t,'aria-hidden':'true'},[1,2,3].map(k=>el('i',{class:k<=n?'hi':null}))),t)}
 const html=t=>{const e=document.createElement('template');e.innerHTML=t;return e.content.firstElementChild} // only for the drawings in this file, never for data
 let S=null,T=null,U=null,current='dash',taskId=null,dragging=null
+let misses=0,missAt=0,down='',kept=null // `down`: why there is no answer, 'gone' or 'old'
 const calm=matchMedia('(prefers-reduced-motion:reduce)'),R=document.documentElement,still=()=>calm.matches||R.dataset.motion==='calm',phone=()=>innerWidth<=860
 // The message stands above an open window too.
 const toast=(...k)=>{const box=$('toast'),bad=k.some(x=>typeof x==='string'&&/could not|did not|not connected|cannot|only a finished|first\./i.test(x)),e=el('div',{},el('span',{class:'bud'},pic('midas',bad?'worry':'happy',1)),el('span',{class:'x'},...k));box.append(e);try{if(box.matches(':popover-open'))box.hidePopover();box.popover='manual';box.showPopover()}catch{}setTimeout(()=>{e.remove();if(!box.childElementCount)try{box.hidePopover()}catch{}},7000)}
-const get=async p=>{const r=await fetch(p,{headers:{'X-Token':token}});if(!r.ok)throw r.status;return r.json()}
+const get=async(p,ms)=>{const r=await fetch(p,{headers:{'X-Token':token},signal:ms?AbortSignal.timeout(ms):null});if(!r.ok)throw r.status;return r.json()}
 const post=async(b,done,say=toast)=>{let d;try{d=await(await fetch('/api',{method:'POST',headers:{'X-Token':token},body:JSON.stringify(b)})).json()}catch{d={error:'Not connected.'}}if(d.error)say(d.error);else{if(done)toast(...[typeof done==='function'?done():done].flat());if($('dlg').open)$('dlg').close()}await tick();return !d.error}
 // A button that sends one action. With `gold`, the card it stands on turns to gold when it worked.
 const btn=(t,b,c,i,done,gold)=>el('button',{class:c,onclick:e=>{const x=e.currentTarget;x.disabled=true;taking(x,()=>post(b,done),gold).finally(()=>x.disabled=false)}},i&&ic(i),t)
-const popup=(wide,...k)=>{const d=$('dlg');d.className=wide?'wide':'';d.replaceChildren(...k.flat(9).filter(Boolean));if(!d.open)d.showModal();d.scrollTop=0}
+const popup=(wide,...k)=>{const d=$('dlg');d.className=wide?'wide':'';d.replaceChildren(...k.flat(9).filter(Boolean));if(!d.open){d.showModal();lift()}d.scrollTop=0}
 // Asks before something that matters. Resolves true or false. A window closed just before may still send its close event, so that one does not count.
 const sure=(title,lines,yes)=>new Promise(ok=>{const d=$('dlg');let v=false;popup(0,el('h2',{style:'margin-top:0'},title),lines.filter(Boolean).map(l=>el('p',{},l)),el('div',{class:'row t'},el('button',{class:'p',onclick:()=>{v=true;d.close()}},yes),el('button',{onclick:()=>d.close()},'Cancel')));const end=()=>{if(d.open)return;d.removeEventListener('close',end);ok(v)};d.addEventListener('close',end)})
 // ---- Coins ----
@@ -425,7 +434,7 @@ function crewNow(s,w){const by={};for(const a of s.agents)(by[roleOf(a.name)==='
  const say1=(k,xs=[])=>xs.includes('you')?['y','Needs you']:xs.includes('working')?['w','Working']:xs.includes('waiting')?['','Held up']:xs.includes('standby')?['','Standby']:xs.includes('finished')?['','Done']:['z',w.f?'Later':'Asleep']
  const rows=[['setup','Set-up',w.at<0?['z',w.f?'Later':'Asleep']:w.at===0&&w.on?['w','Working']:['','Done']],['brainstorm','Brainstorm',say1('b',by.brainstorm)],['plan','Planner',say1('p',by.plan)],['FE','Builders',say1('d',by.build)],['tester','Tester',say1('t',by.tester)]]
  if(by.review)rows.push(['reviewer','Reviewer',say1('r',by.review)]);if(by.other)rows.push(['triage','Helpers',say1('o',by.other)]);return rows}
-function side(s){const w=works(s),{f,states,at}=w
+function side(s){if(down)return;const w=works(s),{f,states,at}=w
  draw('crewl',crewNow(s,w),()=>[el('h3',{},'The crew'),crewNow(s,w).map(([a,n,[c,t]])=>el('button',{class:c,title:`${n}: ${t.toLowerCase()}`,onclick:openTray},el('span',{class:'bud',style:'width:32px'},pic(roleOf(a),{w:'work',y:'ask',z:'sleep'}[c]||'idle',1)),el('span',{},n),el('span',{class:'t'},t)))])
  const head=f?f.title:s.idle?'The crew is resting':w.sorting?'Sorting the queue':'Nothing on the bench',line=w.why||w.line;draw('nown',[head],()=>head);draw('phase',[line],()=>line);draw('nowb',[s.idle,!!s.paused],()=>roundBtn(s))
  draw('nows',[states,!!f,f&&f.cost,s.auto_mode?.on],()=>el('div',{style:'display:grid;gap:9px'},f&&el('div',{class:'ing'},states.map(x=>el('i',{class:'s-'+x}))),(f||s.auto_mode?.on)&&el('div',{class:'ft'},f&&at>=0&&el('span',{},`${at+1} of 7`),s.auto_mode?.on&&el('button',{class:'autoon',title:'Midas decides for itself. Open Settings',onclick:()=>tab('settings')},ic('settings'),'Auto'),f&&el('span',{class:'num'},money(f.cost)||'$0')),f&&ring(Math.max(0,at))))
@@ -437,7 +446,7 @@ function tray(s,w){const f=w.f,cur=s.current,n=s.agents.filter(a=>a.status==='wo
   el('p',{style:'margin-top:6px'},el('strong',{},w.why||w.line),el('span',{class:'mut'},` ${f&&cur?.since?`since ${when(cur.since)}. `:''}${n?`${many(n,'agent')} working.`:'No agent is working at this moment.'}`)),
   f&&el('div',{class:'row t'},el('button',{class:'p',onclick:()=>openTask(f.id)},'Open task'),!f.stopping&&btn('Pause this task',{action:'hold',feature:f.id},'','pause',pausedMsg),!s.idle&&el('button',{onclick:stopAll},ic('stop'),'Stop building'))])
  crew('agents',s.agents,'No agent is on a task right now. They appear here with what they are doing.')}
-const openTray=()=>{if(!$('tray').hidden)return closeTray();$('tray').hidden=false;if(S)tray(S,works(S));$('trayx')?.focus({preventScroll:true})},closeTray=()=>{$('tray').hidden=true}
+const openTray=()=>{if(!$('tray').hidden)return closeTray();$('tray').hidden=false;if(S)tray(S,works(S));quieten();$('trayx')?.focus({preventScroll:true})},closeTray=()=>{$('tray').hidden=true}
 
 // ---- Committing and pushing. A commit stays on this computer, a push is confirmed each time, merging happens on GitLab ----
 const REPO=new Proxy({},{get:(_,k)=>(PROJ().repos.find(r=>r.key===k)||{name:k}).name}),gitOf=f=>S.v>=4&&f.git&&f.git.sum||null,ended=f=>['built','approved'].includes(f.status)
@@ -596,7 +605,7 @@ function map(s,q){const xs=s.features.filter(f=>f.status!=='deleted'),by=Object.
   const W=n.length*310-60,H=Math.max(0,...n)*76+6,a=svg('svg',{class:'map',viewBox:`0 0 ${W} ${H}`,style:`--mw:${W*1.25}px;min-width:${Math.min(W,n.length*230)}px`,role:'group','aria-label':'Which task waits for which'})
   for(const f of on)for(const w of ws(f)){const[x,y]=pos[w],[u,v]=pos[f.id];a.append(svg('path',{class:q&&!hit(f)&&!hit(by[w])?'dim':'',d:(u-x>310?`M${x+240} ${y+29}C${x+262} ${y+29} ${x+252} ${y+67} ${x+282} ${y+67}H${u-42}C${u-14} ${y+67} ${u-34} ${v+29} ${u-3} ${v+29}`:`M${x+240} ${y+29}C${x+278} ${y+29} ${u-38} ${v+29} ${u-3} ${v+29}`)+'m-7-5 7 5-7 5'}))}
   for(const f of on){const[x,y]=pos[f.id],g=svg('g',{class:(f.status==='building'?'on':['approved','merged'].includes(f.status)?'okd':'')+(q&&!hit(f)?' dim':''),role:'button',tabindex:0,'aria-label':`${f.title}, ${colOf(f)}`},svg('rect',{x,y,width:240,height:58,rx:14}),svg('text',{x:x+15,y:y+25},f.title.length>31?f.title.slice(0,30)+'…':f.title),svg('text',{class:'m',x:x+15,y:y+43},`${f.id}, ${COLS.find(c=>c[0]===colOf(f))[1]}`),svg('title',{},f.title));g.onclick=()=>openTask(f.id);g.onkeydown=e=>{if(e.key==='Enter')openTask(f.id)};a.append(g)}
-  const list=free.filter(hit);return[el('div',{class:'card mapbox'},on.length?[el('p',{class:'mut',style:'margin-bottom:14px'},'An arrow points to the task that waits. It can start when the one before it is merged.'),a]:el('div',{class:'none'},pic('midas','idle'),el('p',{class:'mut'},'No task waits for another one.'))),
+  const list=free.filter(hit);return[el('div',{class:'card mapbox'},on.length?[el('p',{class:'mut',style:'margin-bottom:14px'},'An arrow points to the task that waits. It can start when the one before it is merged.'),el('div',{style:'min-width:min-content'},a)]:el('div',{class:'none'},pic('midas','idle'),el('p',{class:'mut'},'No task waits for another one.'))),
    el('div',{class:'card'},el('h2',{},'Waits for nothing'),el('p',{class:'mut'},'These can start in any order.'),list.length?el('ul',{class:'free'},list.map(f=>el('li',{},el('div',{},nameOf(f.id,f.title),el('div',{class:'row',style:'font-size:12.5px'},el('span',{class:'id'},f.id),tier(f.tier))),el('button',{class:'push',onclick:()=>start(f)},ic('play'),'Start')))):el('p',{class:'mut',style:'margin-top:8px'},q?'No match.':'Nothing here.'))]})}
 // A form in the window says a refusal inside itself, where it can be read, and keeps what was typed.
 function sends(request,done){const line=el('p',{class:'warn say',role:'alert'});let on=false
@@ -895,7 +904,7 @@ matchMedia('(prefers-color-scheme:dark)').addEventListener('change',dress);dress
 
 // ---- Search and commands ----
 let pi=0,found=[]
-function palette(){if(!S||$('dlg').open)return;const d=$('pal'),off=S.idle||S.paused,ul=el('ul',{role:'listbox',id:'pal-l'}),svc=S.dev.services.length>0
+function palette(){if(!S||down||$('dlg').open)return;const d=$('pal'),off=S.idle||S.paused,ul=el('ul',{role:'listbox',id:'pal-l'}),svc=S.dev.services.length>0
  const all=[['Add a task','plus',addTask,'N'],[S.idle?'Start building':off?'Resume building':'Pause building',off?'play':'pause',toggleBuild,'P'],!S.idle&&['Stop building','stop',stopAll,''],['The crew','ask',openTray,'C'],...['dash','tasks','usage','services','skills','events','settings'].map(k=>[TABS[k],k,()=>tab(k),'Page']),['Switch light or dark','moon',flip,''],['Appearance','look',looks,''],['Keyboard shortcuts','key',showKeys,'?'],['Refresh Midas','redo',reload,'Ctrl R'],
   svc&&['Start all services','play',()=>post(run('start')),'Services'],svc&&['Restart all services','redo',()=>post(run('restart')),'Services'],svc&&['Stop all services','stop',()=>post(run('stop')),'Services'],...PROJ().actions.map(a=>[a.name,'services',()=>doAct(a),'Services']),PROJ().open&&['Open '+PROJ().name,'link',()=>post({action:'open',what:'app'}),''],...S.features.filter(f=>f.status!=='deleted').map(f=>[f.title,['merged','already_done'].includes(f.status)?'merged':'doc',()=>openTask(f.id),f.id])].filter(Boolean)
  const run1=x=>{d.close();x&&x[2]()},paint1=()=>{ul.replaceChildren(...(found.length?found.map((x,n)=>el('li',{},el('button',{role:'option',tabindex:-1,'aria-selected':String(n===pi),id:'pal-'+n,onclick:()=>run1(x)},ic(x[1]),el('span',{},x[0]),el('span',{class:'mut'},x[3])))):[el('li',{class:'mut',style:'padding:14px'},'Nothing found')]));i.setAttribute('aria-activedescendant','pal-'+pi);ul.querySelector('[aria-selected=true]')?.scrollIntoView({block:'nearest'})}
@@ -916,7 +925,7 @@ const setSlim=()=>{R.classList.toggle('slim',!phone()&&(slim||innerWidth<=1180))
 function glide(){const b=document.querySelector('.tabs [aria-selected=true]'),i=$('ind');i.style.opacity=b?1:0;if(b){i.style.width=b.offsetWidth+'px';i.style.height=b.offsetHeight+'px';i.style.transform=`translate(${b.offsetLeft}px,${b.offsetTop}px)`}}
 let entering;function paint(n){const m=$('main'),was=current,moved=n!==was;if(moved){m.scrollTop=0;shown='';if($('pal').open)$('pal').close()}current=n;if(!$('dlg').open)m.focus({preventScroll:true});if(n==='services'){accKey=null;health()}sessionStorage.setItem('menu-at',JSON.stringify([n,taskId]));for(const t of[...KEYS,'task'])$('p-'+t).hidden=t!==n;for(const t of KEYS){const on=t===n||n==='task'&&t==='tasks';$('tab-'+t).setAttribute('aria-selected',on);$('tab-'+t).tabIndex=on?0:-1}glide()
  if(moved){closeTray();m.classList.add('enter');clearTimeout(entering);entering=setTimeout(()=>m.classList.remove('enter'),1600);if(!still()){const o=[...KEYS.slice(0,2),'task',...KEYS.slice(2)],d=o.indexOf(n)<o.indexOf(was)?-1:1;m.animate([{opacity:0,transform:`translateX(${d*34}px)`},{opacity:1,transform:'none'}],{duration:320,easing:'cubic-bezier(.2,.9,.3,1)'})}}
- if(S&&S.v>=8){render(S);tick()}}
+ if(S&&S.v>=8){render(S);quieten();tick()}}
 const show=n=>{if(current!==n||n==='task')history.pushState({n,id:taskId,from:1},'');paint(n)},tab=n=>show(TABS[n]?n:n==='help'?'services':'dash')
 onpopstate=e=>{const s=e.state||{n:'dash'};if(s.n==='task'&&s.id!==taskId)emptyTask();taskId=s.id||taskId;paint(s.n)}
 $('find').oninput=()=>S&&tasks(S);$('new').onclick=$('new2').onclick=()=>S&&addTask()
@@ -930,7 +939,7 @@ new ResizeObserver(glide).observe($('tabs'))
 // ---- Keys and swipes on the top card ----
 const card1=()=>current==='dash'?document.querySelector('.top1'):current==='task'?document.querySelector('#t-ask .ask'):null
 document.addEventListener('keydown',e=>{const t=e.target,k=e.key.toLowerCase(),cmd=e.metaKey||e.ctrlKey;if(e.key===','&&cmd){e.preventDefault();return looks()}if(k==='r'&&e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey){e.preventDefault();return e.repeat||reload()}if(cmd&&k==='k'){e.preventDefault();return $('pal').open?$('pal').close():palette()}
- if(e.key==='Escape'&&!$('tray').hidden&&!$('dlg').open)return closeTray();if(cmd||e.altKey||e.repeat||holding||!S||S.v<8||$('dlg').open||$('pal').open||t.matches?.('input:not([type=checkbox]),textarea,select,[contenteditable]'))return
+ if(e.key==='Escape'&&!$('tray').hidden&&!$('dlg').open)return closeTray();if(cmd||e.altKey||e.repeat||holding||down||!S||S.v<8||$('dlg').open||$('pal').open||t.matches?.('input:not([type=checkbox]),textarea,select,[contenteditable]'))return
  const go={n:addTask,p:toggleBuild,s:rail,c:openTray,'?':showKeys,'/':palette}[k];if(go){e.preventDefault();return go()}const c=card1();if(!c)return
  if(current==='dash'&&(k==='j'||k==='k')){const d=deckOf(S),i=d.indexOf(topOf(S));e.preventDefault();return seeCard(nkey(d[(i+(k==='j'?1:-1)+d.length)%d.length]))}if(current==='dash'&&k==='e'){const n=topOf(S);return n.feature&&n.feature!=='QUEUE'&&openTask(n.feature)}
  const b=c.querySelector(`[data-key="${CSS.escape(k.toUpperCase())}"]`);if(b&&!b.disabled){e.preventDefault();b.click()}})
@@ -939,18 +948,45 @@ document.addEventListener('pointerdown',e=>{px=e.clientX;py=e.clientY;swiped=fal
 document.addEventListener('pointermove',e=>{if(!still())for(const p of document.querySelectorAll('.logo .pu,.peek .pu')){const r=p.ownerSVGElement.getBoundingClientRect(),dx=e.clientX-r.left-r.width/2,dy=e.clientY-r.top-r.height/2,l=Math.hypot(dx,dy)||1;p.setAttribute('transform',`translate(${(dx/l*2.2).toFixed(1)} ${(dy/l*2.4).toFixed(1)})`)}
  if(!swp)return;const d=e.clientX-swp.x,v=Math.abs(e.clientY-swp.y);if(!swp.on){if(swp.mouse&&e.target.closest?.('p,h2,li')&&!swp.free){swp=null;return}swp.free=1;if(Math.abs(d)<8||v>Math.abs(d)){if(v>14)swp=null;return}swp.on=1;try{swp.c.setPointerCapture(swp.id)}catch{}swp.c.classList.remove('in','backto');swp.c.classList.add('drag1');getSelection().removeAllRanges()}
  swp.d=d;const[y,l]=swp.c.querySelectorAll('.stamp');swp.c.style.transform=`translate(${d}px,${Math.abs(d)*.05}px) rotate(${d*.022}deg)`;y.style.opacity=Math.max(0,Math.min(1,(d-30)/90));l.style.opacity=Math.max(0,Math.min(1,(-d-30)/90))})
-function dropped1(e){if(!swp)return;const{c,d,on}=swp;swp=null;if(!on)return;c.classList.remove('drag1');c.querySelectorAll('.stamp').forEach(s=>s.style.opacity=0);if(!c.isConnected)return;const n=topOf(S);if(e.type==='pointerup'&&d<-130&&S.needs.length>1)return putLast(nkey(n),c);c.classList.add('backto');c.style.transform='';if(e.type==='pointerup'&&d>130)(c.querySelector('[data-yes]')||c.querySelector('[data-key=A]'))?.click()}
+function dropped1(e){if(!swp)return;const{c,d,on}=swp;swp=null;if(!on)return;c.classList.remove('drag1');c.querySelectorAll('.stamp').forEach(s=>s.style.opacity=0);if(!c.isConnected)return;const n=topOf(S);if(e.type==='pointerup'&&d<-130&&S.needs.length>1)return putLast(nkey(n),c);c.classList.add('backto');c.style.transform='';if(e.type==='pointerup'&&d>130&&!down)(c.querySelector('[data-yes]')||c.querySelector('[data-key=A]'))?.click()}
 addEventListener('pointerup',dropped1);addEventListener('pointercancel',dropped1)
 
 // ---- The program's state, every two seconds ----
 let busy=false,again=false,mrs={}
-async function tick(){if(busy){again=true;return}busy=true;try{await refresh()}finally{busy=false;if(again){again=false;tick()}}}
+// ---- When Midas does not answer. Two misses in a row, at least a second apart, because a button press asks too. ----
+const APP=R.dataset.shell,RELOAD=`Choose Reload in the View menu (${APP==='mac'?'⌘R':'Ctrl+R'}).`
+const WHY={gone:['Midas does not answer.','What you see is from before. '+(APP?RELOAD:"If you closed Midas, or this stays, open it again from your apps or run `midas` in your project's folder.")],
+ old:['This window is out of date.','Midas was started again since. '+(APP?RELOAD:"Close this window and open Midas from your apps, or run `midas` in your project's folder.")]}
+// Boxes that scroll stay usable, so only what is in them and beside them is switched off. The crew's tray can still be closed.
+const SCROLLS='.board,.cards,.scroll,.docu,.mapbox,pre,#trayx',freeze=e=>{if(e.matches(SCROLLS)||e.querySelector(SCROLLS)){e.inert=false;[...e.children].forEach(freeze)}else e.inert=true}
+// Also after something is drawn while there is no answer. Never #tabs: its `inert` means that a new version is ready.
+function quieten(){if(!down)return;[...$('main').children,...$('tray').children,...document.querySelectorAll('#nowb,#new,#palb,#isl .rb')].forEach(freeze);const a=document.activeElement;if(a?.closest('[inert]')){kept=a;a.blur()}}
+const lift=()=>{const e=$('offline');if(down){e.hidePopover();e.showPopover()}}
+new ResizeObserver(()=>document.body.style.setProperty('--off',$('offline').offsetHeight+'px')).observe($('offline'))
+function offline(why){const e=$('offline')
+ if(!why){misses=0;if(!down)return;down='';e.hidePopover();document.body.classList.remove('away');document.querySelectorAll('[inert]:not(#tabs)').forEach(x=>x.inert=false)
+  if(kept?.isConnected&&[document.body,$('main')].includes(document.activeElement))kept.focus({preventScroll:true});kept=null;toast('Connected again.');return}
+ if(!misses||Date.now()-missAt>1000){misses++;missAt=Date.now()}if(misses<2)return
+ const first=!down,same=why===down;down=why;quieten();if(same)return
+ const[head,text]=WHY[why];e.replaceChildren(el('strong',{},head),' ',...text.split('`').map((t,i)=>i%2?el('code',{},t):t))
+ document.body.classList.add('away');if(first)e.showPopover();delete seen.phase;delete seen.isl;for(const x of[$('phase'),document.querySelector('#isl em')])if(x&&x.textContent!=='Not connected')x.textContent='Not connected'
+ // Said from inside an open window, because a screen reader hears nothing outside it.
+ const say=el('div',{class:'sr',role:'alert'});([$('dlg'),$('pal')].find(d=>d.open)||document.body).append(say);setTimeout(()=>say.textContent=`${head} ${text.replaceAll('`','')}`,100);setTimeout(()=>say.remove(),8000)}
+async function tick(){if(busy){again=true;return}busy=true;let more;try{more=await refresh()}finally{busy=false;if(again){again=false;tick()}}await more?.()}
+// Not under `busy`: a slow page must not hold up the next look at /state.
+const clocks=()=>document.querySelectorAll('[data-dl]').forEach(e=>{const left=Math.max(0,Math.round((+e.dataset.dl-S.now)/60));e.textContent=`${left} minutes left. Then ${e.dataset.to==='skip'?'the task is set aside until you answer':'the recommendation is used'}.`})
+const going=new Set,anew=new Set
+async function detail(){const id=taskId,k=current==='task'?'/task/'+id:['usage','skills'].includes(current)?'/'+current:'';if(!k)return;if(going.has(k)){anew.add(k);return}going.add(k)
+ try{if(k==='/skills')await skills(S);else{const d=await get(k,30000);if(k==='/usage'){U=d;usage()}else if(id===taskId){T=d;task(S);clocks()}}}
+ catch(e){if(e===403&&current==='task'&&id===taskId){delete seen['t-head'];$('t-head').textContent='This task is not on the list.'}}
+ finally{quieten();going.delete(k);if(anew.delete(k))tick()}}
 // The bar on the other pages: what the first thing that holds up work is, and what its button says.
 const barOf=n=>{const at=n.feature&&n.feature!=='QUEUE'?n.feature+': ':'',name=`${n.feature} ${n.title}`,see='See what happened';return{question:[`${at}the ${n.who} asked you a question`,'Answer'],approve:[`${at}the ${n.step} waits for your OK`,'Review'],failed:[`${name} failed`,see],push:[`Pushing ${name} did not work`,see],land:[['after','restart'].includes(n.step)?`Something after the merge of ${name} did not work`:`${name} was not merged`,see],program:[capped(n.text)?"today's spending limit is reached":'the program stopped itself',see]}[n.kind]||[`${at}something failed`,see]}
 // Everything that needs only the state. The rest is fetched in refresh().
 const todoOf=s=>s.needs.filter(n=>n.now||n.kind!=='merge').length
 function render(s){side(s);dev(s);if(current==='dash')home(s);if(current==='tasks')tasks(s);if(current==='settings')settings(s);if(current==='events')history_(s);if(current==='task'&&T?.id===taskId)task(s)}
-async function refresh(){let s;const lost=t=>{for(const k of['phase','banner'])delete seen[k];$('phase').textContent=t;$('banner').replaceChildren(el('div',{class:'card row',role:'alert'},bud('midas','waiting',1),t))};try{s=await get('/state')}catch(e){return lost(typeof e==='number'?'This window has an old key. Close it and open Midas again.':'Not connected. If this stays, open Midas again.')}
+async function refresh(){let s;try{s=await get('/state',8000);if(!s||typeof s!=='object')throw 0}catch(e){return offline(e===403?'old':'gone')}
+ offline('')
  if(!(s.v>=8)){$('tabs').inert=true;$('phase').textContent='An update is ready';for(const t of[...KEYS,'task'])$('p-'+t).hidden=true;draw('banner',['update'],()=>el('div',{class:'card none'},pic('midas','happy'),el('h2',{},'A new version of Midas is ready'),el('p',{},'Loading it stops the agents for a moment. They continue from the same point when you press Start building. Your tasks, branches and services are not touched.'),btn('Load the new version',{action:'stop'},'p','redo')));return}
  const back=$('tabs').inert,first=!S;S=s;if(back){$('tabs').inert=false;delete seen.banner;paint(current)}
  if(first)for(const k in seen)if(k.startsWith('c-')||k==='map')delete seen[k];const lim=(s.limit.until||0)>s.now,hot=s.needs.filter(n=>n.now)
@@ -960,10 +996,8 @@ async function refresh(){let s;const lost=t=>{for(const k of['phase','banner'])d
  draw('held',[hot.map(n=>[n.kind,n.feature,n.title,n.step,n.text]),quiet&&rv,away],()=>!away?null:hot.length>0?el('div',{class:'held'},ic('you'),el('span',{},barOf(hot[0])[0]+(hot.length>1?`, and ${hot.length-1} more`:'')),el('button',{class:'push',onclick:goNeed},barOf(hot[0])[1])):quiet&&el('div',{class:'held calm'},ic('you'),`${s.idle?'Building is off':'Building is paused'}. ${rv===1?'One task is':rv+' tasks are'} ready for your review.`,el('button',{class:'push',onclick:goNeed},'Review'),el('button',{class:'x',onclick:()=>{sessionStorage.setItem('menu-later',s.paused+rv);tick()}},'Later')))
  for(const f of s.features){const st=f.git&&(f.git.busy?'working':f.git.failed?'failed':'ok');if(mrs[f.id]==='working'&&st!=='working'&&!f.land?.on)toast(st==='failed'?`Pushing ${f.id} did not work. Its page says why.`:`${f.id} is on GitLab.`);mrs[f.id]=f.land?.on?null:st}
  draw('proj',PROJ().name,()=>PROJ().name==='Midas'?'Its own project':PROJ().name);render(s);crafted(s)
- if(current==='skills')await skills(s);if(current==='services'){logs();help(s)}
- if(current==='usage'){try{U=await get('/usage');usage()}catch{}}
- if(current==='task'){const id=taskId;try{const t=await get('/task/'+id);if(id===taskId){T=t;task(s)}}catch{$('t-head').textContent='This task is not on the list.'}}
- document.querySelectorAll('[data-dl]').forEach(e=>{const left=Math.max(0,Math.round((+e.dataset.dl-s.now)/60));e.textContent=`${left} minutes left. Then ${e.dataset.to==='skip'?'the task is set aside until you answer':'the recommendation is used'}.`})}
+ if(current==='services'){logs();help(s)}
+ clocks();return detail}
 shell();setSlim();try{const[n,id]=JSON.parse(sessionStorage.getItem('menu-at'));taskId=id;current=n==='task'&&id||KEYS.includes(n)?n:'dash'}catch{}
 history.replaceState({n:current,id:taskId},'');paint(current);tick();setInterval(tick,2000)
 </script></body></html>
