@@ -607,6 +607,31 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
                 "fails": mine.iter().map(|x| x.fails).sum::<i64>(), "agents": mine.iter().map(|x| &x.agent).collect::<BTreeSet<_>>()})
         })
         .collect();
+    let gate = f
+        .waiting()
+        .map(|g| merged(json!(g), json!({"sum": summary(&s.project, f, &g.step)})));
+    let askable: Vec<Value> = f
+        .agents
+        .iter()
+        .filter(|(_, a)| a.session.is_some())
+        .map(|(n, _)| json!({"name": n, "title": title(&s.project, n), "memory": memory(runs, n)}))
+        .collect();
+    json!({"id": f.id, "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": documents(f), "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
+        "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
+        "events": s.events.iter().filter(|e| e.get(18..).is_some_and(|x| x.starts_with(&f.id))).collect::<Vec<_>>(), "tips": []})
+}
+
+/// How many tokens an agent carries with it. Asking it a question means reading them all again.
+fn memory(runs: &[&Row], agent: &str) -> i64 {
+    runs.iter()
+        .rev()
+        .filter(|x| x.agent == agent)
+        .find_map(|x| x.memory.filter(|m| *m > 0))
+        .unwrap_or(0)
+}
+
+/// The task's documents that are worth opening, as `file` and `name`, in the order the page lists them.
+pub fn documents(f: &Feature) -> Vec<Value> {
     let work = f.work();
     let mut docs: Vec<Value> = DOCS
         .iter()
@@ -630,27 +655,7 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
             .iter()
             .map(|n| json!({"file": format!("lanes/{n}.md"), "name": format!("What {n} did")})),
     );
-    let gate = f
-        .waiting()
-        .map(|g| merged(json!(g), json!({"sum": summary(&s.project, f, &g.step)})));
-    let askable: Vec<Value> = f
-        .agents
-        .iter()
-        .filter(|(_, a)| a.session.is_some())
-        .map(|(n, _)| json!({"name": n, "title": title(&s.project, n), "memory": memory(runs, n)}))
-        .collect();
-    json!({"id": f.id, "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": docs, "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
-        "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
-        "events": s.events.iter().filter(|e| e.get(18..).is_some_and(|x| x.starts_with(&f.id))).collect::<Vec<_>>(), "tips": []})
-}
-
-/// How many tokens an agent carries with it. Asking it a question means reading them all again.
-fn memory(runs: &[&Row], agent: &str) -> i64 {
-    runs.iter()
-        .rev()
-        .filter(|x| x.agent == agent)
-        .find_map(|x| x.memory.filter(|m| *m > 0))
-        .unwrap_or(0)
+    docs
 }
 
 /// One of the task's documents. Never a file from anywhere else.
@@ -719,6 +724,39 @@ mod tests {
         assert_eq!(
             ["a.md", "../secret.md", "b.txt", "none.md"].map(|n| document(&f, n)),
             ["A", "Not found.", "Not found.", "Not found."].map(String::from)
+        );
+    }
+
+    #[test]
+    fn documents_are_listed_in_order() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("lanes")).unwrap();
+        let long = "x".repeat(61);
+        for (p, t) in [
+            ("plan.md", long.as_str()),
+            ("brief.md", &long),
+            ("decisions.md", "#"),
+            ("lanes/B-1.md", "B"),
+            ("lanes/A-1.md", "A"),
+            ("lanes/x.txt", "x"),
+        ] {
+            std::fs::write(d.path().join(p), t).unwrap();
+        }
+        let mut f = Feature::new("A", "t", "", "", &[]);
+        f.work = Some(d.path().to_string_lossy().into());
+        assert_eq!(
+            documents(&f),
+            [
+                json!({"file": "brief.md", "name": "Brief"}),
+                json!({"file": "plan.md", "name": "Plan"}),
+                json!({"file": "lanes/A-1.md", "name": "What A-1 did"}),
+                json!({"file": "lanes/B-1.md", "name": "What B-1 did"}),
+            ]
+        );
+        f.work = None;
+        assert!(
+            documents(&f).is_empty(),
+            "a task without a work folder has documents"
         );
     }
 }
