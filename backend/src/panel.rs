@@ -697,6 +697,7 @@ fn memory(runs: &[&Row], agent: &str) -> i64 {
 }
 
 /// The task's documents that are worth opening, as `file` and `name`, in the order the page lists them.
+/// The task's page, the reader and the search all list these.
 pub fn documents(f: &Feature) -> Vec<Value> {
     let work = f.work();
     let mut docs: Vec<Value> = DOCS

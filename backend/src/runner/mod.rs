@@ -598,6 +598,22 @@ impl Runner {
         out
     }
 
+    /// Every task's documents, for the search. Deleted tasks are left out.
+    pub fn docs(&self) -> Value {
+        // the lock is let go before the disk is read, so that a slow disk does not hold up the loop
+        let tasks: Vec<Feature> = {
+            let c = self.lock();
+            c.ordered()
+                .filter(|f| !f.is(&["deleted"]))
+                .cloned()
+                .collect()
+        };
+        tasks
+            .iter()
+            .map(|f| json!({"id": f.id, "docs": panel::documents(f)}))
+            .collect()
+    }
+
     pub fn usage_view(&self) -> Value {
         let (program, found) = (panel::program_runs(&self.lock().s), self.found());
         let mut steps = crate::usage::step_names();

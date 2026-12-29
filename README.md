@@ -128,6 +128,8 @@ An example with two repositories in one folder:
 
 The **sidebar** leads to every page and shows the crew and the task that is being built, with a button to pause. It can be narrowed to icons. On a phone it is a bar at the bottom.
 
+**Search**, in the sidebar (or ⌘K on macOS, Ctrl+K elsewhere; both work everywhere), finds any task, page or document and does the common things: start or pause building, add a task, open a task's branch in your code editor.
+
 **Home**
 - The stage on top shows King Midas and his crew at work: who is busy, who rests, and the finished tasks as bars of gold. Once two tasks are finished, it also says about how much work is left on the one being built. Click a figure to go there. Below it are the cards that wait for you, and beside them what comes next, today's spending, your Claude usage and the latest events.
 - The cards lie in a pile. *Later* puts one at the back; a swipe to the right takes the gold button, one to the left is *Later*.
@@ -238,7 +240,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 - *Budgets and limits* changes budgets, limits, the time to answer a question, the rounds of fixing, the free disk space to keep and the usage level at which Midas waits. *Save* writes all changes to `config.json` or, if one value is wrong, none of them. They are used from the next step on, without a restart; an agent that is running keeps its budget. Other projects that are running use them from their next start. Folders, models, priorities and the budgets that are not listed there are changed in `config.json` itself and apply at the next start.
 - The daily spending limit, desktop alerts, auto mode and the list of keys are there too.
 
-**Keys**: ⌘K or Ctrl+K finds a task, page or command. `?` lists the others, such as `J` and `K` for the next and previous card, `A` for its gold button, `L` for *Later*, `N` for a new task and `P` to pause. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
+**Keys**: ⌘K or Ctrl+K finds a task, page, document or command. `?` lists the others, such as `J` and `K` for the next and previous card, `A` for its gold button, `L` for *Later*, `N` for a new task and `P` to pause. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
 
 ### Auto mode
 

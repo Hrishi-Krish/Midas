@@ -174,7 +174,9 @@ dialog.read{padding:0;overflow:hidden}dialog.read[open]{display:flex;flex-direct
 #budgets:empty{display:none}#budgets .set2{margin-top:18px}#budgets code{overflow-wrap:anywhere}#budgets input{width:104px;text-align:right}#budgets>button{margin-top:12px}
 .looks{display:grid;grid-template-columns:repeat(auto-fit,minmax(122px,1fr));gap:12px;margin:16px 0}.looks button,.looks button:hover{display:block;padding:0;overflow:hidden;text-align:left;background:var(--sheet);color:var(--ink);border-radius:20px;box-shadow:none;transition:transform .4s var(--spring)}.looks button:hover{transform:translateY(-4px)}.looks [aria-pressed=true]{outline:3px solid var(--gold);outline-offset:2px}.looks span{display:block;padding:9px 14px;font-weight:660}.looks small{display:block;font-weight:400;color:var(--mut);font-size:12px;line-height:1.35}.shot{display:grid;grid-template-columns:32px 1fr;gap:8px;height:92px;padding:7px}.shot .a{border-radius:9px;background:linear-gradient(var(--st1),var(--st2));padding:9px 6px;display:grid;gap:5px;align-content:start}.shot .a i{height:5px;border-radius:2px;background:#ffffff59}.shot .a i:first-child{background:var(--gold)}.shot .z{display:grid;gap:5px;align-content:start}.shot .z b{height:28px;border-radius:8px;background:linear-gradient(90deg,var(--st1),var(--st2))}.shot .z em{height:22px;border-radius:7px;background:var(--card)}.shot .z u{display:flex;gap:4px}.shot .z u i{width:28px;height:10px;border-radius:4px;background:var(--gold)}.shot .z u i+i{background:var(--keyfill)}.shot .z u i+i+i{background:var(--livefill)}
 .o3{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:16px 30px}.o3 p{color:var(--mut);margin-bottom:9px}.keys{display:grid;grid-template-columns:1fr 1fr;gap:0 32px;margin-top:10px}.keys div{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--line)}
-#pal{padding:0;margin-top:13vh;overflow:hidden}#pal input{width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:17px 22px;font-size:16px;background:none;outline:0}#pal ul{max-height:46vh;overflow-y:auto;padding:8px}#pal li{padding:0;list-style:none}#pal li button{width:100%;justify-content:flex-start;gap:12px;border:0;box-shadow:none;background:none;padding:9px 14px;transform:none}#pal li svg.i{color:var(--mut)}#pal li .mut{margin-left:auto;font-size:12.5px;font-weight:400;white-space:nowrap}#pal li span:first-of-type{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#pal li [aria-selected=true]{background:var(--keysoft)}
+#pal{padding:0;width:min(640px,94vw);margin-top:10vh;overflow:hidden}.palbox{display:flex;flex-direction:column;max-height:min(70vh,560px)}#pal input{flex:none;width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:17px 22px;font-size:16px;background:none;outline:0}
+#palist{overflow-y:auto;min-height:0;padding:8px;outline:0}#palist:empty{padding:0}#palist>div{display:flex;gap:12px;align-items:center;padding:9px 14px;border-radius:12px;cursor:default}#palist svg.i{color:var(--mut)}#palist span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#palist .pt{flex:1 1 auto}#palist .pn{flex:0 1 auto;max-width:50%;font-size:12.5px}#palist .pk{flex:none;width:74px;text-align:right;font-size:12.5px}
+#palist [aria-selected=true]{background:var(--keysoft)}#palist [aria-selected=true] :is(.mut,svg.i){color:inherit}.palsay{padding:10px 22px}.palsay:empty{padding:0}.palfoot{flex:none;padding:9px 22px;border-top:1px solid var(--line);font-size:12.5px}@media(max-width:640px){#palist .pk{display:none}}
 ::view-transition-group(*){animation-duration:.42s;animation-timing-function:cubic-bezier(.25,.9,.3,1)}::view-transition-old(main){animation:vo .18s both}::view-transition-new(main){animation:vn .34s .05s both cubic-bezier(.2,.9,.3,1)}@keyframes vo{to{opacity:0;transform:translateX(calc(var(--dir,1)*-34px))}}@keyframes vn{from{opacity:0;transform:translateX(calc(var(--dir,1)*46px))}}
 .theming::view-transition-group(*),.theming::view-transition-old(root){animation:none}.theming::view-transition-new(root){animation:reveal .65s cubic-bezier(.4,0,.2,1)}@keyframes reveal{from{clip-path:circle(0 at var(--rx) var(--ry))}to{clip-path:circle(150vmax at var(--rx) var(--ry))}}.theming :is(main,.side){view-transition-name:none}
 /* the menu of a task, and the button that opens it */
@@ -216,12 +218,12 @@ html{overflow-x:clip}
 @media(min-width:1700px){.bento>.r2{grid-template-rows:auto 1fr}.bento>.r2:has(#held2:not([hidden])){grid-template-rows:auto auto 1fr}}
 .side .quick .fnd{color:#fff;background:#0003}.side .quick .fnd:hover{background:#0005}.side .fnd kbd{color:#fff;background:#0004}
 .side .autoon,.side .autoon:hover{background:#0006;color:color-mix(in oklab,var(--goldhi),#fff 25%)}#crewl .w .t,#crewl .y .t{color:color-mix(in oklab,var(--goldhi),#fff 45%)}
-#pal li::before{content:none}#pal li{padding-left:0}@media(min-width:861px) and (max-height:700px){.slim .side .nowc .ring,.slim .side .foot #moon,.slim .side .foot #keysb{display:none}.slim .side .tabs button{min-height:36px;height:36px}}
+@media(min-width:861px) and (max-height:700px){.slim .side .nowc .ring,.slim .side .foot #moon,.slim .side .foot #keysb{display:none}.slim .side .tabs button{min-height:36px;height:36px}}
 .settling{margin-bottom:var(--gap)}.settling .row svg{width:48px;height:48px;flex:none}.settling p{margin-top:8px}
 .k{grid-template-columns:minmax(0,1fr)}.k .row{min-width:0}.k .pill{white-space:normal;max-width:100%;text-align:left}.k .btns :is(button,a){max-width:100%;white-space:normal}
 </style></head><body>
 <nav class="side" aria-label="Midas" data-tauri-drag-region="deep"><div class="brand"><button class="logo" id="logo" title="Midas, home"></button><button class="ib fd" id="rail" title="Smaller or larger sidebar (S)" aria-label="Smaller or larger sidebar"></button></div>
-<div class="quick"><button class="fnd" id="palb" title="Search and commands" aria-label="Search and commands"></button><button class="ad" id="new" title="Add a task (N)" aria-label="Add a task"></button></div>
+<div class="quick"><button class="fnd" id="palb" title="Search and commands" aria-label="Search and commands" aria-keyshortcuts="Control+K Meta+K"></button><button class="ad" id="new" title="Add a task (N)" aria-label="Add a task"></button></div>
 <div class="tabs" role="tablist" aria-label="Sections" aria-orientation="vertical" aria-owns="tab-settings" id="tabs"><i class="ind" id="ind"></i></div>
 <section id="crewl" aria-label="The crew"></section>
 <section class="nowc" aria-label="Building"><div class="h"><button class="tx" id="nowt" title="The crew"><b id="nown">Midas</b><em id="phase" role="status">Connecting…</em></button><span id="nowb"></span></div><div id="nows"></div></section>
@@ -1075,14 +1077,6 @@ const lookCard=()=>draw('set-look',[{...R.dataset}],()=>[el('h2',{},'Appearance'
 const looks=()=>{tab('settings');$('main').scrollTop=0}
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change',dress);dress()
 
-// ---- Search and commands ----
-let pi=0,found=[]
-function palette(){if(!S||down||$('dlg').open)return;menu?.close(true);const d=$('pal'),off=S.idle||S.paused,ul=el('ul',{role:'listbox',id:'pal-l'}),svc=S.dev.services.length>0
- const all=[['Add a task','plus',addTask,'N'],[S.idle?'Start building':off?'Resume building':'Pause building',off?'play':'pause',toggleBuild,'P'],!S.idle&&['Stop building','stop',stopAll,''],['The crew','ask',openTray,'C'],...['dash','tasks','usage','services','skills','events','settings'].map(k=>[TABS[k],k,()=>tab(k),'Page']),['Switch light or dark','moon',flip,''],['Appearance','look',looks,''],['Budgets and limits','settings',()=>{tab('settings');limits().then(()=>LIMITS.scrollIntoView())},''],['Keyboard shortcuts','key',showKeys,'?'],['Refresh Midas','redo',reload,'Ctrl R'],
-  svc&&['Start all services','play',()=>post(run('start')),'Services'],svc&&['Restart all services','redo',()=>post(run('restart')),'Services'],svc&&['Stop all services','stop',()=>post(run('stop')),'Services'],...PROJ().actions.map(a=>[a.name,'services',()=>doAct(a),'Services']),PROJ().open&&['Open '+PROJ().name,'link',()=>post({action:'open',what:'app'}),''],...S.features.filter(f=>f.status!=='deleted').map(f=>[f.title,['merged','already_done'].includes(f.status)?'merged':'doc',()=>openTask(f.id),f.id])].filter(Boolean)
- const run1=x=>{d.close();x&&x[2]()},paint1=()=>{ul.replaceChildren(...(found.length?found.map((x,n)=>el('li',{},el('button',{role:'option',tabindex:-1,'aria-selected':String(n===pi),id:'pal-'+n,onclick:()=>run1(x)},ic(x[1]),el('span',{},x[0]),el('span',{class:'mut'},x[3])))):[el('li',{class:'mut',style:'padding:14px'},'Nothing found')]));i.setAttribute('aria-activedescendant','pal-'+pi);ul.querySelector('[aria-selected=true]')?.scrollIntoView({block:'nearest'})}
- const i=el('input',{type:'text',placeholder:'Find a task or run a command','aria-label':'Find a task or run a command',role:'combobox','aria-expanded':'true','aria-controls':'pal-l',autocomplete:'off',spellcheck:'false',oninput:()=>{const q=i.value.trim().toLowerCase().split(/\s+/);found=all.filter(x=>q.every(w=>(x[0]+' '+x[3]).toLowerCase().includes(w))).slice(0,40);pi=0;paint1()},onkeydown:e=>{const by={ArrowDown:1,ArrowUp:-1}[e.key];if(by&&found.length){e.preventDefault();pi=(pi+by+found.length)%found.length;paint1()}if(e.key==='Enter'){e.preventDefault();run1(found[pi])}}})
- d.replaceChildren(i,ul);i.oninput();d.showModal();i.focus()}
 // Loads the page again, in the same place. When Midas does not answer it stays: the window would only show the browser's error.
 const reload=async()=>{try{await fetch('/',{cache:'no-store'})}catch{return toast('Midas does not answer, so the page was not loaded again. Open Midas again if it is closed.')}location.reload()}
 const toggleBuild=()=>S.idle||S.paused?post({action:'resume'},'Back to work.'):post({action:'pause'},pausedMsg)
@@ -1111,6 +1105,50 @@ LIMITS.onsubmit=async e=>{e.preventDefault();if(saving)return
  if(ok)for(const[i,text]of sent)i.defaultValue=text
  else edited().find(i=>!i.validity.valid)?.focus()}
 
+// ---- Search and commands on Ctrl or Cmd+K. A command runs only after the box has closed. ----
+let DOCS={}   // each task's documents, read when the box opens
+const EDITOR='vs code vscode editor cursor zed sublime'
+// kind and icon, the text, what it does; note is shown beside it, more is only searched, typed means only after typing
+function commands(s){const xs=[],add=(kind,icon,name,run,{note='',more='',heads=[name],typed}={})=>xs.push({key:[kind,name,note].join('|'),kind,icon,name,run,note,more,heads,typed})
+ const f=current==='task'&&s.features.find(x=>x.id===taskId),full=x=>`${x.id} ${x.title}`,latest=x=>S.features.find(y=>y.id===x.id)||x,open=(what,x)=>()=>post({action:'open',what,feature:x.id})
+ if(f){const more=full(f),go={ready:'Start now',paused:'Continue now',skipped:'Continue now',failed:'Try again'}[f.status]
+  if(go)add('This task','play',go,()=>start(latest(f)),{more})
+  if(f.branch){add('This task','link','Open the branch in your code editor',open('editor',f),{more:`${more} ${EDITOR}`});add('This task','link','Open the branch in a terminal',open('terminal',f),{more})}
+  for(const d of T&&T.id===f.id?T.docs:DOCS[f.id]||[])add('This task','doc',d.name,()=>read(f.id,d.file,d.name),{more})}
+ if(s.idle||s.paused)add('Do','play',s.idle?'Start building':'Resume building',()=>post({action:'resume'},'Back to work.'),{note:'P'});else add('Do','pause','Pause building',()=>post({action:'pause'},pausedMsg),{note:'P'})
+ if(!s.idle)add('Do','stop','Stop building',stopAll)
+ add('Do','plus','Add a task',addTask,{note:'N',more:'new'});if(s.needs.length)add('Do','you','Go to what needs you',goNeed)
+ add('Do','ask','The crew',openTray,{note:'C'})
+ for(const[m,[,i]]of Object.entries(VIEWS))add('Do',i,'Tasks as a '+m,()=>{tab('tasks');view(m)})
+ add('Do','moon','Switch light or dark',flip);add('Do','look','Appearance',looks,{more:'theme dark light'})
+ add('Do','settings','Budgets and limits',()=>{tab('settings');limits().then(()=>LIMITS.scrollIntoView())});add('Do','key','Keyboard shortcuts',showKeys,{note:'?'});add('Do','redo','Refresh Midas',reload,{note:'Ctrl R'})
+ for(const k of KEYS)add('Go to',k,TABS[k],()=>tab(k),{more:'page'})
+ if(s.dev.services.length)for(const[d,i,l]of[['start','play','Start all services'],['restart','redo','Restart all services'],['stop','stop','Stop all services']])add('Services',i,l,()=>post(run(d)))
+ for(const a of PROJ().actions)add('Services','services',a.name,()=>doAct(a))
+ if(PROJ().open)add('Services','link','Open '+PROJ().name,()=>post({action:'open',what:'app'}))
+ const rest=s.features.filter(x=>x.status!=='deleted')
+ for(const x of rest)add('Task',['merged','already_done'].includes(x.status)?'merged':'tasks',full(x),()=>openTask(x.id),{note:`${FEAT[x.status][1]}, ${x.tier}`,heads:[full(x),x.title]})
+ for(const x of rest)if(x!==f)for(const d of DOCS[x.id]||[])add('Document','doc',d.name,()=>read(x.id,d.file,d.name),{note:full(x)})
+ for(const x of rest)if(x!==f&&x.branch)add('Branch','link','Open in your code editor',open('editor',x),{note:full(x),more:EDITOR,typed:true})
+ return xs}
+// Every word has to occur. First what starts with the text, then where each word starts a word, then the rest. Among equals tasks come first, so that a number or title never marks a command; otherwise the order stays.
+function matches(all,q){if(!q)return all.filter(x=>!x.typed);const ws=q.split(/\s+/),starts=(t,w)=>{for(let i=t.indexOf(w);i>=0;i=t.indexOf(w,i+1))if(!i||!/[\p{L}\p{N}]/u.test(t[i-1]))return true;return false}
+ return all.map(x=>{const t=[x.name,x.more,x.kind==='Task'?'':x.note].join(' ').toLowerCase();return[x,!ws.every(w=>t.includes(w))?-1:x.heads.some(h=>h.toLowerCase().startsWith(q))?0:ws.every(w=>starts(t,w))?1:2]}).filter(x=>x[1]>=0).sort((a,b)=>a[1]-b[1]||(b[0].kind==='Task')-(a[0].kind==='Task')).map(x=>x[0])}
+function palette(){const d=$('pal');if(d.open)return d.close();if(!S||down||$('tabs').inert||$('dlg').open)return;menu?.close(true)
+ const s=S,from=document.activeElement?.id;let all=commands(s),shown=[],at=0,todo=null,mouse=null
+ const i=el('input',{id:'palin',type:'text',role:'combobox','aria-label':'Search and commands','aria-controls':'palist','aria-autocomplete':'list',autocomplete:'off',spellcheck:'false',placeholder:'Find a task, a page or something to do'}),ul=el('div',{id:'palist',role:'listbox','aria-label':'Results',tabindex:-1}),say=el('div',{class:'mut palsay',role:'status'})
+ const run=x=>{if(todo)return;todo=x.run;d.close()}
+ const mark=scroll=>{[...ul.children].forEach((e,k)=>e.setAttribute('aria-selected',String(k===at)));const e=ul.children[at];if(e){i.setAttribute('aria-activedescendant',e.id);if(scroll)e.scrollIntoView({block:'nearest'})}else i.removeAttribute('aria-activedescendant')}
+ const over=k=>e=>{const p=e.screenX+','+e.screenY,moved=mouse&&mouse!==p;mouse=p;if(moved&&at!==k){at=k;mark()}}
+ const fill=keep=>{const hits=matches(all,i.value.trim().toLowerCase()),old=keep&&shown[at]?.key,k=hits.findIndex(x=>x.key===old);shown=hits.slice(0,50);if(k>49)shown[49]=hits[k];at=k<0?0:Math.min(k,49)
+  ul.replaceChildren(...shown.map((x,k)=>el('div',{role:'option',id:'pal-'+k,onclick:()=>run(x),onmousemove:over(k)},ic(x.icon),el('span',{class:'pt'},x.name),x.note&&el('span',{class:'mut pn'},x.note),el('span',{class:'mut pk'},x.kind))))
+  const more=hits.length-shown.length;say.textContent=!shown.length?'Nothing found. Try a task number or a word from its title.':more?`${more.toLocaleString()} more. Type to narrow it down.`:'';i.setAttribute('aria-expanded',String(shown.length>0));if(!keep)ul.scrollTop=0;mark(true)}
+ const keys=e=>{if(e.isComposing||e.keyCode===229)return;const by={ArrowDown:1,ArrowUp:-1}[e.key];if(by){e.preventDefault();if(shown.length){at=(at+by+shown.length)%shown.length;mark(true)}}else if(e.key==='Enter'){e.preventDefault();if(!e.repeat&&shown[at])run(shown[at])}}
+ const end=()=>{if(d.open)return;d.removeEventListener('close',end);if(document.activeElement===document.body)(from&&$(from)||$('main')).focus({preventScroll:true});todo?.()}
+ i.oninput=()=>fill();d.addEventListener('close',end)
+ d.replaceChildren(el('div',{class:'palbox',onkeydown:keys},i,ul,say,el('div',{class:'mut palfoot'},'↑ ↓ to choose, Enter to go, Esc to close')));d.showModal();fill();i.focus()
+ get('/docs').then(x=>{DOCS=Object.fromEntries(x.map(t=>[t.id,t.docs]));if(i.isConnected&&d.open){all=commands(s);fill(true)}}).catch(()=>{})}
+
 // ---- Frame ----
 const TABS={dash:'Home',tasks:'Tasks',usage:'Usage',services:'Services',skills:'Skills',events:'History',settings:'Settings'},KEYS=Object.keys(TABS)
 for(const k of KEYS){const foot=k==='settings',b=el('button',{role:'tab',id:'tab-'+k,class:foot?'ib':null,title:TABS[k],'aria-label':foot?TABS[k]:null,'aria-controls':'p-'+k,onclick:()=>tab(k),onkeydown:e=>{const d={ArrowDown:1,ArrowRight:1,ArrowUp:-1,ArrowLeft:-1}[e.key];if(d){e.preventDefault();const n=KEYS[(KEYS.indexOf(k)+d+KEYS.length)%KEYS.length];tab(n);$('tab-'+n).focus()}}},ic(k),!foot&&el('span',{},TABS[k]),k==='services'&&el('span',{class:'cnt',id:'cnt-services'}));foot?$('moon').before(b):$('tabs').append(b)}
@@ -1134,7 +1172,7 @@ new ResizeObserver(glide).observe($('tabs'))
 
 // ---- Keys and swipes on the top card ----
 const card1=()=>current==='dash'?document.querySelector('.top1'):current==='task'?document.querySelector('#t-ask .ask'):null
-document.addEventListener('keydown',e=>{const t=e.target,k=e.key.toLowerCase(),cmd=e.metaKey||e.ctrlKey;if(e.key===','&&cmd){e.preventDefault();return looks()}if(k==='r'&&e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey){e.preventDefault();return e.repeat||reload()}if(cmd&&k==='k'){e.preventDefault();return $('pal').open?$('pal').close():palette()}
+document.addEventListener('keydown',e=>{const t=e.target,k=e.key.toLowerCase(),cmd=e.metaKey||e.ctrlKey;if(e.key===','&&cmd){e.preventDefault();return looks()}if(k==='r'&&e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey){e.preventDefault();return e.repeat||reload()}if(cmd&&k==='k'&&!e.shiftKey&&!e.altKey){e.preventDefault();return e.repeat||palette()}
  if(e.key==='Escape'&&!$('tray').hidden&&!$('dlg').open)return closeTray();if(cmd||e.altKey||e.repeat||holding||down||menu||!S||S.v<8||$('dlg').open||$('pal').open||t.matches?.('input:not([type=checkbox]),textarea,select,[contenteditable]'))return
  const go={n:addTask,p:toggleBuild,s:rail,c:openTray,'?':showKeys,'/':palette}[k];if(go){e.preventDefault();return go()}const c=card1();if(!c)return
  if(current==='dash'&&(k==='j'||k==='k')){const d=deckOf(S),i=d.indexOf(topOf(S));e.preventDefault();return seeCard(nkey(d[(i+(k==='j'?1:-1)+d.length)%d.length]))}if(current==='dash'&&k==='e'){const n=topOf(S);return n.feature&&n.feature!=='QUEUE'&&openTask(n.feature)}
