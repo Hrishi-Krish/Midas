@@ -554,6 +554,7 @@ pub fn program_runs(s: &State) -> Vec<Row> {
             at: Some(t.at),
             ms: whole(1000.0 * (t.end.unwrap_or_else(now) - t.at - t.held.unwrap_or(0.0)).max(0.0)),
             wait: 0,
+            slowest: None,
             cost: 0.0,
             ok: true,
             cmds: 0,

@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::project::Project;
 use crate::re;
-use crate::util::{field, list, local, now, number, round, text, truthy, whole};
+use crate::util::{count, field, head, list, local, now, number, round, text, truthy, whole};
 
 pub const STEP: [(&str, &str); 12] = [
     ("triage", "Order the queue"),
@@ -109,6 +109,9 @@ pub struct Row {
     pub model: String,
     pub at: Option<f64>,
     pub wait: i64,
+    /// The slowest command and its time. Only for the findings.
+    #[serde(skip)]
+    pub slowest: Option<(String, i64)>,
     pub cost: f64,
     pub ok: bool,
     pub cmds: i64,
@@ -165,7 +168,6 @@ struct Run {
     at: Option<f64>,
     end: Option<f64>,
     ms: i64,
-    wait: i64,
     tok: Tokens,
     cost: f64,
     part: bool,
@@ -177,6 +179,12 @@ struct Run {
     blocked: i64,
     repeats: i64,
     files: IndexMap<String, i64>,
+    /// Files looked through with a search, which is the cheap way to read.
+    searches: i64,
+    /// Commands without a result yet: when they began, and what they were.
+    running: IndexMap<String, (f64, String)>,
+    /// Finished commands: from, to, and what they were.
+    spans: Vec<(f64, f64, String)>,
     seen: HashSet<String>,
     /// Per message, as a message can be logged more than once.
     ids: IndexMap<String, Tokens>,
@@ -194,6 +202,9 @@ impl Run {
         self.helpers += i64::from(["Agent", "Task"].contains(&name));
         let what = crate::util::first(i, &["command", "file_path"]);
         self.cmds += i64::from(name == "Bash");
+        if name == "Grep" {
+            self.searches += count(named(&field(i, "path")).len());
+        }
         if !["Bash", "Read"].contains(&name) {
             return;
         }
@@ -208,25 +219,73 @@ impl Run {
         {
             self.repeats += 1;
         }
-        if name == "Read" || re!(r"\b(cat|sed -n|head|grep|rg|less|awk)\b").is_match(&what) {
-            let paths: IndexSet<String> =
-                re!(r"[\w@./-]+\.(?:py|tsx?|jsx?|md|css|html|json|sql|ya?ml|toml)\b")
-                    .find_iter(&what)
-                    .map(|p| {
-                        re!(r"^.*?/(?:features/[^/]+/[^/]+|work/[^/]+)/")
-                            .replace(p.as_str(), "")
-                            .into_owned()
-                    })
-                    .collect();
-            for p in paths {
-                if !p.starts_with(['/', '.']) && p.contains('/')
-                    || ["plan.md", "brief.md", "decisions.md"].contains(&p.as_str())
-                {
-                    *self.files.entry(p).or_default() += 1;
+        let (mut opened, mut searched) = (IndexSet::new(), IndexSet::new());
+        if name == "Read" {
+            opened = named(&what);
+        } else {
+            // Each part of a command by itself. A `|` or `;` inside quotes does not split it.
+            for part in re!(r#"(?:'[^']*'|"(?:\\.|[^"\\])*"|[^'"|;&\n])+"#).find_iter(&what) {
+                let part = part.as_str();
+                match re!(r"\b(cat|sed -n|head|less|awk|grep|rg)\b").find(part) {
+                    Some(by) if ["grep", "rg"].contains(&by.as_str()) => {
+                        searched.extend(named(part));
+                    }
+                    Some(_) => opened.extend(named(part)),
+                    None => {}
                 }
             }
         }
+        self.searches += count(searched.difference(&opened).count());
+        for p in opened {
+            *self.files.entry(p).or_default() += 1;
+        }
     }
+
+    /// Time in which at least one command ran, and the slowest command, both in milliseconds.
+    fn waited(&self) -> (i64, Option<(String, i64)>) {
+        let end = self.end.unwrap_or(0.0);
+        let mut all: Vec<(f64, f64, &str)> = self
+            .spans
+            .iter()
+            .map(|(from, to, what)| (*from, *to, what.as_str()))
+            .chain(
+                self.running
+                    .values()
+                    .map(|(from, what)| (*from, end.max(*from), what.as_str())),
+            )
+            .collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut sum, mut until) = (0.0, f64::MIN);
+        for (from, to, _) in &all {
+            sum += (to - from.max(until)).max(0.0);
+            until = until.max(*to);
+        }
+        let clip = |secs: f64| {
+            let ms = whole(1000.0 * secs);
+            if self.ms > 0 { ms.min(self.ms) } else { ms }
+        };
+        let slowest = all
+            .iter()
+            .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+            .map(|(from, to, what)| ((*what).to_string(), clip(to - from)));
+        (clip(sum), slowest)
+    }
+}
+
+/// The files a command or a tool call names, shortened to their place in the repo.
+fn named(said: &str) -> IndexSet<String> {
+    re!(r"[\w@./-]+\.(?:py|tsx?|jsx?|md|css|html|json|sql|ya?ml|toml)\b")
+        .find_iter(said)
+        .map(|p| {
+            re!(r"^.*?/(?:features/[^/]+/[^/]+|work/[^/]+)/")
+                .replace(p.as_str(), "")
+                .into_owned()
+        })
+        .filter(|p| {
+            !p.starts_with(['/', '.']) && p.contains('/')
+                || ["plan.md", "brief.md", "decisions.md"].contains(&p.as_str())
+        })
+        .collect()
 }
 
 /// One agent's log file. Only what was added since the last look is read.
@@ -349,13 +408,14 @@ impl Log {
         let Some(r) = self.runs.last_mut() else {
             return;
         };
-        if let Some(at) = d["written_at"]
+        let time = d["written_at"]
             .as_str()
+            .or_else(|| d["timestamp"].as_str())
             .and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok())
-        {
-            let at = at.timestamp_micros() as f64 / 1e6;
+            .map(|at| at.timestamp_micros() as f64 / 1e6);
+        if let Some(at) = time {
             r.at.get_or_insert(at);
-            r.end = Some(at);
+            r.end = Some(r.end.map_or(at, |end| end.max(at))); // lines can be slightly out of order
         }
         let content = list(&d["message"], "content");
         match kind {
@@ -373,9 +433,23 @@ impl Log {
                 );
                 for c in content.iter().filter(|c| c["type"] == "tool_use") {
                     r.tool(&field(c, "name"), &c["input"]);
+                    if c["name"] == "Bash"
+                        && let Some(at) = time
+                    {
+                        // The same message can be logged twice: the first time counts.
+                        r.running
+                            .entry(field(c, "id"))
+                            .or_insert_with(|| (at, field(&c["input"], "command")));
+                    }
                 }
             }
             "user" => {
+                for c in content.iter().filter(|c| c["type"] == "tool_result") {
+                    let done = r.running.shift_remove(&field(c, "tool_use_id"));
+                    if let (Some((from, what)), Some(to)) = (done, time) {
+                        r.spans.push((from, to, what));
+                    }
+                }
                 for c in content
                     .iter()
                     .filter(|c| c["type"] == "tool_result" && truthy(c.get("is_error")))
@@ -443,13 +517,11 @@ impl Log {
             tok = tok.less(x.known()); // a run that was cut off is inside this total; what it is known to have used stays with it
             x.part = false;
         }
-        let api = (new.api - old.api).max(0);
         r.tok = tok;
         r.cost = (new.cost - old.cost).max(0.0);
         r.ms = whole(number(d, "duration_ms"));
         r.part = false;
         r.ok = !truthy(d.get("is_error"));
-        r.wait = if api > 0 { (r.ms - api).max(0) } else { 0 };
         r.helpers = r.helpers.max(new.helpers - old.helpers);
         self.totals.insert(r.session.clone(), new);
         self.open = false;
@@ -462,6 +534,7 @@ impl Log {
             .enumerate()
             .map(|(i, r)| {
                 let tok = if r.tok.sum() > 0 { r.tok } else { r.known() };
+                let (wait, slowest) = r.waited();
                 Row {
                     task: task.into(),
                     agent: self.agent.clone(),
@@ -469,7 +542,8 @@ impl Log {
                     step: r.step.clone(),
                     model: r.model.clone(),
                     at: r.at,
-                    wait: r.wait,
+                    wait,
+                    slowest,
                     cost: r.cost,
                     ok: r.ok,
                     cmds: r.cmds,
@@ -517,6 +591,7 @@ struct Again<'a> {
     task: &'a str,
     often: Vec<(&'a String, i64)>,
     times: i64,
+    searches: i64,
 }
 
 /// What a refresh found. Swapped in whole, so readers never wait for the reading.
@@ -755,8 +830,18 @@ impl Usage {
                     mins(x.wait),
                     x.task
                 ),
-                format!("{} in all, for {} commands.", mins(x.ms), x.cmds),
-                "It probably ran a whole test suite, which the program runs afterwards anyway. Tell it which tests to run with an input before the build step.",
+                format!(
+                    "{} in all, for {} commands.{}",
+                    mins(x.ms),
+                    x.cmds,
+                    x.slowest.as_ref().map_or_else(String::new, |(what, ms)| {
+                        let line = what.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let short = head(&line, 80);
+                        let cut = if short.len() < line.len() { "…" } else { "" };
+                        format!(" The slowest took {}: {short}{cut}", mins(*ms))
+                    })
+                ),
+                "If the slowest was a whole test suite, the program runs its checks afterwards anyway. Tell the agent which tests to run with an input before that step. If it hung, find out why.",
                 0.2,
                 json!({"task": x.task, "role": x.role}),
             );
@@ -786,6 +871,7 @@ impl Usage {
                         task,
                         often,
                         times,
+                        searches: log.runs.iter().map(|r| r.searches).sum(),
                     });
             }
         }
@@ -801,6 +887,9 @@ impl Usage {
                 .collect();
             if top.times > 0 {
                 parts.push(format!("{} commands were exact repeats", top.times));
+            }
+            if top.searches > 0 {
+                parts.push(format!("{} searches in files, counted apart", top.searches));
             }
             add(
                 "redundant",
