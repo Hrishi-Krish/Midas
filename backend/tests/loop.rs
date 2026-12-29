@@ -1130,6 +1130,105 @@ fn old_state_is_upgraded_without_asking_again() {
     assert!(w.r.view().is_object() && w.r.task(F).is_object() && w.r.usage_view().is_object());
 }
 
+/// Two tasks whose numbers start alike.
+fn shop() -> World {
+    let w = World::new();
+    for id in ["SHOP-1", "SHOP-12"] {
+        let f = Feature::new(id, "Title", "small", "", &[]);
+        w.r.lock().s.features.insert(id.into(), f);
+    }
+    w
+}
+
+/// What the task's page gets, without the times.
+fn history(w: &World, id: &str) -> Vec<String> {
+    w.r.task(id)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap().get(18..).unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_task_keeps_its_own_history() {
+    let mut w = shop();
+    {
+        let mut c = w.r.lock();
+        c.event("SHOP-1: first");
+        c.event("SHOP-1: second");
+        for n in 0..299 {
+            c.event(&format!("SHOP-12: step {n}"));
+        }
+        c.event("SHOP-12 Title: built. Ready for your review.");
+        c.event("Paused: SHOP-1 is stuck");
+        c.event("QUEUE: ordered");
+    }
+    let (one, twelve) = (history(&w, "SHOP-1"), history(&w, "SHOP-12"));
+    assert_eq!(one, ["SHOP-1: first", "SHOP-1: second"]);
+    assert_eq!(
+        (twelve.len(), twelve[0].as_str(), twelve[199].as_str()),
+        (
+            200,
+            "SHOP-12: step 100",
+            "SHOP-12 Title: built. Ready for your review."
+        )
+    );
+    {
+        let c = w.r.lock();
+        assert_eq!(c.s.events.len(), 200);
+        for text in ["Paused: SHOP-1 is stuck", "QUEUE: ordered"] {
+            assert!(c.s.events.iter().any(|e| e.ends_with(text)), "{text}");
+            assert!(
+                c.s.features
+                    .values()
+                    .all(|f| f.events.iter().all(|e| !e.ends_with(text))),
+                "{text}"
+            );
+        }
+    }
+    w.again(true);
+    assert_eq!(history(&w, "SHOP-1"), one);
+    assert_eq!(history(&w, "SHOP-12"), twelve);
+}
+
+#[test]
+fn older_state_gets_its_history_once() {
+    let mut w = shop();
+    for text in [
+        "SHOP-1: first",
+        "SHOP-12 Title: built",
+        "Paused: SHOP-1 is stuck",
+    ] {
+        w.r.lock().event(text);
+    }
+    w.end();
+    let file = w.ctx.state();
+    let read = || -> Value { serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap() };
+    let mut s = read();
+    for f in s["features"].as_object_mut().unwrap().values_mut() {
+        f.as_object_mut().unwrap().remove("events");
+    }
+    if let Some(t) = s["triage"].as_object_mut() {
+        t.remove("events");
+    }
+    fs::write(&file, s.to_string()).unwrap();
+    w.again(true);
+    assert_eq!(history(&w, "SHOP-1"), ["SHOP-1: first"]);
+    assert_eq!(history(&w, "SHOP-12"), ["SHOP-12 Title: built"]);
+
+    w.r.lock().event("SHOP-1: second");
+    w.again(true);
+    assert_eq!(history(&w, "SHOP-1"), ["SHOP-1: first", "SHOP-1: second"]);
+
+    w.end();
+    let mut s = read();
+    s["features"]["SHOP-1"]["events"] = json!([]);
+    fs::write(&file, s.to_string()).unwrap();
+    w.again(true);
+    assert!(history(&w, "SHOP-1").is_empty());
+}
+
 #[test]
 fn alerts_only_for_what_needs_you() {
     let mut w = World::new();

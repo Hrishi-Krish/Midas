@@ -97,6 +97,9 @@ pub struct Feature {
     pub mail: IndexMap<String, Vec<String>>,
     pub skips: Vec<String>,
     pub trail: Vec<Trail>,
+    /// What happened to it, oldest first, as in the project's own list.
+    #[serde(default)]
+    pub events: Vec<String>,
     pub asks: Vec<Ask>,
     pub git: Git,
     /// Steps the user did, by "round-step".
@@ -351,6 +354,7 @@ impl Feature {
             mail: IndexMap::new(),
             skips: vec![],
             trail: vec![],
+            events: vec![],
             asks: vec![],
             git: Git::default(),
             marked: IndexMap::new(),
@@ -441,6 +445,17 @@ pub fn slugify(id: &str, title: &str) -> String {
         .to_string()
 }
 
+/// The task an event is about: the text up to the first colon or space. Not always a task.
+pub fn event_task(text: &str) -> &str {
+    text.split([':', ' ']).next().unwrap_or("")
+}
+
+/// Lists of events keep their newest 200.
+pub fn keep_newest(events: &mut Vec<String>) {
+    let extra = events.len().saturating_sub(200);
+    events.drain(..extra);
+}
+
 /// Which step a stage belongs to.
 pub fn stage_step(text: &str) -> &'static str {
     let steps: [(&regex::Regex, &str); 10] = [
@@ -491,6 +506,17 @@ fn bring_up_to_date(s: &mut Value, cfg: &Config) {
                 upgrade(f, extra, &events);
             }
             fill_in(f, extra);
+            // Not in `extra`: an older file's history comes from the project's list.
+            if !f.contains_key("events") {
+                let id = f.get("id").and_then(Value::as_str);
+                let mut own: Vec<String> = events
+                    .iter()
+                    .filter(|e| e.get(18..).is_some_and(|x| Some(event_task(x)) == id))
+                    .cloned()
+                    .collect();
+                keep_newest(&mut own);
+                f.insert("events".into(), json!(own));
+            }
             if let Some(env) = f.get_mut("env").and_then(Value::as_object_mut)
                 && !env.contains_key("start")
             {
@@ -584,6 +610,18 @@ mod tests {
             slugify("ADD-002", "A (big) list, of many small new words"),
             "add-002-a-list-of-many-small"
         );
+    }
+
+    #[test]
+    fn events_belong_to_tasks() {
+        for (text, task) in [
+            ("SHOP-1: text", "SHOP-1"),
+            ("SHOP-12 Title: built", "SHOP-12"),
+            ("Paused: SHOP-1 is stuck", "Paused"),
+            ("", ""),
+        ] {
+            assert_eq!(event_task(text), task, "{text}");
+        }
     }
 
     #[test]
