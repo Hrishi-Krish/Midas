@@ -148,6 +148,7 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 **Tasks**, as a board (the default), a list, or a map of what waits for what
 - Press a **column's name** on the board to fold it to a narrow strip, and again to unfold it. A folded column still takes a dropped card, and your browser remembers which ones are folded.
 - The **priority tags** filter every view; pick one or several. Moving a task while filtered places it next to the tasks you can see.
+- **Right-click** a task, or press its ⋯ button, for a menu: open, start, queue, move to the top, hold, approve, reopen or delete it, copy its branch name, or open it in your code editor. It shows only what is possible now. With the keyboard: Tab to the button, Enter, then the arrow keys.
 - **Backlog** runs in its own order when the queue is empty. Untick *Carry on with the backlog* to build only what you queue.
 - **Queue** holds your picks. They are built first, in the order shown. Tick tasks in the list and press *Add to queue*, or drag cards on the board.
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
