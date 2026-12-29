@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::project::Project;
 use crate::re;
-use crate::util::parse_clock;
+use crate::util::{now, parse_clock};
 
 pub type Texts = IndexMap<String, String>;
 
@@ -225,6 +225,13 @@ pub struct Trail {
     pub bad: Option<Vec<String>>,
 }
 
+impl Trail {
+    /// Seconds the stage took so far, without the time it was held up.
+    pub fn spent(&self) -> f64 {
+        (self.end.unwrap_or_else(now) - self.at - self.held.unwrap_or(0.0)).max(0.0)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ask {
     pub id: String,
@@ -327,7 +334,7 @@ impl Feature {
             slug: slugify(id, title),
             status: "ready".into(),
             seen: "ready".into(),
-            since: Some(crate::util::now()),
+            since: Some(now()),
             stops: stops.to_vec(),
             stage: String::new(),
             depends_on: vec![],

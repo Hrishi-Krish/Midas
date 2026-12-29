@@ -14,6 +14,7 @@ pub mod saving;
 pub mod server;
 pub mod services;
 pub mod state;
+pub mod times;
 pub mod usage;
 pub mod util;
 pub mod workspace;

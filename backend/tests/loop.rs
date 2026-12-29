@@ -489,6 +489,102 @@ fn queued_message_survives_restart() {
     assert!(w.told("BE-1").iter().any(|x| x.contains("a:1:1")));
 }
 
+/// A task whose checks found something, held at the usage limit before the fix can be sent.
+fn held_in_the_checks() -> World {
+    let mut w = World::new();
+    w.only(1);
+    w.ws.fail("backend: ruff", "a:1:1: x");
+    let r = Arc::downgrade(&w.r);
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        if let Some(r) = r.upgrade() {
+            r.lock().s.limit.until = Some(now() + 3600.0);
+        }
+    }));
+    w.go("the hold", |w| {
+        let c = w.r.lock();
+        let f = c.s.features.get(F);
+        f.is_some_and(|f| f.trail.iter().any(|t| t.held.is_some()))
+    });
+    *w.ws.before_checks.lock().unwrap() = None;
+    w
+}
+
+fn checks_ms(w: &World) -> i64 {
+    w.step("checks")["ms"].as_i64().unwrap()
+}
+
+#[test]
+fn a_step_stands_still_at_the_usage_limit() {
+    let mut w = held_in_the_checks();
+    let before = checks_ms(&w);
+    ms(2500);
+    let after = checks_ms(&w);
+    assert!(after - before < 1500, "{before} became {after}");
+    w.r.lock().s.limit.until = Some(0.0);
+    w.to(F, "built");
+    let held: f64 = w.f().trail.iter().filter_map(|t| t.held).sum();
+    assert!(held >= 2.0, "held {held}");
+}
+
+#[test]
+fn time_held_up_stays_taken_off_when_the_task_is_stopped_during_it() {
+    let mut w = held_in_the_checks();
+    ms(2500);
+    w.ok("hold", json!({}));
+    w.done("paused");
+    let stopped = checks_ms(&w);
+    assert!(stopped < 1500, "{stopped}");
+    ms(1200);
+    assert_eq!(checks_ms(&w), stopped);
+}
+
+/// A finished task that took these times.
+fn finished(id: &str, stages: &[(&str, f64)]) -> Feature {
+    let mut f = Feature::new(id, "t", "", "", &[]);
+    f.status = "built".into();
+    let mut at = 1000.0;
+    for (step, secs) in stages {
+        f.trail.push(Trail {
+            step: (*step).into(),
+            text: (*step).into(),
+            at,
+            end: Some(at + secs),
+            held: None,
+            held_to: None,
+            bad: None,
+        });
+        at += secs;
+    }
+    f
+}
+
+#[test]
+fn the_page_gets_the_usual_times_and_what_is_left() {
+    let mut w = World::new();
+    w.flag("hang-planner");
+    w.quiet();
+    w.ok("start", json!({}));
+    w.go("the planner", |w| w.heard_from(F, "planner"));
+    let add = |f: Feature| w.r.lock().s.features.insert(f.id.clone(), f);
+    add(finished("OLD-1", &[("plan", 540.0), ("build", 100.0)]));
+    let eta = || (w.r.task(F)["eta"].clone(), w.r.view()["eta"].clone());
+    assert_eq!(
+        (w.r.task(F)["usual"].clone(), eta()),
+        (Value::Null, (Value::Null, Value::Null)),
+        "one finished task"
+    );
+    add(finished("OLD-2", &[("plan", 60.0), ("build", 100.0)]));
+    assert_eq!(
+        w.r.task(F)["usual"],
+        json!({"plan": 300_000, "build": 100_000})
+    );
+    let (task, view) = eta();
+    let (task, view) = (task.as_i64().unwrap(), view.as_i64().unwrap());
+    assert!((task - view).abs() <= 1 && task > 300, "{task} {view}");
+    w.r.lock().s.paused = Some("you pressed Pause".into());
+    assert_eq!(eta(), (Value::Null, Value::Null), "paused");
+}
+
 #[test]
 fn testing_budget_covers_change_rounds() {
     let mut w = World::new();
