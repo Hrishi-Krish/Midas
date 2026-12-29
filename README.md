@@ -276,6 +276,7 @@ Only one Midas can run per project. Several projects can run at the same time; t
 - Your `.env` files are not copied, and agents may not read them. That covers `.env` and every `.env.*` in your checkout, in any folder, such as `.env.local` or `apps/web/.env`. Only `.env.example` can be read. A file you add while an agent is working is covered from its next turn. Programs that an agent runs, such as your tests, can still open these files. Give a copy what it needs with `env` or `prepare`.
 - When Claude usage reaches 90% of a limit, it waits for the reset and then carries on.
 - Building pauses when less than `min_free_disk_gb` is free.
+- If the task list cannot be saved (disk full, folder read-only), building waits and a card says what to do. It goes on by itself once saving works. Keep Midas open until then.
 - The $2 testing cap covers a task in total, including later change rounds.
 - `max_features_per_run` limits what the program picks from the backlog. Tasks you queue or start yourself are not counted.
 - Test the program itself, free: `cargo test --manifest-path backend/Cargo.toml`

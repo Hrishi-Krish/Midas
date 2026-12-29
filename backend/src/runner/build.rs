@@ -267,6 +267,7 @@ impl Runner {
             self.gate(Some(fid))?;
         }
         self.stage(fid, "setting up its branch and dependencies");
+        self.savable(fid)?;
         let (slug, work) = self.read(fid, |f| (f.slug.clone(), f.work.clone()));
         let out = work.map_or_else(|| self.ws.new_work_item(&slug), Ok)?;
         let work = out.trim().lines().last().unwrap_or("").to_string();
@@ -509,6 +510,7 @@ impl Runner {
             return Ok(());
         }
         self.stage(fid, "checking the untouched code first, for comparison");
+        self.savable(fid)?;
         let already = self.ws.checks(&env, &|| self.cancelled(fid))?;
         self.gate(Some(fid))?;
         let mut c = self.lock();
@@ -591,6 +593,7 @@ impl Runner {
         let mut n = 0;
         loop {
             self.stage(fid, "running lint, tests and builds (no AI)");
+            self.savable(fid)?;
             let now = self.ws.checks(&env, &|| self.cancelled(fid))?;
             let bad = {
                 let mut c = self.lock();
@@ -684,6 +687,7 @@ impl Runner {
         let mut n = 0;
         loop {
             self.stage(fid, "testing locally (Sonnet)");
+            self.savable(fid)?;
             self.ws.ready(&env)?;
             let stack = match self.ws.stack(&env, TEST) {
                 Ok(s) => s,

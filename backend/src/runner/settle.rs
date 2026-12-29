@@ -216,6 +216,9 @@ impl Runner {
             devs(env)
         );
         self.doing(fid, by, &doing);
+        if by == For::Landing {
+            self.savable(fid)?;
+        }
         let found = self.ws.checks(env, &|| self.cancelled(fid))?;
         let mut c = self.lock();
         c.halted_now(Some(fid))?; // stopped meanwhile: these results mean nothing

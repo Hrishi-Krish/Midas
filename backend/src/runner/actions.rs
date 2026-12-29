@@ -134,6 +134,12 @@ impl Runner {
             }
             ("push-stop", Some(f)) => return Ok(c.stop_push(f)),
             ("draft", Some(f)) => return Ok(self.draft(c, f, &d["repos"])),
+            ("retry", _) => {
+                c.save();
+                if let Some(u) = &c.s.unsaved {
+                    return Ok(Some(format!("It still cannot be saved. {}", u.reason)));
+                }
+            }
             ("land", Some(f)) => {
                 if let Some(why) = c.set_land(f, d) {
                     return Ok(Some(why));
