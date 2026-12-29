@@ -528,7 +528,9 @@ fn page_shows_agent_states() {
                 a["state"].as_str().unwrap()
             ));
         }
-        if seen.borrow().contains("FE-1 working") {
+        // FE-1 is held until the others are seen beside it: the planner may still be answering BE-1
+        let held = ["FE-1 working", "planner standby", "tester upcoming"];
+        if held.iter().all(|x| seen.borrow().contains(*x)) {
             w.r.lock().send(&(F.into(), "FE-1".into()), "go on");
         }
         w.st(F) == "built"

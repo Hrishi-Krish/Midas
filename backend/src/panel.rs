@@ -501,7 +501,10 @@ pub fn needs(s: &State) -> Vec<Value> {
                 "merge",
                 false,
                 Some(f),
-                "Pushed. Merge it on GitLab, then mark it as merged here.",
+                &format!(
+                    "Pushed. Merge it on {}, then mark it as merged here.",
+                    s.project.server_name()
+                ),
                 f.git.at.or(f.since),
                 json!({}),
             );

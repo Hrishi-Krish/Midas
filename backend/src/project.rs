@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Slot;
+use crate::envs::web_url;
 use crate::os;
 use crate::re;
 use crate::util::capital;
@@ -17,6 +18,46 @@ pub const FILE: &str = "midas.json";
 
 fn bare<T: Default + PartialEq>(x: &T) -> bool {
     *x == T::default()
+}
+
+/// The git servers that Midas knows by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Server {
+    Bitbucket,
+    GitHub,
+    Gitea,
+    GitLab,
+}
+
+impl Server {
+    /// From a repo's web address, as `envs::web_url` gives it. Only the host counts.
+    pub fn of(web: &str) -> Option<Server> {
+        let host = host(web);
+        // A host with two of the words is the first of these.
+        [
+            ("bitbucket", Server::Bitbucket),
+            ("github", Server::GitHub),
+            ("gitea", Server::Gitea),
+            ("gitlab", Server::GitLab),
+        ]
+        .into_iter()
+        .find_map(|(word, server)| host.contains(word).then_some(server))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Server::Bitbucket => "Bitbucket",
+            Server::GitHub => "GitHub",
+            Server::Gitea => "Gitea",
+            Server::GitLab => "GitLab",
+        }
+    }
+}
+
+/// The host in a web address, in small letters, without user name and password.
+pub fn host(web: &str) -> String {
+    let all = web.split('/').nth(2).unwrap_or("");
+    all.rsplit('@').next().unwrap_or(all).to_lowercase()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -71,6 +112,9 @@ pub struct Project {
     /// Where the project file is. Its `prompts/` folder adds to the agents' instructions.
     #[serde(skip)]
     pub dir: PathBuf,
+    /// The git server of all its repos, if they share a known one.
+    #[serde(skip)]
+    pub server: Option<Server>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -259,6 +303,13 @@ impl Project {
                 ));
             }
         }
+        // No `origin` is no mistake. The address can hold a password, so only the server is kept.
+        let mut found = self.repos.iter().map(|r| {
+            let web = web_url(&root.join(r.path())).ok()?;
+            Server::of(&web)
+        });
+        let first = found.next().flatten();
+        self.server = first.filter(|x| found.all(|y| y == Some(*x)));
         Ok(())
     }
 
@@ -324,6 +375,10 @@ impl Project {
         let mut all: Vec<&str> = self.repos.iter().map(|r| r.base.as_str()).collect();
         all.dedup();
         all.join(" or ")
+    }
+    /// What texts call the git server. Begins with a small letter if it is not known: use `capital` at the start of a sentence.
+    pub fn server_name(&self) -> &'static str {
+        self.server.map_or("the git server", Server::name)
     }
 }
 
@@ -612,5 +667,74 @@ mod tests {
         assert!(!text.contains("sign_in"), "{text}");
         std::fs::write(d.path().join(FILE), text).unwrap();
         assert_eq!(Project::load(d.path(), None).unwrap(), p);
+    }
+
+    #[test]
+    fn the_server_is_read_from_the_host_alone() {
+        for (web, want) in [
+            ("https://github.com/a/b", Some(Server::GitHub)),
+            ("https://GitHub.com/a/b", Some(Server::GitHub)),
+            ("https://github.com/a/gitlab-tools", Some(Server::GitHub)),
+            (
+                "https://gitlab-ci-token:x@github.com/a/b",
+                Some(Server::GitHub),
+            ),
+            ("https://github-work/a/b", Some(Server::GitHub)),
+            ("https://gitlab.com/a/b", Some(Server::GitLab)),
+            ("https://gitlab.example.com:8443/a/b", Some(Server::GitLab)),
+            ("https://gitea.example.com/a/b", Some(Server::Gitea)),
+            ("https://bitbucket.org/a/b", Some(Server::Bitbucket)),
+            ("https://git.example.com/a/b", None),
+            ("https://codeberg.org/a/b", None),
+            ("", None),
+        ] {
+            assert_eq!(Server::of(web), want, "{web}");
+        }
+    }
+
+    /// A project of one repository for each address. An empty address means no `origin`.
+    fn with_remotes(remotes: &[&str]) -> Project {
+        let d = tempfile::tempdir().unwrap();
+        for (i, remote) in remotes.iter().enumerate() {
+            let at = d.path().join(format!("r{i}"));
+            let git = |args: &[&str]| {
+                let done = Command::new("git").arg("-C").arg(&at).args(args).output();
+                assert!(done.unwrap().status.success(), "git {args:?}");
+            };
+            std::fs::create_dir(&at).unwrap();
+            git(&["init", "-q"]);
+            if !remote.is_empty() {
+                git(&["remote", "add", "origin", remote]);
+            }
+        }
+        Project::load(d.path(), None).unwrap()
+    }
+
+    #[test]
+    fn a_project_names_the_server_that_all_its_repos_share() {
+        let (hub, lab) = ("git@github.com:a/b.git", "git@gitlab.com:a/b.git");
+        for (remotes, want) in [
+            (&[hub][..], "GitHub"),
+            (&["git@github-work:a/b.git"], "GitHub"),
+            (&["/srv/b.git"], "the git server"),
+            (&[""], "the git server"),
+            (&["ssh://bob@github.com/a/b.git"], "the git server"),
+            (&[hub, "https://github.com/a/c.git"], "GitHub"),
+            (&[hub, lab], "the git server"),
+            (&[hub, "git@git.example.com:a/b.git"], "the git server"),
+            (&["", hub], "the git server"),
+        ] {
+            assert_eq!(with_remotes(remotes).server_name(), want, "{remotes:?}");
+        }
+    }
+
+    #[test]
+    fn the_server_is_not_written_to_the_project_file() {
+        let p = Project {
+            server: Some(Server::GitHub),
+            ..Project::default()
+        };
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(!text.contains("\"server\""), "{text}");
     }
 }

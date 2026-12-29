@@ -155,9 +155,10 @@ impl Core {
         if !self.ctx.project.has(repo) {
             return Some("That is not possible right now.".into());
         }
+        let server = self.ctx.project.server_name();
         let f = self.fm(fid);
         let env = f.env.as_mut()?;
-        match saving::undo(env, repo, sha, &f.git.mine) {
+        match saving::undo(env, repo, sha, &f.git.mine, server) {
             Ok(text) => f.git.msg.insert(repo.into(), text),
             Err(e) => return Some(e.0),
         };
@@ -209,7 +210,7 @@ impl Runner {
         look().unwrap_or_else(|e| json!({"error": tail(&e.0, 600)}))
     }
 
-    /// Send the commits the user confirmed to the task's branch on GitLab, after merging in the latest of the branch they are meant for.
+    /// Send the commits the user confirmed to the task's branch on the git server, after merging in the latest of the branch they are meant for.
     pub(super) fn push(self: &Arc<Self>, c: &mut Held, fid: &str, shas: &Value) -> Refused {
         if let Some(why) = c.refuse_git(fid, true) {
             return Some(why);
@@ -248,6 +249,7 @@ impl Runner {
         ));
         let (me, fid) = (self.clone(), fid.to_string());
         std::thread::spawn(move || {
+            let server = me.ctx.project.server_name();
             for (repo, sha) in shas {
                 let pulled = saving::pull(&mut env, &repo, &sha);
                 if pulled.is_ok() {
@@ -261,8 +263,9 @@ impl Runner {
                     }
                     c.save(); // the branch has moved, whatever comes of the push
                 }
-                let done = pulled
-                    .and_then(|new| saving::push(&env, &repo, new.as_deref().unwrap_or(&sha)));
+                let done = pulled.and_then(|new| {
+                    saving::push(&env, &repo, new.as_deref().unwrap_or(&sha), server)
+                });
                 let mut c = me.lock();
                 let g = &mut c.fm(&fid).git;
                 match done {
@@ -278,7 +281,7 @@ impl Runner {
             let failed = g.error.keys().cloned().collect::<Vec<_>>().join(" and ");
             if failed.is_empty() {
                 c.event(&format!(
-                    "{fid}: pushed. Merge it on GitLab, then mark it as merged"
+                    "{fid}: pushed. Merge it on {server}, then mark it as merged"
                 ));
             } else {
                 c.event(&format!("{fid}: the push did not work for {failed}"));
