@@ -862,7 +862,7 @@ impl Core {
     }
 
     fn write(&self) -> std::io::Result<()> {
-        let tmp = self.ctx.data.join("state.tmp");
+        let tmp = self.ctx.state_tmp();
         std::fs::write(&tmp, serde_json::to_vec_pretty(&self.s)?)?;
         std::fs::rename(&tmp, self.ctx.state())
     }

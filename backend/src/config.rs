@@ -733,6 +733,10 @@ impl Ctx {
     pub fn state(&self) -> PathBuf {
         self.data.join("state.json")
     }
+    /// Where a new `state.json` is written before it takes the old one's place.
+    pub fn state_tmp(&self) -> PathBuf {
+        self.data.join("state.tmp")
+    }
     pub fn report(&self) -> PathBuf {
         self.data.join("REPORT.md")
     }

@@ -266,6 +266,9 @@ pub struct Feature {
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub now: bool,
+    /// The user's own notes. Unlike `note`, they must never be given to an agent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memo: String,
     /// Midas added it by itself, out of its "findings" or its "ideas".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<String>,
@@ -637,6 +640,7 @@ impl Feature {
             was: None,
             before: None,
             now: false,
+            memo: String::new(),
             made: None,
             land: None,
             other: Map::new(),

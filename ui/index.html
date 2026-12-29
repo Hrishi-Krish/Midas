@@ -231,7 +231,7 @@ html{overflow-x:clip}
 <div id="p-skills" role="tabpanel" aria-labelledby="tab-skills" hidden class="in1"><div id="sk-head"></div><div id="sk-draft"></div><div class="sks"><div id="sk-list"></div><div id="sk-show"></div></div></div>
 <div id="p-events" role="tabpanel" aria-labelledby="tab-events" hidden><div id="events"></div></div>
 <div id="p-settings" role="tabpanel" aria-labelledby="tab-settings" hidden class="in1"><header class="head" data-tauri-drag-region="deep"><h1>Settings</h1><button class="push" id="again" title="Load the page again (Ctrl+R)"></button></header><section class="card" id="set-look"></section><div class="set2" id="settings"></div></div>
-<div id="p-task" hidden><div id="t-head"></div><div id="t-road"></div><div id="t-ask"></div><div class="task"><div><div id="t-land"></div><div id="t-git"></div><div id="t-talk" class="card"></div><div id="t-time"></div><div class="card"><h2 style="margin-bottom:8px">Agents</h2><div id="t-agents" class="crew"></div></div></div><div class="c2"><div class="x1"><div class="card"><h2 style="margin-bottom:12px">Steps</h2><div id="t-hint"></div><ol class="way" id="t-way"></ol></div></div><div class="x2"><div id="t-side"></div><div id="t-more"></div></div></div></div></div>
+<div id="p-task" hidden><div id="t-head"></div><div id="t-road"></div><div id="t-ask"></div><div class="task"><div><div id="t-land"></div><div id="t-git"></div><div id="t-talk" class="card"></div><div id="t-time"></div><div class="card"><h2 style="margin-bottom:8px">Agents</h2><div id="t-agents" class="crew"></div></div><div id="t-memo"></div></div><div class="c2"><div class="x1"><div class="card"><h2 style="margin-bottom:12px">Steps</h2><div id="t-hint"></div><ol class="way" id="t-way"></ol></div></div><div class="x2"><div id="t-side"></div><div id="t-more"></div></div></div></div></div>
 </main><section id="tray" hidden aria-label="The crew at work"><div id="trayh"></div><div id="agents" class="crew"></div></section><div id="isl"></div><dialog id="dlg"></dialog><dialog id="pal" aria-label="Search and commands"></dialog><div id="offline" popover="manual" data-tauri-drag-region="deep"></div><div id="toast" role="status"></div><canvas id="fx" aria-hidden="true"></canvas>
 <script>
 const $=i=>document.getElementById(i),token=location.hash.slice(1)
@@ -704,7 +704,7 @@ const stepName=(k,lands)=>k==='review'&&lands?'Review and merge':STEP[k][0]
 const road=(f,t)=>draw('t-road',[t.steps.map(x=>[x.state,Math.round(x.ms/6e4)]),f.status,landing(f),S.idle,!!S.paused],()=>{const over=['approved','merged','already_done'].includes(f.status),live=f.status==='building'&&!S.idle&&!S.paused,lands=landing(f);return el('ol',{class:'road'+(over?' gold':'')},t.steps.map((x,i)=>{const st=x.state==='now'&&x.id==='review'&&!lands?'you':x.state;return el('li',{class:'s-'+st,title:`${stepName(x.id,lands)}: ${SAY[st]||''}`},actor(i,over?(x.state==='done'?'happy':'sleep'):st==='now'?(live?'work':'sleep'):st==='you'?(f.status==='failed'?'worry':'ask'):st==='done'?'idle':'sleep',lands),el('i'),el('b',{},stepName(x.id,lands)),el('span',{class:'t'},x.ms>=1000?mins(x.ms):st==='skipped'?'skipped':st==='now'?(live?'working':'next'):st==='you'?'your turn':'\u00a0'))}))})
 const branchLine=f=>el('p',{},'Branch: ',f.branch?el('code',{style:'font-size:13px;font-weight:600;color:var(--key)'},f.branch):el('span',{class:'mut'},'made when it starts'))
 // Nothing typed for one task may show up under another.
-const emptyTask=()=>{T=null;for(const k in seen)if(k.startsWith('t-'))delete seen[k];for(const k of['t-road','t-land','t-git','t-hint','t-head','t-ask','t-way','t-time','t-side','t-agents','t-more','t-talk'])$(k).replaceChildren()}
+const emptyTask=()=>{keepMemos();T=null;for(const k in seen)if(k.startsWith('t-'))delete seen[k];for(const k of['t-road','t-land','t-git','t-hint','t-head','t-ask','t-way','t-time','t-side','t-agents','t-memo','t-more','t-talk'])$(k).replaceChildren()}
 let toTalk=false
 function openTask(id,talk){if($('dlg').open)$('dlg').close();if(taskId!==id)emptyTask();taskId=id;toTalk=!!talk;show('task');$('main').scrollTop=0}
 // The user did a step without the agents. Says what else that covers and what happens next, and starts nothing.
@@ -745,6 +745,7 @@ function task(s){const f=s.features.find(x=>x.id===taskId),t=T;if(!f||!t||t.id!=
  draw('t-git',[t.git,st,f.branch,landing(f)],()=>t.git?gitCard(f,t.git):[])
  talk(f,t,st,live)
  crew('t-agents',t.agents,'No agent has worked on this yet.')
+ memo(f,t)
  draw('t-more',[t.decisions,t.asked,t.events],()=>[t.decisions.length>0&&el('details',{class:'card',id:'tdec'},el('summary',{},`${many(t.decisions.length,'choice')} the agents made`),el('ul',{},t.decisions.map(d=>el('li',{},named(d))))),t.asked.length>0&&el('details',{class:'card',id:'task-q'},el('summary',{},`${many(t.asked.length,'question')} asked`),t.asked.map(q=>el('p',{},el('strong',{},q.question),' ',q.answer?`${q.state==='auto'?'No reply, so it went with':'You said'}: ${q.answer}`:'No answer yet.'))),
   t.events.length>0&&el('details',{class:'card',id:'thist'},el('summary',{},'History'),t.events.slice().reverse().map(e=>el('p',{class:'mut'},e.slice(5,16)+' '+cap(named(e.slice(18).replace(/^\S+?:? /,''))))))])}
 
@@ -753,6 +754,29 @@ function timeCard(t){if(!t.usual)return[];const xs=t.steps.filter(x=>x.id!=='rev
  const max=Math.max(...xs.map(x=>Math.max(x.ms,t.usual[x.id]||0))),eta=etaSay(t.eta),none=x=>x.state==='skipped'?'Skipped':x.by?'Done by you':x.state==='done'?'No time noted':'Not yet'
  return el('div',{class:'card'},el('h2',{},`${mins(sum)} of work`),eta&&el('p',{class:'mut'},eta),el('div',{class:'took'},xs.map(x=>{const u=t.usual[x.id],slow=u!=null&&x.ms>u*1.5&&x.ms-u>6e4
   return[el('span',{},STEP[x.id][0]),el('div',{class:'tbar'+(slow?' slow':''),'aria-hidden':'true'},el('i',{style:`width:${x.ms/max*100}%`}),u!=null&&el('b',{style:`left:${u/max*100}%`})),el('span',{class:'mut'},(x.ms>=1000?mins(x.ms):none(x))+(u!=null?`, usually ${mins(u)}`:''))]})))}
+
+// ---- The user's own notes on a task. Agents never get them. ----
+// By task: text not saved yet (null if none), the last text saved, and whether the next answer may be older than that save (`at` is the one shown when it was saved).
+// The page is also drawn again from the same answer, so the saved text is put into the answer itself.
+const MEMO={},memoOf=id=>MEMO[id]??={text:null,kept:'',late:false,at:null,timer:0,busy:false,n:0,say:''}
+const sayMemo=id=>{if($('memo')?.dataset.task===id)$('memosay').textContent=MEMO[id].say}
+// One save at a time, so that an older one cannot overtake. When the page is left there is no time to wait.
+async function keepMemo(id,leaving){const m=memoOf(id);clearTimeout(m.timer);m.timer=0;if(m.text===null||m.busy&&!leaving)return
+ const text=m.text,n=++m.n,body=JSON.stringify({action:'memo',feature:id,text});let why;m.busy=true
+ try{const r=await fetch('/api',{method:'POST',keepalive:!!leaving&&new Blob([body]).size<6e4,headers:{'X-Token':token},body}),d=await r.json();why=r.status===403?'This window has an old key. Copy your text before you close or reload it.':d.error||(r.ok?'':'Midas did not accept it.')}catch{why='Not connected. Copy your text before you close or reload this window.'}
+ if(n!==m.n)return
+ m.busy=false;if(!why){m.kept=text;m.late=true;if(T?.id===id){T.memo=text;m.at=T}if(m.text===text)m.text=null}
+ m.say=why?'Not saved. '+why:m.text===null?'Saved':'';sayMemo(id)
+ if(m.text!==null&&m.text!==text&&!m.timer)keepMemo(id)}
+const keepMemos=leaving=>{for(const id in MEMO)keepMemo(id,leaving)}
+addEventListener('pagehide',()=>keepMemos(true));document.addEventListener('visibilitychange',()=>document.hidden&&keepMemos(true))
+// Runs at every refresh. A box with the focus or with unsaved text is left alone.
+function memo(f,t){const id=f.id,m=memoOf(id);if(m.late&&t!==m.at){t.memo=m.kept;m.late=false;m.at=null}const now=t.memo||'';let box=$('memo')
+ if(box?.dataset.task!==id){if(m.text===null)m.say=''
+  box=el('textarea',{id:'memo','data-task':id,rows:4,maxlength:20000,'aria-label':'Your notes','aria-describedby':'memofor',placeholder:'What to check, who asked for it, a link…',onblur:()=>keepMemo(id),oninput:e=>{m.text=e.target.value;m.say=m.text.length>=20000?'The box is full: 20,000 characters.':'';sayMemo(id);clearTimeout(m.timer);m.timer=setTimeout(()=>keepMemo(id),700)}});box.value=m.text??now
+  $('t-memo').replaceChildren(el('div',{class:'card'},el('div',{class:'row'},el('h2',{},'Your notes'),el('span',{class:'mut',id:'memofor'},'Agents are not given these.'),el('span',{class:'mut push',id:'memosay',role:'status'})),box));sayMemo(id)
+ }else if(m.text===null&&document.activeElement!==box&&box.value!==now)box.value=now
+ if(m.text!==null&&!m.timer&&!m.busy)keepMemo(id)}
 
 // Two things in one box: ask why or how something was done, or send work back.
 let talkMode='ask',talkTo='reader';const told={}
@@ -1084,8 +1108,8 @@ let busy=false,again=false,mrs={}
 const APP=R.dataset.shell,RELOAD=`Choose Reload in the View menu (${APP==='mac'?'⌘R':'Ctrl+R'}).`
 const WHY={gone:['Midas does not answer.','What you see is from before. '+(APP?RELOAD:"If you closed Midas, or this stays, open it again from your apps or run `midas` in your project's folder.")],
  old:['This window is out of date.','Midas was started again since. '+(APP?RELOAD:"Close this window and open Midas from your apps, or run `midas` in your project's folder.")]}
-// Boxes that scroll stay usable, so only what is in them and beside them is switched off. The crew's tray can still be closed.
-const SCROLLS='.board,.cards,.scroll,.docu,.mapbox,pre,#trayx',freeze=e=>{if(e.matches(SCROLLS)||e.querySelector(SCROLLS)){e.inert=false;[...e.children].forEach(freeze)}else e.inert=true}
+// Boxes that scroll stay usable, so only what is in them and beside them is switched off. The crew's tray can still be closed. Notes that could not be saved can still be copied.
+const SCROLLS='.board,.cards,.scroll,.docu,.mapbox,pre,#trayx,#memo,#memosay',freeze=e=>{if(e.matches(SCROLLS)||e.querySelector(SCROLLS)){e.inert=false;[...e.children].forEach(freeze)}else e.inert=true}
 // Also after something is drawn while there is no answer. Never #tabs: its `inert` means that a new version is ready.
 function quieten(){if(!down)return;[...$('main').children,...$('tray').children,...document.querySelectorAll('#nowb,#new,#palb,#isl .rb')].forEach(freeze);const a=document.activeElement;if(a?.closest('[inert]')){kept=a;a.blur()}}
 const lift=()=>{const e=$('offline');if(down){e.hidePopover();e.showPopover()}}
@@ -1095,7 +1119,8 @@ function offline(why){const e=$('offline')
   if(kept?.isConnected&&[document.body,$('main')].includes(document.activeElement))kept.focus({preventScroll:true});kept=null;toast('Connected again.');return}
  if(!misses||Date.now()-missAt>1000){misses++;missAt=Date.now()}if(misses<2)return
  const first=!down,same=why===down;down=why;quieten();if(same)return
- const[head,text]=WHY[why];e.replaceChildren(el('strong',{},head),' ',...text.split('`').map((t,i)=>i%2?el('code',{},t):t))
+ const[head,about]=WHY[why],text=about+(MEMO[$('memo')?.dataset.task]?.text!=null?' Copy your unsaved notes first.':'')
+ e.replaceChildren(el('strong',{},head),' ',...text.split('`').map((t,i)=>i%2?el('code',{},t):t))
  document.body.classList.add('away');if(first)e.showPopover();delete seen.phase;delete seen.isl;for(const x of[$('phase'),document.querySelector('#isl em')])if(x&&x.textContent!=='Not connected')x.textContent='Not connected'
  // Said from inside an open window, because a screen reader hears nothing outside it.
  const say=el('div',{class:'sr',role:'alert'});([$('dlg'),$('pal')].find(d=>d.open)||document.body).append(say);setTimeout(()=>say.textContent=`${head} ${text.replaceAll('`','')}`,100);setTimeout(()=>say.remove(),8000)}

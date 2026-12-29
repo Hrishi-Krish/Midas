@@ -205,8 +205,9 @@ impl Runner {
         all.map(one).collect::<Vec<_>>().join("\n")
     }
 
-    /// What agents may read without asking, and what never. The user's own .env files may hold real passwords.
-    /// They are looked up now, so one that appears during a turn is refused from the next one on.
+    /// What agents may read without asking, and what never. The user's own .env files may hold real passwords,
+    /// and the task list holds the user's private notes.
+    /// The .env files are looked up now, so one that appears during a turn is refused from the next one on.
     pub(super) fn may_read(&self) -> (Vec<String>, Vec<String>) {
         let ctx = &self.ctx;
         let rule = |at: &std::path::Path, more: &str| format!("Read(/{}{more})", os::rule_path(at));
@@ -220,6 +221,7 @@ impl Runner {
         // The top one also before it exists.
         let mut never: IndexSet<String> = repos.iter().map(|x| rule(&x.join(".env"), "")).collect();
         never.insert(rule(&ctx.url_file, ""));
+        never.extend([ctx.state(), ctx.state_tmp()].map(|x| rule(&x, "")));
         // Not the data folder: the tasks' copies are there, and agents need their .env files.
         let starts = [std::slice::from_ref(&ctx.root), &repos].concat();
         let found = envs::env_files(&starts, &realpath(&ctx.data));

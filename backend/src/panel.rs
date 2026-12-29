@@ -683,7 +683,7 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
             .collect::<IndexMap<_, _>>()
     });
     json!({"id": f.id, "land": land, "usual": usual, "eta": times::eta(f, s).map(whole), "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": documents(f), "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
-        "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
+        "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "memo": f.memo, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
         "events": f.events, "tips": []})
 }
 

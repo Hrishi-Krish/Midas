@@ -2071,6 +2071,209 @@ fn pause_and_delete_work_while_stopped() {
     w.to(F, "built");
 }
 
+#[test]
+fn notes_are_kept_as_typed() {
+    let mut w = World::new();
+    w.quiet();
+    let text = "  check zq7431 first\n\n  <b>not bold</b> żółć 日本語  \n";
+    let memo = |w: &World| w.r.task(F)["memo"].as_str().unwrap().to_string();
+    let events = w.r.lock().s.events.len();
+    w.ok("memo", json!({"text": text}));
+    assert_eq!(memo(&w), text);
+    assert_eq!(w.r.task("MV2-003")["memo"], "");
+    assert!(!w.r.view().to_string().contains("zq7431"));
+    assert_eq!(
+        w.r.lock().s.events.len(),
+        events,
+        "saving notes is no event"
+    );
+    w.again(true);
+    assert_eq!(memo(&w), text);
+    for status in [
+        "ready",
+        "in_progress",
+        "paused",
+        "waiting",
+        "failed",
+        "skipped",
+        "built",
+        "approved",
+        "merged",
+        "already_done",
+        "deleted",
+        "building",
+    ] {
+        w.edit(|f| f.status = status.into());
+        w.ok("memo", json!({"text": status}));
+        assert_eq!(memo(&w), status);
+    }
+    w.edit(|f| f.status = "ready".into());
+
+    let full = "ż".repeat(20_000);
+    w.ok("memo", json!({"text": full}));
+    says(
+        w.act("memo", json!({"text": format!("{full}x")})),
+        "at most 20,000 characters",
+    );
+    says(w.act("memo", json!({})), "not possible");
+    says(
+        w.on("memo", "MV2-999", json!({"text": "x"})),
+        "not possible",
+    );
+    assert_eq!(memo(&w), full);
+
+    w.ok("delete", json!({}));
+    w.ok("restore", json!({}));
+    assert_eq!(memo(&w), full);
+
+    w.ok("memo", json!({"text": ""}));
+    let saved: Value = serde_json::from_str(&fs::read_to_string(w.ctx.state()).unwrap()).unwrap();
+    let tasks = saved["features"].as_object().unwrap();
+    assert!(tasks.values().all(|f| f.get("memo").is_none()));
+    w.again(true);
+    assert_eq!(memo(&w), "");
+}
+
+/// Every file under a folder whose bytes contain the word. Links are not followed.
+fn holding(dir: &std::path::Path, word: &str) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let kind = e.file_type().unwrap();
+        if kind.is_dir() {
+            out.extend(holding(&e.path(), word));
+        } else if kind.is_file()
+            && fs::read(e.path())
+                .unwrap()
+                .windows(word.len())
+                .any(|x| x == word.as_bytes())
+        {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// Git in a folder of a test, for what the scripted workspace does not do.
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn notes_never_reach_an_agent() {
+    let (private, control) = ("private-zq7431", "control-zq7431");
+    let mut w = World::new();
+    w.quiet();
+    w.ok("memo", json!({"text": private}));
+    w.ok("start", json!({}));
+    w.done("built");
+    for (n, agent) in ["reader", "planner"].into_iter().enumerate() {
+        w.ok("explain", json!({"text": control, "agent": agent}));
+        w.go("the answer", |w| {
+            w.f().asks.len() == n + 1 && w.r.lock().asking.is_empty()
+        });
+    }
+    w.ok("revise", json!({"text": control}));
+    w.go("round 1", |w| {
+        w.f().round == 1 && w.st(F) == "built" && w.r.lock().current.is_none()
+    });
+
+    // a commit message draft needs a repo with something to commit
+    let repo = w.d.join(F).join("mimir-backend");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("a.txt"), "1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    git(&repo, &["tag", "c0"]);
+    fs::write(repo.join("a.txt"), "2\n").unwrap();
+    w.ok("draft", json!({"repos": {"mimir-backend": ["a.txt"]}}));
+    w.go("the draft", |w| {
+        w.f().git.draft.is_some_and(|d| d.state != "working")
+    });
+    w.end();
+
+    let mut found = holding(&w.d, private);
+    found.retain(|x| *x != w.ctx.state());
+    assert_eq!(found, Vec::<PathBuf>::new());
+
+    // the search is not blind
+    let told_log = w.d.join("told.log");
+    let found = holding(&w.d, control);
+    assert!(found.contains(&told_log), "{found:?}");
+    assert!(
+        found.iter().any(|x| *x != told_log && *x != w.ctx.state()),
+        "{found:?}"
+    );
+    let told = lines(&told_log);
+    let args = |x: &Value| x["args"].to_string();
+    assert!(told.iter().any(|x| args(x).contains("--add-dir")));
+    assert!(
+        told.iter()
+            .any(|x| args(x).contains(r#""--tools","Read,Grep,Glob""#))
+    );
+    assert!(told.iter().any(|x| {
+        args(x).contains(r#""--tools","""#)
+            && x["msg"].as_str().unwrap().contains("=== mimir-backend")
+    }));
+    assert!(fs::read_to_string(w.ctx.state()).unwrap().contains(private));
+    assert_eq!(w.f().memo, private);
+}
+
+#[test]
+fn agents_may_not_read_the_task_list() {
+    let mut w = World::new();
+    w.only(1);
+    w.done("built");
+    w.ok("explain", json!({"text": "Why?"}));
+    w.go("the answer", |w| {
+        w.f().asks.len() == 1 && w.r.lock().asking.is_empty()
+    });
+    let rules = [w.ctx.state(), w.ctx.state_tmp()].map(|x| format!("Read(/{})", x.display()));
+    assert!(rules.iter().all(|x| x.starts_with("Read(//")), "{rules:?}");
+    let (mut readers, mut builders) = (0, 0);
+    for call in lines(&w.d.join("told.log")) {
+        let args: Vec<&str> = call["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        let Some(i) = args.iter().position(|x| *x == "--settings") else {
+            continue;
+        };
+        let settings: Value = serde_json::from_str(args[i + 1]).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        for rule in &rules {
+            assert!(deny.iter().any(|x| x == rule), "{rule} is not in {deny:?}");
+        }
+        if args.contains(&"--tools") {
+            readers += 1;
+        } else {
+            builders += 1;
+        }
+    }
+    assert!(readers > 0 && builders > 0, "{readers} {builders}");
+}
+
 /// About this many seconds: the tests themselves take a moment.
 #[track_caller]
 fn near(got: f64, expected: f64) {
