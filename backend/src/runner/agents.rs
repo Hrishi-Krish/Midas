@@ -1,27 +1,27 @@
 //! Running agents: one process per turn, one conversation per agent, one result file per step.
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use indexmap::IndexSet;
 use serde_json::{Value, json};
 
 use super::{Go, Halt, Key, Runner, said};
+use crate::envs;
 use crate::os;
 use crate::panel;
 use crate::process::{self, Proc, hold};
 use crate::re;
 use crate::state::{Agent, Pending, Question};
 use crate::util::{
-    field, fill, first, head, list, now, number, quoted, random_hex, strings, tail, text, truthy,
-    whole,
+    field, fill, first, head, list, now, number, quoted, random_hex, realpath, strings, tail, text,
+    truthy,
 };
 
-const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
+pub(super) const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
 
 enum Outcome {
     Ok,
@@ -70,6 +70,11 @@ impl Job<'_> {
     }
 }
 
+/// Whether Claude ended because the usage is used up.
+pub(super) fn limit_said(text: &str) -> bool {
+    re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached").is_match(text)
+}
+
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -114,25 +119,29 @@ pub(super) fn follow(
     rest
 }
 
+/// Opens `logs/<name>.jsonl` in a work folder and writes the line that says what comes next.
+pub(super) fn open_log_in(work: &Path, name: &str, mut mark: Value) -> std::io::Result<fs::File> {
+    let dir = work.join("logs");
+    fs::create_dir_all(&dir)?;
+    let mut raw = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join(format!("{name}.jsonl")))?;
+    (mark["type"], mark["at"]) = (json!("autobuild"), json!(now()));
+    write!(raw, "\n{mark}\n")?;
+    Ok(raw)
+}
+
+/// The hook that keeps an agent's edits inside its folders. guard.rs answers it.
+pub(super) fn guard_hook(program: &Path) -> Value {
+    let command = format!("{} guard", quoted(&os::slashes(&program.to_string_lossy())));
+    json!({"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]})
+}
+
 impl Runner {
     /// An agent's log, with a line that says what it is about to do. usage.rs reads this.
-    pub(super) fn open_log(
-        &self,
-        fid: &str,
-        name: &str,
-        mut mark: Value,
-    ) -> std::io::Result<fs::File> {
-        let dir = self
-            .read(fid, super::super::state::Feature::work)
-            .join("logs");
-        fs::create_dir_all(&dir)?;
-        let mut raw = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(dir.join(format!("{name}.jsonl")))?;
-        (mark["type"], mark["at"]) = (json!("autobuild"), json!(now()));
-        write!(raw, "\n{mark}\n")?;
-        Ok(raw)
+    pub(super) fn open_log(&self, fid: &str, name: &str, mark: Value) -> std::io::Result<fs::File> {
+        open_log_in(&self.read(fid, crate::state::Feature::work), name, mark)
     }
 
     /// Fills in a prompt from the prompts.
@@ -197,18 +206,26 @@ impl Runner {
     }
 
     /// What agents may read without asking, and what never. The user's own .env files may hold real passwords.
+    /// They are looked up now, so one that appears during a turn is refused from the next one on.
     pub(super) fn may_read(&self) -> (Vec<String>, Vec<String>) {
         let ctx = &self.ctx;
         let rule = |at: &std::path::Path, more: &str| format!("Read(/{}{more})", os::rule_path(at));
-        let mut never: Vec<String> = ctx
+        // A repo may lie outside the project's folder, or be a link.
+        let repos: Vec<PathBuf> = ctx
             .project
             .repos
             .iter()
-            .map(|r| rule(&ctx.repo(r).join(".env"), ""))
+            .map(|r| realpath(&ctx.repo(r)))
             .collect();
-        never.push(rule(&ctx.url_file, ""));
+        // The top one also before it exists.
+        let mut never: IndexSet<String> = repos.iter().map(|x| rule(&x.join(".env"), "")).collect();
+        never.insert(rule(&ctx.url_file, ""));
+        // Not the data folder: the tasks' copies are there, and agents need their .env files.
+        let starts = [std::slice::from_ref(&ctx.root), &repos].concat();
+        let found = envs::env_files(&starts, &realpath(&ctx.data));
+        never.extend(found.iter().map(|x| rule(x, "")));
         let allowed = [rule(&ctx.root, "/**"), rule(&ctx.project.dir, "/**")];
-        (allowed.into(), never)
+        (allowed.into(), never.into_iter().collect())
     }
 
     /// Run one turn of an agent's session, resuming it if it exists.
@@ -285,7 +302,7 @@ impl Runner {
         ]);
         let settings = json!({
             "permissions": {"allow": allow, "deny": deny},
-            "hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": format!("{} guard", quoted(&os::slashes(&ctx.program.to_string_lossy()))), "timeout": 10}]}]}});
+            "hooks": guard_hook(&ctx.program)});
         let mut cmd = claude(&ctx.tools.claude, &a.model);
         cmd.args([
             "--permission-mode",
@@ -297,7 +314,14 @@ impl Runner {
             "--add-dir",
             &work,
         ]);
-        if ctx.project.of_agent(name).is_some() || name.starts_with("tester") {
+        for x in crate::skills::for_agents(ctx) {
+            cmd.arg("--plugin-dir").arg(x);
+        }
+        // the reviewer changes nothing: no editing, and the guard keeps it out of the code
+        let reviewer = name.starts_with("reviewer-");
+        if reviewer {
+            cmd.args(["--disallowedTools", "Agent", "Edit"]);
+        } else if ctx.project.of_agent(name).is_some() || name.starts_with("tester") {
             cmd.args(["--disallowedTools", "Agent"]);
         }
         match &a.session {
@@ -307,7 +331,12 @@ impl Runner {
         cmd.current_dir(&env.ws)
             .env(
                 "AUTOBUILD_WRITABLE",
-                std::env::join_paths([&env.ws, &work]).map_err(|e| e.to_string())?,
+                std::env::join_paths(if reviewer {
+                    vec![&work]
+                } else {
+                    vec![&env.ws, &work]
+                })
+                .map_err(|e| e.to_string())?,
             )
             .env("AUTOBUILD_OFF_LIMITS", ctx.project.off_limits.join("\n"));
         if let Some(chrome) = os::chrome() {
@@ -320,24 +349,24 @@ impl Runner {
             let mut c = self.lock();
             c.procs.insert(key.clone(), p.clone());
             c.live.insert(key.clone(), true);
+            c.heard.insert(key.clone(), now());
             c.fm(fid).agents[name].status = "working".into();
             c.halted_now(Some(fid)).is_err()
         };
         if stopped {
             p.kill();
         }
-        let heard = Arc::new(AtomicU64::new(whole(now()).unsigned_abs()));
-        self.watchdog(&key, &p, &heard);
+        self.watchdog(&key, &p);
         self.lock().send(&key, msg);
         let mut outcome = Outcome::Error;
         let rest = follow(pipe, &mut raw, |d| {
-            heard.store(whole(now()).unsigned_abs(), Ordering::Relaxed);
             self.hear(&key, step, d, &p, &mut outcome);
         });
         p.wait();
         let mut c = self.lock();
         c.procs.remove(&key);
         c.live.remove(&key);
+        c.heard.remove(&key);
         if let Some(a) = c.fm(fid).agents.get_mut(name) {
             a.status = "idle".into();
             if matches!(outcome, Outcome::Error) && !rest.is_empty() {
@@ -349,14 +378,16 @@ impl Runner {
     }
 
     /// Ends an agent that has said nothing for 45 minutes.
-    fn watchdog(self: &Arc<Self>, key: &Key, p: &Arc<Proc>, heard: &Arc<AtomicU64>) {
-        let (me, key, p, heard) = (self.clone(), key.clone(), p.clone(), heard.clone());
+    fn watchdog(self: &Arc<Self>, key: &Key, p: &Arc<Proc>) {
+        let (me, key, p) = (self.clone(), key.clone(), p.clone());
         std::thread::spawn(move || {
             while p.wait_for(Duration::from_secs(5)).is_none() {
-                if now() - heard.load(Ordering::Relaxed) as f64 > 45.0 * 60.0 {
-                    if let Some(a) = me.lock().fm(&key.0).agents.get_mut(&key.1) {
+                let mut c = me.lock();
+                if c.heard.get(&key).is_some_and(|at| now() - at > 45.0 * 60.0) {
+                    if let Some(a) = c.fm(&key.0).agents.get_mut(&key.1) {
                         a.error = Some("silent for 45 minutes".into());
                     }
+                    drop(c); // ending it can take a while
                     p.kill();
                 }
             }
@@ -366,6 +397,9 @@ impl Runner {
     /// One line of an agent's output.
     fn hear(&self, key: &Key, step: &str, d: &Value, p: &Proc, outcome: &mut Outcome) {
         let mut c = self.lock();
+        if let Some(at) = c.heard.get_mut(key) {
+            *at = now();
+        }
         let (fid, name) = (&key.0, &key.1);
         match d["type"].as_str().unwrap_or("") {
             "system" if d["subtype"] == "init" => {
@@ -403,9 +437,7 @@ impl Runner {
                     Outcome::Budget
                 } else if !truthy(d.get("is_error")) {
                     Outcome::Ok
-                } else if re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached")
-                    .is_match(&said)
-                {
+                } else if limit_said(&said) {
                     if c.s.limit.until() < now() {
                         c.s.limit.until = Some(now() + 1800.0);
                     }
@@ -611,7 +643,9 @@ impl Runner {
                     .iter()
                     .filter(|q| ids.contains(&q.id))
                     .collect::<Vec<_>>();
-            if first.iter().any(|q| q.state == "open") {
+            // in auto mode most answers come at once, so there is nothing to tell the user
+            let alone = c.s.auto_mode.decides() && first.iter().all(|q| q.can_guess());
+            if !alone && first.iter().any(|q| q.state == "open") {
                 let asks = format!(
                     "{fid}: the {} asks: {}",
                     panel::title(&self.ctx.project, agent),
@@ -628,15 +662,14 @@ impl Runner {
         loop {
             self.gate(Some(fid))?;
             let mut c = self.lock();
-            for q in
-                c.s.questions
-                    .iter_mut()
-                    .filter(|q| ids.contains(&q.id) && q.state == "open" && now() > q.deadline)
-            {
-                if q.on_timeout == "skip" || q.recommended.is_empty() {
-                    q.state = "parked".into();
-                } else {
+            let alone = c.s.auto_mode.decides(); // nobody is there to wait for
+            for q in c.s.questions.iter_mut().filter(|q| {
+                ids.contains(&q.id) && q.state == "open" && (alone || now() > q.deadline)
+            }) {
+                if q.can_guess() {
                     (q.state, q.answer) = ("auto".into(), Some(q.recommended.clone()));
+                } else {
+                    q.state = "parked".into();
                 }
             }
             if !c
