@@ -128,6 +128,7 @@ An example with two repositories in one folder:
 
 **Tasks**, as a board (the default) or a list
 - The coloured **priority tags** filter both views; pick one or several. Moving a task while filtered places it next to the tasks you can see.
+- Press a **column's name** on the board to fold it to a narrow strip, and again to unfold it. A folded column still takes a dropped card, and your browser remembers which ones are folded.
 - **Backlog** runs in its own order when the queue is empty. Untick *Carry on with the backlog* to build only what you queue.
 - **Queue** holds your picks. They are built first, in the order shown. Tick tasks in the list and press *Add to queue*, or drag cards on the board.
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
