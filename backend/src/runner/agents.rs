@@ -205,6 +205,27 @@ impl Runner {
         all.map(one).collect::<Vec<_>>().join("\n")
     }
 
+    /// What a builder is told about the checks that follow its turn.
+    pub fn checks_after(&self, fid: &str, repo: &str) -> String {
+        let skipped = self.read(fid, |f| f.skips.iter().any(|x| x == "checks"));
+        let checks = self.ctx.project.repo(repo).map(|r| &r.checks);
+        let Some(checks) = checks.filter(|x| !skipped && !x.is_empty()) else {
+            return "The program runs no checks on this repo for this task, so run the project's own tests yourself.".into();
+        };
+        let one = |c: &crate::project::Check| {
+            let only = if c.when.is_empty() {
+                String::new()
+            } else {
+                format!(" (only if {} changed)", c.when)
+            };
+            format!("\n- {}: `{}`{only}", c.name, c.run)
+        };
+        format!(
+            "Of the tests, run only those for the files you touched, because the program runs these checks afterwards and sends back what fails. That also meets a standing rule to run them all. If such a rule names a check that is not in this list, run that one yourself.{}",
+            checks.iter().map(one).collect::<String>()
+        )
+    }
+
     /// What agents may read without asking, and what never. The user's own .env files may hold real passwords,
     /// and the task list holds the user's private notes.
     /// The .env files are looked up now, so one that appears during a turn is refused from the next one on.
