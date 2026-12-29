@@ -485,6 +485,9 @@ pub struct Tally {
     pub pushed: usize,
     #[serde(default)]
     pub links: Texts,
+    /// The target branches that hold all of the task's commits. Empty: it does not look merged.
+    #[serde(default)]
+    pub landed: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -596,6 +599,13 @@ impl Feature {
     /// The wait that has no answer yet.
     pub fn waiting(&self) -> Option<&Gate> {
         self.gate.as_ref().filter(|g| g.answer.is_none())
+    }
+    /// The branches an approved task looks merged into. Empty while it is being pushed.
+    pub fn landed(&self) -> &[String] {
+        match &self.git.sum {
+            Some(n) if self.status == "approved" && !self.git.busy => &n.landed,
+            _ => &[],
+        }
     }
     pub fn here(&self) -> bool {
         self.env.as_ref().is_some_and(Env::exists)

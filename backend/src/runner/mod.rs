@@ -554,7 +554,7 @@ impl Runner {
         let repos = git.then(|| self.look(fid));
         let c = self.lock();
         let g = &c.f(fid).git;
-        out["git"] = repos.map_or(Value::Null, |r| json!({"repos": r, "why": c.busy_git(fid, false), "whyPush": c.busy_git(fid, true), "busy": g.busy, "clash": g.clash, "error": g.error.get("push").map_or("", String::as_str)}));
+        out["git"] = repos.map_or(Value::Null, |r| json!({"repos": r, "landed": c.f(fid).landed(), "why": c.busy_git(fid, false), "whyPush": c.busy_git(fid, true), "busy": g.busy, "clash": g.clash, "error": g.error.get("push").map_or("", String::as_str)}));
         out
     }
 

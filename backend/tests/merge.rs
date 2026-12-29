@@ -227,6 +227,46 @@ impl World {
         );
         git(&other, &["push", "-q"]);
     }
+    /// Someone merges `rev` into development on the server. Nothing is fetched into the task's folder.
+    fn merge_on_server(&self, repo: &str, rev: &str) {
+        let at = tempfile::tempdir_in(&self.d).unwrap();
+        let bare = self.d.join(format!("{repo}.git"));
+        let (from, to) = (bare.to_str().unwrap(), at.path().to_str().unwrap());
+        git(&self.d, &["clone", "-q", "-b", "development", from, to]);
+        let who = ["-c", "user.name=O", "-c", "user.email=o@example.com"];
+        let merge = ["merge", "-q", "--no-ff", "--no-edit", rev];
+        git(at.path(), &[&who[..], &merge].concat());
+        git(at.path(), &["push", "-q"]);
+    }
+    fn fetch(&self, repo: &str) {
+        git(&self.d.join("ws").join(repo), &["fetch", "-q"]);
+    }
+    /// The branches the task looks merged into, after a fresh look.
+    fn landed(&self) -> Vec<String> {
+        assert!(self.r.look(F).is_some(), "git could not be read");
+        self.f().git.sum.unwrap().landed
+    }
+    /// The dashboard's entry for merging, as (looks merged, text).
+    fn merge_need(&self) -> (Value, String) {
+        let view = self.r.view();
+        let need = view["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["kind"] == "merge")
+            .unwrap();
+        (
+            need["landed"].clone(),
+            need["text"].as_str().unwrap().into(),
+        )
+    }
+    /// Commit, approve and push.
+    #[track_caller]
+    fn pushed(&self, repos: &[&str]) {
+        self.commit_all();
+        self.act("approve", json!({}));
+        assert_eq!(self.push(repos), None);
+    }
     /// A colleague adds a commit to the task's branch, which was pushed before.
     fn colleague_on_the_branch(&self) {
         let other = self.d.join("other");
@@ -834,9 +874,97 @@ fn merged_and_the_branch_deleted_on_gitlab() {
     );
     git(&w.bare(), &["branch", "-D", "feat/x"]);
     git(&w.be, &["fetch", "-q", "--prune"]);
-    w.r.look(F);
+    assert_eq!(w.landed(), ["development"]); // the branch only moved forward
     let sum = w.f().git.sum.unwrap();
     assert_eq!((sum.local, sum.pushed), (0, 1));
+}
+
+#[test]
+fn a_merged_task_looks_merged_only_once_fetched() {
+    let w = World::on(Some(Server::GitLab));
+    w.pushed(&[BACKEND]);
+    let before = (
+        json!(false),
+        "Pushed. Merge it on GitLab, then mark it as merged here.".to_string(),
+    );
+    assert!(w.landed().is_empty());
+    assert_eq!(w.merge_need(), before);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    assert!(w.landed().is_empty(), "not fetched yet");
+    assert_eq!(w.merge_need(), before);
+    w.fetch(BACKEND);
+    // the frontend has no commits of the task, so it does not count
+    assert_eq!(w.landed(), ["development"]);
+    assert_eq!(
+        w.merge_need(),
+        (
+            json!(true),
+            "Looks merged into development. Mark it as merged here, so that tasks waiting for it can start."
+                .to_string()
+        )
+    );
+    assert_eq!(w.r.task(F)["git"]["landed"], json!(["development"]));
+    assert_eq!(
+        w.r.view()["features"][0]["git"]["sum"]["landed"],
+        json!(["development"])
+    );
+    assert_eq!(w.f().status, "approved");
+}
+
+#[test]
+fn a_task_merged_in_part_does_not_look_merged() {
+    let w = World::new();
+    w.commit_all();
+    w.write("a.txt", "3\n");
+    w.pushed(&[BACKEND]);
+    w.merge_on_server(BACKEND, "origin/feat/x~1");
+    w.fetch(BACKEND);
+    assert!(w.landed().is_empty());
+}
+
+#[test]
+fn every_changed_repo_has_to_be_merged() {
+    let w = World::new();
+    fs::write(w.d.join("ws").join(FRONTEND).join("a.txt"), "3\n").unwrap();
+    w.pushed(&REPOS);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    w.fetch(BACKEND);
+    assert!(w.landed().is_empty());
+    w.merge_on_server(FRONTEND, "origin/feat/x");
+    w.fetch(FRONTEND);
+    assert_eq!(w.landed(), ["development"]);
+}
+
+#[test]
+fn new_work_takes_the_merge_hint_away() {
+    let w = World::new();
+    w.pushed(&[BACKEND]);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    w.fetch(BACKEND);
+    assert_eq!(w.landed(), ["development"]);
+    w.write("a.txt", "3\n");
+    assert!(w.landed().is_empty());
+    assert_eq!(w.needs(), ["save"]);
+    w.commit_all();
+    assert!(w.landed().is_empty());
+    assert_eq!(w.needs(), ["save"]);
+}
+
+#[test]
+fn the_target_branch_is_looked_up_as_this_computer_has_it() {
+    let w = World::new();
+    w.pushed(&[BACKEND]);
+    let aim = |to: &str| {
+        w.edit(|f| {
+            let env = f.env.as_mut().unwrap();
+            env.from.insert(BACKEND.into(), to.into());
+        });
+    };
+    aim("origin/none");
+    assert!(w.landed().is_empty());
+    git(&w.be, &["branch", "local"]);
+    aim("local");
+    assert_eq!(w.landed(), ["local"]);
 }
 
 #[test]
@@ -909,6 +1037,24 @@ fn a_task_from_the_earlier_version() {
     );
     let env = f.env.unwrap();
     assert_eq!(env.start, Some(env.bases));
+}
+
+#[test]
+fn figures_saved_before_the_merge_hint_still_load() {
+    let w = World::new();
+    w.pushed(&[BACKEND]);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    w.fetch(BACKEND);
+    assert_eq!(w.landed(), ["development"]);
+    w.r.lock().save();
+    let mut s: Value = serde_json::from_str(&fs::read_to_string(w.ctx.state()).unwrap()).unwrap();
+    let sum = s["features"][F]["git"]["sum"].as_object_mut().unwrap();
+    assert!(sum.remove("landed").is_some());
+    fs::write(w.ctx.state(), s.to_string()).unwrap();
+    let r = Runner::new(w.ctx.clone(), w.ws.clone(), true).unwrap();
+    assert!(r.lock().f(F).landed().is_empty());
+    r.look(F);
+    assert_eq!(r.lock().f(F).landed(), ["development"]);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -192,6 +192,8 @@ pub struct Repo {
     pub error: String,
     /// The branch this work is meant for, without its server.
     pub target: String,
+    /// The newest of the task's commits is in this computer's copy of that branch.
+    pub landed: bool,
 }
 pub type Status = IndexMap<String, Repo>;
 
@@ -213,6 +215,10 @@ pub fn status(f: &Feature) -> Res<Status> {
             Some(x) if !x.is_empty() => x.clone(),
             _ => new_request(env, repo)?,
         };
+        let landed = match cs.first() {
+            Some(tip) => is_in(env, repo, &tip.sha, &aim_ref(env, repo))?,
+            None => false,
+        };
         out.insert(
             repo.into(),
             Repo {
@@ -223,6 +229,7 @@ pub fn status(f: &Feature) -> Res<Status> {
                 link,
                 error: f.git.error.get(repo).cloned().unwrap_or_default(),
                 target: aim(env, repo).into(),
+                landed,
             },
         );
     }
@@ -237,10 +244,24 @@ pub fn tally(st: &Status) -> Tally {
             .filter(|c| c.pushed == pushed)
             .count()
     };
+    let (left, local) = (st.values().map(|r| r.left.len()).sum(), count(false));
+    let own = || st.values().filter(|r| !r.commits.is_empty());
+    let landed = if left == 0 && local == 0 && own().all(|r| r.landed) {
+        // empty as well if no repo has commits
+        own()
+            .map(|r| r.target.as_str())
+            .collect::<IndexSet<_>>()
+            .into_iter()
+            .map(String::from)
+            .collect()
+    } else {
+        Vec::new()
+    };
     Tally {
-        left: st.values().map(|r| r.left.len()).sum(),
-        local: count(false),
+        left,
+        local,
         pushed: count(true),
+        landed,
         links: st
             .iter()
             .filter(|(_, r)| !r.link.is_empty())
@@ -253,6 +274,17 @@ pub fn tally(st: &Status) -> Tally {
 fn aim<'a>(env: &'a Env, repo: &str) -> &'a str {
     let target = env.target(repo);
     target.strip_prefix("origin/").unwrap_or(target)
+}
+
+/// The full name of that branch as this computer has it, so that it is never read as the task's own.
+fn aim_ref(env: &Env, repo: &str) -> String {
+    let target = env.target(repo);
+    let kind = if aim(env, repo) == target {
+        "heads" // a branch that is only on this computer
+    } else {
+        "remotes"
+    };
+    format!("refs/{kind}/{target}")
 }
 
 /// The git server's own page for asking to merge the task's branch.

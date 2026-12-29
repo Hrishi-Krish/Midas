@@ -534,16 +534,25 @@ pub fn needs(s: &State) -> Vec<Value> {
                 json!({}),
             );
         } else if sum.is_some_and(|n| n.pushed > 0) {
+            let into = f.landed();
+            let what = if into.is_empty() {
+                format!(
+                    "Pushed. Merge it on {}, then mark it as merged here.",
+                    s.project.server_name()
+                )
+            } else {
+                format!(
+                    "Looks merged into {}. Mark it as merged here, so that tasks waiting for it can start.",
+                    into.join(" and ")
+                )
+            };
             add(
                 "merge",
                 false,
                 Some(f),
-                &format!(
-                    "Pushed. Merge it on {}, then mark it as merged here.",
-                    s.project.server_name()
-                ),
+                &what,
                 f.git.at.or(f.since),
-                json!({}),
+                json!({"landed": !into.is_empty()}),
             );
         } else if f.status == "built" {
             add(
