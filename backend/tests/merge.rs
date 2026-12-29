@@ -8,81 +8,25 @@ mod common;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
-use common::{BACKEND, FRONTEND, REPOS, Scripted, act, ctx, kinds, says, script, until};
-use midas::config::{Ctx, Slot};
-use midas::envs::{self, Failures, Files, Services};
-use midas::process::Res;
+use common::{
+    BACKEND, FRONTEND, OnlyGit, REPOS, Scripted, act, ctx, git, kinds, says, script, until,
+};
+use midas::config::Ctx;
+use midas::envs;
+use midas::project::{Project, Server};
 use midas::runner::Runner;
-use midas::saving;
+use midas::saving::{self, Pulled};
 use midas::state::{Env, Feature};
 use midas::usage::Usage;
 use midas::util::{merged, round};
 use midas::workspace::Workspace;
 
 const F: &str = "MV2-900";
-
-fn git(d: &Path, args: &[&str]) -> String {
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(d)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        o.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    String::from_utf8(o.stdout).unwrap()
-}
-
-/// Real git, but no database, no services and no desktop.
-struct OnlyGit(Arc<Scripted>);
-impl Workspace for OnlyGit {
-    fn new_work_item(&self, slug: &str) -> Res<String> {
-        self.0.new_work_item(slug)
-    }
-    fn create(&self, fid: &str, slug: &str, base: Option<&str>) -> Res<Env> {
-        self.0.create(fid, slug, base)
-    }
-    fn adopt(&self, env: &mut Env) -> Res<()> {
-        envs::adopt(env)
-    }
-    fn assert_untouched(&self, env: &Env) -> Res<()> {
-        envs::assert_untouched(env)
-    }
-    fn changed(&self, env: &Env, whole: bool) -> Res<Files> {
-        envs::changed(env, whole)
-    }
-    fn discard(&self, env: &Env) -> Res<bool> {
-        self.0.discard(env)
-    }
-    fn slim(&self, _: &Env) {}
-    fn commit(&self, env: &mut Env, message: &str) -> Res<()> {
-        envs::commit(env, message)
-    }
-    fn checks(&self, env: &Env, c: &(dyn Fn() -> bool + Sync)) -> Res<Failures> {
-        self.0.checks(env, c)
-    }
-    fn ready(&self, _: &Env) -> Res<()> {
-        Ok(())
-    }
-    fn stack(&self, env: &Env, slot: Slot) -> Res<Arc<dyn Services>> {
-        self.0.stack(env, slot)
-    }
-    fn ai_spend(&self, env: &Env) -> Res<f64> {
-        self.0.ai_spend(env)
-    }
-    fn notify(&self, text: &str) {
-        self.0.notify(text);
-    }
-}
 
 struct World {
     d: PathBuf,
@@ -96,6 +40,10 @@ struct World {
 
 impl World {
     fn new() -> World {
+        World::on(None)
+    }
+    /// A project that takes its git server for this one. The remotes stay on disk.
+    fn on(server: Option<Server>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().canonicalize().unwrap();
         let (ws, mut bases) = (d.join("ws"), IndexMap::new());
@@ -167,6 +115,10 @@ impl World {
         }
         let mut ctx = ctx(&d);
         ctx.tools.claude = d.join("claude").display().to_string();
+        ctx.project = Arc::new(Project {
+            server,
+            ..Project::clone(&ctx.project)
+        });
         let (ctx, seen) = (Arc::new(ctx), Scripted::new(&d));
         let real: Arc<dyn Workspace> = Arc::new(OnlyGit(seen.clone()));
         let r = Runner::new(ctx.clone(), real.clone(), true).unwrap();
@@ -267,6 +219,61 @@ impl World {
         let from = from.to_str().unwrap();
         git(&self.d, &["clone", "-q", "-b", "development", from, to]);
         fs::write(other.join(file), text).unwrap();
+        git(&other, &["add", "."]);
+        let who = ["-c", "user.name=O", "-c", "user.email=o@example.com"];
+        git(
+            &other,
+            &[&who[..], &["commit", "-qm", "colleague"]].concat(),
+        );
+        git(&other, &["push", "-q"]);
+    }
+    /// Someone merges `rev` into development on the server. Nothing is fetched into the task's folder.
+    fn merge_on_server(&self, repo: &str, rev: &str) {
+        let at = tempfile::tempdir_in(&self.d).unwrap();
+        let bare = self.d.join(format!("{repo}.git"));
+        let (from, to) = (bare.to_str().unwrap(), at.path().to_str().unwrap());
+        git(&self.d, &["clone", "-q", "-b", "development", from, to]);
+        let who = ["-c", "user.name=O", "-c", "user.email=o@example.com"];
+        let merge = ["merge", "-q", "--no-ff", "--no-edit", rev];
+        git(at.path(), &[&who[..], &merge].concat());
+        git(at.path(), &["push", "-q"]);
+    }
+    fn fetch(&self, repo: &str) {
+        git(&self.d.join("ws").join(repo), &["fetch", "-q"]);
+    }
+    /// The branches the task looks merged into, after a fresh look.
+    fn landed(&self) -> Vec<String> {
+        assert!(self.r.look(F).is_some(), "git could not be read");
+        self.f().git.sum.unwrap().landed
+    }
+    /// The dashboard's entry for merging, as (looks merged, text).
+    fn merge_need(&self) -> (Value, String) {
+        let view = self.r.view();
+        let need = view["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["kind"] == "merge")
+            .unwrap();
+        (
+            need["landed"].clone(),
+            need["text"].as_str().unwrap().into(),
+        )
+    }
+    /// Commit, approve and push.
+    #[track_caller]
+    fn pushed(&self, repos: &[&str]) {
+        self.commit_all();
+        self.act("approve", json!({}));
+        assert_eq!(self.push(repos), None);
+    }
+    /// A colleague adds a commit to the task's branch, which was pushed before.
+    fn colleague_on_the_branch(&self) {
+        let other = self.d.join("other");
+        let (from, to) = (self.bare(), other.to_str().unwrap());
+        let from = from.to_str().unwrap();
+        git(&self.d, &["clone", "-q", "-b", "feat/x", from, to]);
+        fs::write(other.join("b.txt"), "b\n").unwrap();
         git(&other, &["add", "."]);
         let who = ["-c", "user.name=O", "-c", "user.email=o@example.com"];
         git(
@@ -524,7 +531,7 @@ fn no_undo_after_push_and_later_commits_join_the_branch() {
     w.commit_all();
     w.act("approve", json!({}));
     w.push(&[BACKEND]);
-    says(w.undo(), "already on GitLab");
+    says(w.undo(), "already on the git server");
     w.edit(|f| drop(f.steps.insert("spec".into(), json!({}))));
     w.act("revise", json!({"text": "more"}));
     w.edit(|f| f.status = "built".into());
@@ -546,33 +553,7 @@ fn push_refuses_what_was_not_seen_and_never_forces() {
         "changed since",
     );
     w.push(&[BACKEND]);
-    let other = w.d.join("other");
-    git(
-        &w.d,
-        &[
-            "clone",
-            "-q",
-            "-b",
-            "feat/x",
-            w.bare().to_str().unwrap(),
-            other.to_str().unwrap(),
-        ],
-    );
-    fs::write(other.join("b.txt"), "b\n").unwrap();
-    git(&other, &["add", "."]);
-    git(
-        &other,
-        &[
-            "-c",
-            "user.name=O",
-            "-c",
-            "user.email=o@example.com",
-            "commit",
-            "-qm",
-            "colleague",
-        ],
-    );
-    git(&other, &["push", "-q"]);
+    w.colleague_on_the_branch();
     let top = git(&w.bare(), &["rev-parse", "feat/x"]);
     w.write("a.txt", "5\n");
     w.commit_all();
@@ -603,6 +584,50 @@ fn push_refuses_what_was_not_seen_and_never_forces() {
 }
 
 #[test]
+fn texts_name_the_projects_git_server() {
+    for (server, name, start) in [
+        (Some(Server::GitHub), "GitHub", "GitHub"),
+        (Some(Server::GitLab), "GitLab", "GitLab"),
+        (None, "the git server", "The git server"),
+    ] {
+        let w = World::on(server);
+        w.commit_all();
+        w.act("approve", json!({}));
+        assert_eq!(w.push(&[BACKEND]), None);
+        let view = w.r.view();
+        assert_eq!(view["project"]["server"], json!(name));
+        assert_eq!(
+            view["needs"][0]["text"],
+            json!(format!(
+                "Pushed. Merge it on {name}, then mark it as merged here."
+            ))
+        );
+        let event = format!("{F}: pushed. Merge it on {name}, then mark it as merged");
+        assert!(
+            view["events"].to_string().contains(&event),
+            "{}",
+            view["events"]
+        );
+        assert_eq!(
+            w.undo(),
+            Some(format!(
+                "This commit is already on {name}, so it cannot be undone from here."
+            ))
+        );
+        w.colleague_on_the_branch();
+        w.write("a.txt", "5\n");
+        w.commit_all();
+        w.push(&[BACKEND]);
+        assert_eq!(
+            w.f().git.error[BACKEND],
+            format!(
+                "{start} has commits on this branch that are not here, so it did not accept the push. Nothing was overwritten. Bring them in first, for example from the Terminal button."
+            )
+        );
+    }
+}
+
+#[test]
 fn a_push_brings_the_latest_target_branch_in_first() {
     let w = World::new();
     w.commit_all();
@@ -621,23 +646,168 @@ fn a_push_brings_the_latest_target_branch_in_first() {
     assert_eq!((sum.local, sum.pushed), (0, 2));
 }
 
-#[test]
-fn a_conflict_stops_the_push_and_leaves_the_files_alone() {
+/// A committed and approved task whose a.txt says 2, where the server's development says "theirs".
+fn conflicting() -> World {
     let w = World::new();
     w.commit(&["naïve new.py"], "feat(x): do it");
     w.act("approve", json!({}));
-    let top = w.top(BACKEND);
     w.colleague("a.txt", "theirs\n");
-    w.push(&[BACKEND]);
-    let why = w.f().git.error[BACKEND].clone();
-    assert!(
-        why.contains("a.txt") && why.contains("Nothing was pushed"),
-        "{why}"
+    w
+}
+
+impl World {
+    /// What the agent writes in its n-th answer.
+    fn settles(&self, n: usize, text: &str) {
+        let files = json!({"a.txt": text}).to_string();
+        fs::write(self.d.join(format!("settle-{n}")), files).unwrap();
+    }
+    /// What the agent was told, one text per answer.
+    fn asked(&self) -> Vec<String> {
+        fs::read_to_string(self.d.join("settles.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|x| serde_json::from_str::<Value>(x).unwrap()["msg"].to_string())
+            .collect()
+    }
+    /// The push failed for this reason, and left nothing behind.
+    #[track_caller]
+    fn untouched(&self, top: &str, why: &str) {
+        let error = self.f().git.error[BACKEND].clone();
+        assert!(
+            error.contains(why) && error.contains("Nothing was pushed"),
+            "{error}"
+        );
+        assert_eq!(
+            (self.sent(), self.top(BACKEND)),
+            (String::new(), top.into())
+        );
+        assert_eq!(fs::read_to_string(self.be.join("a.txt")).unwrap(), "2\n");
+        assert!(self.be.join("naïve new.py").exists());
+        // not committed before, and still there
+        let left = git(&self.be, &["diff", "--name-only", "HEAD"]);
+        assert_eq!(left, ".gitignore\n");
+        self.no_desk();
+        let git = self.f().git;
+        assert!(git.back.is_none() && git.doing.is_empty(), "{git:?}");
+    }
+    #[track_caller]
+    fn no_desk(&self) {
+        assert!(!self.d.join("ws.merge").exists());
+        let all = git(&self.be, &["worktree", "list"]);
+        assert_eq!(all.lines().count(), 1, "{all}");
+    }
+}
+
+#[test]
+fn a_conflict_is_settled_by_an_agent_and_pushed() {
+    let w = conflicting();
+    w.settles(1, "2 and theirs\n");
+    // a tool of the agent rewrites a file that is never committed
+    let files = json!({"a.txt": "2 and theirs\n", "CLAUDE.md": "made up\n"}).to_string();
+    fs::write(w.d.join("settle-1"), files).unwrap();
+    assert_eq!(w.push(&[BACKEND]), None);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    assert_eq!(git(&w.bare(), &["show", "feat/x:a.txt"]), "2 and theirs\n");
+    assert_eq!(count(&w.bare(), "feat/x..development"), 0);
+    assert_eq!(git(&w.bare(), &["ls-tree", "feat/x", "CLAUDE.md"]), "");
+    assert_eq!(
+        fs::read_to_string(w.be.join("a.txt")).unwrap(),
+        "2 and theirs\n"
     );
-    assert_eq!((w.sent(), w.top(BACKEND)), (String::new(), top));
-    assert_eq!(fs::read_to_string(w.be.join("a.txt")).unwrap(), "2\n");
     assert!(w.be.join("naïve new.py").exists());
-    assert_eq!(git(&w.be, &["diff", "--name-only", "--diff-filter=U"]), "");
+    assert_eq!(w.env().bases[BACKEND], w.top(BACKEND));
+    assert!(git(&w.be, &["log", "-1", "--format=%B"]).contains("a.txt"));
+    assert_eq!(w.asked().len(), 1);
+    assert!(w.asked()[0].contains("- `a.txt`"), "{:?}", w.asked());
+    assert!((w.f().spent - 0.1).abs() < 1e-9, "{}", w.f().spent);
+    w.no_desk();
+}
+
+#[test]
+fn the_agent_hears_what_is_still_wrong() {
+    let w = conflicting();
+    w.settles(2, "2 but theirs broke\n"); // the first answer leaves the marks
+    w.settles(3, "2 and theirs\n");
+    w.seen.fail("mimir-backend: lint", "bad line");
+    w.push(&[BACKEND]);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    assert_eq!(git(&w.bare(), &["show", "feat/x:a.txt"]), "2 and theirs\n");
+    // the two tries are one merge
+    assert_eq!(count(&w.bare(), "development..feat/x"), 2);
+    let asked = w.asked();
+    assert!(
+        asked.len() == 3 && asked[1].contains("marks of the conflict"),
+        "{asked:?}"
+    );
+    assert!(asked[2].contains("bad line"), "{asked:?}");
+}
+
+#[test]
+fn a_conflict_the_agent_cannot_settle_leaves_everything_as_it_was() {
+    let w = conflicting();
+    let top = w.top(BACKEND);
+    w.push(&[BACKEND]); // the marks stay
+    assert_eq!(w.asked().len(), 3);
+    w.untouched(&top, "conflicts are left in a.txt");
+}
+
+#[test]
+fn a_merge_that_breaks_the_checks_is_taken_back() {
+    let w = conflicting();
+    let top = w.top(BACKEND);
+    for n in 1..=3 {
+        w.settles(n, &format!("try {n}\n"));
+        w.seen.fail("mimir-backend: lint", "bad line");
+    }
+    w.push(&[BACKEND]);
+    w.untouched(&top, "bad line");
+}
+
+#[test]
+fn a_choice_only_the_user_can_make_is_put_to_them() {
+    let w = conflicting();
+    let top = w.top(BACKEND);
+    fs::write(w.d.join("settle-say"), "CANNOT: keep the limit or drop it").unwrap();
+    w.push(&[BACKEND]);
+    assert_eq!(w.asked().len(), 1);
+    w.untouched(&top, "keep the limit or drop it");
+}
+
+#[test]
+fn a_merge_that_was_not_checked_when_the_program_ended_is_taken_back() {
+    let w = conflicting();
+    let old = w.top(BACKEND);
+    git(&w.be, &["commit", "-q", "--allow-empty", "-m", "unchecked"]);
+    let new = w.top(BACKEND);
+    w.edit(|f| {
+        f.git.busy = true;
+        f.git.back = Some(midas::state::Move {
+            repo: BACKEND.into(),
+            from: new,
+            to: old.clone(),
+        });
+    });
+    fs::create_dir(w.d.join("ws.merge")).unwrap();
+    w.r.lock().save();
+    let r = Runner::new(w.ctx.clone(), w.ws.clone(), true).unwrap();
+    assert_eq!(w.top(BACKEND), old);
+    assert!(r.lock().f(F).git.back.is_none());
+    w.no_desk();
+}
+
+#[test]
+fn a_conflict_in_a_file_agents_may_not_edit_stops_the_push_and_leaves_the_files_alone() {
+    let w = World::new();
+    // the user committed this one, as Midas never does
+    git(&w.be, &["add", "CLAUDE.md"]);
+    git(&w.be, &["commit", "-qm", "rules"]);
+    w.commit(&["naïve new.py"], "feat(x): do it");
+    w.act("approve", json!({}));
+    let top = w.top(BACKEND);
+    w.colleague("CLAUDE.md", "theirs\n");
+    w.push(&[BACKEND]);
+    assert!(w.asked().is_empty());
+    w.untouched(&top, "CLAUDE.md");
     // settled by hand, as the message says
     let merge = [
         "merge",
@@ -674,7 +844,8 @@ fn a_task_built_on_another_keeps_its_starting_point() {
     let other = w.top(BACKEND); // stands for the other task's commit, which development does not have
     env.start = Some([(BACKEND.to_string(), other.clone())].into());
     w.colleague("theirs.txt", "t\n");
-    assert!(saving::pull(&mut env, BACKEND, &other).unwrap().is_some());
+    let pulled = saving::pull(&mut env, BACKEND, &other).unwrap();
+    assert!(matches!(pulled, Pulled::Merged(_)), "{pulled:?}");
     assert_eq!(env.start(BACKEND), other);
 }
 
@@ -703,9 +874,97 @@ fn merged_and_the_branch_deleted_on_gitlab() {
     );
     git(&w.bare(), &["branch", "-D", "feat/x"]);
     git(&w.be, &["fetch", "-q", "--prune"]);
-    w.r.look(F);
+    assert_eq!(w.landed(), ["development"]); // the branch only moved forward
     let sum = w.f().git.sum.unwrap();
     assert_eq!((sum.local, sum.pushed), (0, 1));
+}
+
+#[test]
+fn a_merged_task_looks_merged_only_once_fetched() {
+    let w = World::on(Some(Server::GitLab));
+    w.pushed(&[BACKEND]);
+    let before = (
+        json!(false),
+        "Pushed. Merge it on GitLab, then mark it as merged here.".to_string(),
+    );
+    assert!(w.landed().is_empty());
+    assert_eq!(w.merge_need(), before);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    assert!(w.landed().is_empty(), "not fetched yet");
+    assert_eq!(w.merge_need(), before);
+    w.fetch(BACKEND);
+    // the frontend has no commits of the task, so it does not count
+    assert_eq!(w.landed(), ["development"]);
+    assert_eq!(
+        w.merge_need(),
+        (
+            json!(true),
+            "Looks merged into development. Mark it as merged here, so that tasks waiting for it can start."
+                .to_string()
+        )
+    );
+    assert_eq!(w.r.task(F)["git"]["landed"], json!(["development"]));
+    assert_eq!(
+        w.r.view()["features"][0]["git"]["sum"]["landed"],
+        json!(["development"])
+    );
+    assert_eq!(w.f().status, "approved");
+}
+
+#[test]
+fn a_task_merged_in_part_does_not_look_merged() {
+    let w = World::new();
+    w.commit_all();
+    w.write("a.txt", "3\n");
+    w.pushed(&[BACKEND]);
+    w.merge_on_server(BACKEND, "origin/feat/x~1");
+    w.fetch(BACKEND);
+    assert!(w.landed().is_empty());
+}
+
+#[test]
+fn every_changed_repo_has_to_be_merged() {
+    let w = World::new();
+    fs::write(w.d.join("ws").join(FRONTEND).join("a.txt"), "3\n").unwrap();
+    w.pushed(&REPOS);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    w.fetch(BACKEND);
+    assert!(w.landed().is_empty());
+    w.merge_on_server(FRONTEND, "origin/feat/x");
+    w.fetch(FRONTEND);
+    assert_eq!(w.landed(), ["development"]);
+}
+
+#[test]
+fn new_work_takes_the_merge_hint_away() {
+    let w = World::new();
+    w.pushed(&[BACKEND]);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    w.fetch(BACKEND);
+    assert_eq!(w.landed(), ["development"]);
+    w.write("a.txt", "3\n");
+    assert!(w.landed().is_empty());
+    assert_eq!(w.needs(), ["save"]);
+    w.commit_all();
+    assert!(w.landed().is_empty());
+    assert_eq!(w.needs(), ["save"]);
+}
+
+#[test]
+fn the_target_branch_is_looked_up_as_this_computer_has_it() {
+    let w = World::new();
+    w.pushed(&[BACKEND]);
+    let aim = |to: &str| {
+        w.edit(|f| {
+            let env = f.env.as_mut().unwrap();
+            env.from.insert(BACKEND.into(), to.into());
+        });
+    };
+    aim("origin/none");
+    assert!(w.landed().is_empty());
+    git(&w.be, &["branch", "local"]);
+    aim("local");
+    assert_eq!(w.landed(), ["local"]);
 }
 
 #[test]
@@ -781,6 +1040,24 @@ fn a_task_from_the_earlier_version() {
 }
 
 #[test]
+fn figures_saved_before_the_merge_hint_still_load() {
+    let w = World::new();
+    w.pushed(&[BACKEND]);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    w.fetch(BACKEND);
+    assert_eq!(w.landed(), ["development"]);
+    w.r.lock().save();
+    let mut s: Value = serde_json::from_str(&fs::read_to_string(w.ctx.state()).unwrap()).unwrap();
+    let sum = s["features"][F]["git"]["sum"].as_object_mut().unwrap();
+    assert!(sum.remove("landed").is_some());
+    fs::write(w.ctx.state(), s.to_string()).unwrap();
+    let r = Runner::new(w.ctx.clone(), w.ws.clone(), true).unwrap();
+    assert!(r.lock().f(F).landed().is_empty());
+    r.look(F);
+    assert_eq!(r.lock().f(F).landed(), ["development"]);
+}
+
+#[test]
 fn drafts() {
     let w = World::new();
     let d = saving::drafts(
@@ -833,6 +1110,40 @@ fn drafts() {
 }
 
 #[test]
+fn a_failed_draft_says_what_to_do() {
+    let w = World::new();
+    let unreadable = "The AI answered, but not in a form Midas can use. Press Draft with AI to try again, or write the message yourself.";
+    let no_answer = "The AI ended without an answer. Press Draft with AI to try again, or write the message yourself.";
+    let files = w.files();
+    let result = |text: &str, cost: f64| {
+        let answer =
+            json!({"type": "result", "is_error": false, "total_cost_usd": cost, "result": text});
+        format!("printf '%s\\n' '{answer}'\n")
+    };
+    for (prints, error, spent) in [
+        (result("Sorry, I cannot do that.", 0.25), unreadable, 0.25),
+        (result(" ", 0.5), no_answer, 0.75),
+        (String::new(), no_answer, 0.75),
+    ] {
+        script(
+            &w.d.join("claude"),
+            &format!("#!/bin/sh\nread -r x\n{prints}"),
+        );
+        assert_eq!(w.act("draft", json!({"repos": {BACKEND: ["a.txt"]}})), None);
+        until(&w.r, "the draft", 10, || {
+            w.f().git.draft.is_some_and(|d| d.state != "working")
+        });
+        let f = w.f();
+        let d = f.git.draft.unwrap();
+        assert_eq!(
+            (d.state.as_str(), d.error.as_str(), json!(d.text), f.spent),
+            ("failed", error, json!({}), spent)
+        );
+        assert_eq!(w.files(), files);
+    }
+}
+
+#[test]
 fn web_address() {
     let w = World::new();
     for (remote, web) in [
@@ -848,6 +1159,44 @@ fn web_address() {
     ] {
         git(&w.be, &["remote", "set-url", "origin", remote]);
         assert_eq!(envs::web_url(&w.be).unwrap(), web);
+    }
+}
+
+#[test]
+fn the_link_to_a_new_request_depends_on_the_server() {
+    let w = World::new();
+    w.commit_all();
+    w.act("approve", json!({}));
+    assert_eq!(w.push(&[BACKEND]), None);
+    w.edit(|f| f.git.links.clear());
+    for (remote, link) in [
+        (
+            "git@github.com:a/b.git",
+            "https://github.com/a/b/compare/development...feat%2Fx?expand=1",
+        ),
+        (
+            "https://gitea.example.com/a/b.git",
+            "https://gitea.example.com/a/b/compare/development...feat%2Fx?expand=1",
+        ),
+        (
+            "git@bitbucket.org:a/b.git",
+            "https://bitbucket.org/a/b/pull-requests/new?source=feat%2Fx&dest=development",
+        ),
+        (
+            "https://codeberg.org/a/b.git",
+            "https://codeberg.org/a/b/compare/development...feat%2Fx?expand=1",
+        ),
+        (
+            "git@gitlab.com:a/b.git",
+            "https://gitlab.com/a/b/-/merge_requests/new?merge_request%5Bsource_branch%5D=feat%2Fx&merge_request%5Btarget_branch%5D=development",
+        ),
+        (
+            "git@git.example.com:a/b.git",
+            "https://git.example.com/a/b/-/merge_requests/new?merge_request%5Bsource_branch%5D=feat%2Fx&merge_request%5Btarget_branch%5D=development",
+        ),
+    ] {
+        git(&w.be, &["remote", "set-url", "origin", remote]);
+        assert_eq!(w.r.task(F)["git"]["repos"][BACKEND]["link"], json!(link));
     }
 }
 
@@ -917,4 +1266,95 @@ fn tokens_are_counted_once() {
         ]
     );
     assert_eq!((total.tok.fresh, round(total.cost, 6)), (67, 0.45));
+}
+
+impl World {
+    /// Press Push, and return as soon as the agent has the conflict.
+    fn push_and_leave(&self) {
+        fs::write(self.d.join("settle-slow"), "").unwrap();
+        let shas = json!({BACKEND: self.top(BACKEND)});
+        assert_eq!(self.act("push", json!({"shas": shas})), None);
+        until(&self.r, "the agent", 20, || {
+            self.d.join("settles.log").exists()
+        });
+    }
+}
+
+#[test]
+fn a_push_can_be_stopped_while_its_conflict_is_settled() {
+    let w = conflicting();
+    let top = w.top(BACKEND);
+    says(w.act("push-stop", json!({})), "nothing to stop");
+    w.push_and_leave();
+    let view = w.r.view()["features"][0]["git"].clone();
+    assert!(
+        view["since"].is_number() && view["doing"].as_str().unwrap().contains("settling"),
+        "{view}"
+    );
+    assert_eq!(w.act("push-stop", json!({})), None);
+    until(&w.r, "the end", 15, || !w.f().git.busy);
+    let f = w.f();
+    assert!(f.git.error[BACKEND].contains("You stopped"), "{:?}", f.git);
+    assert!(f.skip.is_none() && f.git.since.is_none() && f.status == "approved");
+    assert_eq!((w.sent(), w.top(BACKEND)), (String::new(), top));
+    w.no_desk();
+    // and it can be pushed again
+    w.settles(2, "2 and theirs\n");
+    w.push(&[BACKEND]);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+}
+
+#[test]
+fn a_landing_asked_for_during_a_push_begins_after_it() {
+    let w = conflicting();
+    w.push_and_leave();
+    w.settles(2, "2 and theirs\n");
+    fs::remove_file(w.d.join("settle-say")).ok();
+    assert_eq!(w.act("land", json!({"on": true})), None);
+    assert!(!w.f().landing());
+    w.act("push-stop", json!({}));
+    until(&w.r, "the end", 15, || !w.f().git.busy);
+    assert!(!w.f().land.unwrap().on, "a stopped push stops this too");
+
+    fs::write(w.d.join("settle-slow"), "").unwrap();
+    let shas = json!({BACKEND: w.top(BACKEND)});
+    w.act("push", json!({"shas": shas}));
+    assert_eq!(w.act("land", json!({"on": true})), None);
+    until(&w.r, "the push", 40, || !w.f().git.busy);
+    let f = w.f();
+    assert!(f.landing() && f.status == "ready", "{:?}", f.land);
+}
+
+#[test]
+fn a_landing_that_waited_for_a_failed_push_says_why() {
+    let w = conflicting();
+    fs::write(w.d.join("settle-say"), "CANNOT: which one?").unwrap();
+    let shas = json!({BACKEND: w.top(BACKEND)});
+    w.edit(|f| {
+        f.land = Some(midas::state::Land {
+            on: true,
+            ..Default::default()
+        });
+    });
+    w.act("push", json!({"shas": shas}));
+    until(&w.r, "the push", 20, || !w.f().git.busy);
+    let stop = w.f().land.unwrap().stop.unwrap();
+    assert!(stop.step == "update" && stop.text.contains("which one?"));
+    assert_eq!(w.needs(), ["land"]);
+}
+
+#[test]
+fn the_user_can_tell_the_agent_how_to_settle_it() {
+    let w = conflicting();
+    fs::write(w.d.join("settle-say"), "CANNOT: which one?").unwrap();
+    w.push(&[BACKEND]);
+    assert!(w.f().git.clash);
+    fs::remove_file(w.d.join("settle-say")).unwrap();
+    w.settles(2, "theirs\n");
+    let shas = json!({BACKEND: w.top(BACKEND)});
+    w.act("push", json!({"shas": shas, "text": "Take theirs."}));
+    until(&w.r, "the push", 20, || !w.f().git.busy);
+    assert!(w.asked()[1].contains("Take theirs."), "{:?}", w.asked());
+    let git = w.f().git;
+    assert!(!git.clash && git.advice.is_empty() && git.error.is_empty());
 }

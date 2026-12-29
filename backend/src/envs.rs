@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 
-use crate::config::{Ctx, Slot, TEST};
+use crate::config::{Ctx, DEV, Slot, TEST};
 use crate::os;
 use crate::process::{EnvError, Out, Proc, Res, capture, hold};
 use crate::project::{Check, Service};
@@ -290,10 +290,55 @@ pub fn whole(ctx: &Ctx, env: &Env) -> bool {
             .all(|(at, own)| at.exists() || !own.exists())
 }
 
+/// Whether a file of this name holds the user's own settings, perhaps with passwords. The example is for everyone.
+pub fn is_env(name: &str) -> bool {
+    name == ".env" || name.starts_with(".env.") && name != ".env.example"
+}
+
+/// The .env files in these folders, at any depth, each once. Leaves out `.git` and the folder `skip`, and follows no links.
+pub fn env_files(starts: &[PathBuf], skip: &Path) -> BTreeSet<PathBuf> {
+    let (mut found, mut seen) = (BTreeSet::new(), HashSet::new());
+    let mut todo = starts.to_vec();
+    while let Some(dir) = todo.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let missed = |e: std::io::Error| {
+            tracing::warn!(folder = %dir.display(), error = %e, "a folder was not searched for .env files");
+        };
+        let all = match fs::read_dir(&dir) {
+            Ok(all) => all,
+            Err(e) => {
+                missed(e);
+                continue;
+            }
+        };
+        for x in all {
+            let x = match x {
+                Ok(x) => x,
+                Err(e) => {
+                    missed(e);
+                    continue;
+                }
+            };
+            let (at, name) = (x.path(), x.file_name());
+            // The type is the entry's own, so a link to a folder is not one.
+            if x.file_type().is_ok_and(|t| t.is_dir()) {
+                if name != ".git" && at != skip {
+                    todo.push(at);
+                }
+            } else if is_env(&name.to_string_lossy()) {
+                found.insert(at);
+            }
+        }
+    }
+    found
+}
+
 /// Never committed: the user's standing files, and anything that looks like a secret or a leftover.
 pub fn keep_out(file: &str) -> bool {
     let name = file.rsplit('/').next().unwrap_or(file);
-    name == ".env" || name.starts_with(".env.") && name != ".env.example"
+    is_env(name)
         || re!(r"(^|/)(CLAUDE|AGENTS)\.md$|(^|/)\.gitignore$|^\.(claude|gitnexus|run)/|^graphify-out/|^logs/|\.(pem|key|p12|pfx|dump|sqlite3?)$|(^|/)id_(rsa|ed25519)").is_match(file)
 }
 
@@ -421,6 +466,50 @@ pub fn checks(ctx: &Ctx, env: &Env, cancelled: &(dyn Fn() -> bool + Sync)) -> Re
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)),
     }
+}
+
+/// Runs one of the project's commands after a merge, in the task's folder. It acts for the user's own copy,
+/// so it gets none of the variables that are for a task's. Its output and errors come together.
+pub fn after_merge(ctx: &Ctx, env: &Env, line: &str) -> Res<Out> {
+    /// As long as the other commands of the project may take.
+    const LIMIT: Duration = Duration::from_secs(1800);
+    let cmd = ctx.command(line, Path::new(&env.ws), None, DEV);
+    let (p, mut pipe) = Proc::piped(cmd)?;
+    hold(&ctx.running).push(p.clone());
+    let timer = p.end_after(LIMIT);
+    let mut raw = Vec::new();
+    let began = now();
+    let _ = std::io::Read::read_to_end(&mut pipe, &mut raw);
+    let ok = p.wait();
+    drop(timer);
+    hold(&ctx.running).retain(|x| !Arc::ptr_eq(x, &p));
+    let mut out = String::from_utf8_lossy(&raw).into_owned();
+    if !ok && now() - began >= LIMIT.as_secs_f64() {
+        out.push_str("\ntimed out after 30 minutes");
+    }
+    Ok(Out {
+        ok,
+        out,
+        err: String::new(),
+    })
+}
+
+/// What tells one version of a file from another: size, time of change and, on Unix, its number on the disk.
+/// "" if it cannot be read.
+pub fn stamp(file: &Path) -> String {
+    let Ok(x) = fs::metadata(file) else {
+        return String::new();
+    };
+    let at = x
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&x);
+    #[cfg(not(unix))]
+    let number = 0;
+    format!("{}-{at}-{number}", x.len())
 }
 
 pub fn new_failures(now: Failures, before: &Failures) -> Failures {
@@ -623,6 +712,61 @@ mod tests {
         ] {
             assert!(!keep_out(x), "{x}");
         }
+    }
+
+    #[test]
+    fn env_files_are_found_at_any_depth() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        let put = |at: &Path| {
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, "").unwrap();
+        };
+        let mut wanted: BTreeSet<PathBuf> = [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "apps/web/.env",
+            "apps/web/.env.local",
+            "node_modules/x/.env",
+        ]
+        .iter()
+        .map(|x| a.join(x))
+        .collect();
+        // A folder of that name is searched, not listed.
+        wanted.extend([b.join(".env"), a.join("py/.env/.env.local")]);
+        for x in &wanted {
+            put(x);
+        }
+        for x in [
+            ".env.example",
+            "apps/web/.env.example",
+            ".envrc",
+            "a.txt",
+            ".git/.env",
+            "data/copy/.env",
+        ] {
+            put(&a.join(x));
+        }
+        let skip = a.join("data");
+        let find = |starts: &[PathBuf]| env_files(starts, &skip);
+        assert_eq!(find(&[a.clone(), b.clone()]), wanted);
+        // a start inside another, and one that is not there
+        let more = [a.join("apps"), d.path().join("none"), a.clone(), b];
+        assert_eq!(find(&more), wanted);
+    }
+
+    #[test]
+    fn linked_folders_are_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().to_path_buf();
+        fs::write(a.join("real"), "").unwrap();
+        os::link(Path::new("real"), &a.join(".env.local")).unwrap();
+        os::link(&a, &a.join("round")).unwrap();
+        assert_eq!(
+            env_files(std::slice::from_ref(&a), &a.join("data")),
+            BTreeSet::from([a.join(".env.local")])
+        );
     }
 
     #[test]
