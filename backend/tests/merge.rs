@@ -7,6 +7,7 @@
 mod common;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -356,6 +357,68 @@ fn a_copied_conversation_is_not_counted_twice() {
         [0.5, 0.1]
     );
     assert_eq!(found.totals["T"].tokens, 1250);
+}
+
+#[test]
+fn a_mark_follows_the_change() {
+    let w = World::new();
+    let by_file = |files: &Value| -> IndexMap<String, String> {
+        let text = |x: &Value, k: &str| x[k].as_str().unwrap().to_string();
+        files
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| (text(x, "file"), text(x, "mark")))
+            .collect()
+    };
+    let marks = || by_file(&w.changes()[BACKEND]["files"]);
+    let row = |n: &str| {
+        w.changes()[BACKEND]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["file"] == n)
+            .unwrap()
+            .clone()
+    };
+
+    let before = marks();
+    w.write("a.txt", "3\n");
+    let after = marks();
+    assert_ne!(after["a.txt"], before["a.txt"], "new content, new mark");
+    for (file, mark) in &before {
+        if file != "a.txt" {
+            assert_eq!(&after[file], mark, "{file} did not change");
+        }
+    }
+    w.write("a.txt", "2\n");
+    assert_eq!(marks(), before, "the earlier content has the earlier mark");
+
+    fs::set_permissions(w.be.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(marks()["a.txt"], before["a.txt"], "permissions count");
+
+    w.write("pic.png", "\0one");
+    let one = marks()["pic.png"].clone();
+    assert_eq!(row("pic.png")["binary"], true);
+    w.write("pic.png", "\0two");
+    assert_ne!(marks()["pic.png"], one, "other bytes, other mark");
+
+    let long = "a line of text\n".repeat(5_000);
+    w.write("big.txt", &format!("{long}one\n"));
+    let one = row("big.txt");
+    w.write("big.txt", &format!("{long}two\n"));
+    let two = row("big.txt");
+    assert_eq!((&two["patch"], &two["cut"]), (&one["patch"], &json!(true)));
+    assert_ne!(two["mark"], one["mark"], "a change beyond the shown part");
+
+    let before = marks();
+    w.commit_all();
+    let shown = w.r.shown(F, BACKEND, &w.top(BACKEND));
+    assert_eq!(
+        by_file(&shown["files"]),
+        before,
+        "committing keeps every mark"
+    );
 }
 
 #[test]

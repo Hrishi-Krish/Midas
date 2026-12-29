@@ -273,10 +273,12 @@ pub struct Row {
     pub binary: bool,
     pub patch: String,
     pub cut: bool,
+    /// Which content and permissions the change goes from and to. The page uses it to know what was read.
+    pub mark: String,
 }
 
 /// Turn git's three listings into one row per file.
-fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
+fn split(raw: &str, numbers: &str, patch: &str) -> Vec<Row> {
     let count: HashMap<&str, (&str, &str)> = numbers
         .split('\0')
         .filter_map(|n| {
@@ -292,10 +294,15 @@ fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
         }
         parts.entry(name).or_default().push_str(line);
     }
-    let x: Vec<&str> = names.split('\0').collect();
+    let x: Vec<&str> = raw.split('\0').collect();
     x.chunks_exact(2)
-        .map(|p| {
-            let (st, name) = (p[0], p[1]);
+        .filter_map(|p| {
+            let name = p[1];
+            // ":<old mode> <new mode> <old content> <new content> <status>"
+            let mut about = p[0].trim_start_matches(':').split(' ');
+            let (was, is) = (about.next()?, about.next()?);
+            let (old, new) = (about.next()?, about.next()?);
+            let st = about.next()?;
             let (add, gone) = count.get(name).copied().unwrap_or(("0", "0"));
             let body = parts
                 .get(format!("diff --git a/{name} b/{name}").as_str())
@@ -305,7 +312,7 @@ fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
                 .and_then(|m| body.get(m.start()..))
                 .unwrap_or("");
             let shown = first(body, SHOWN);
-            Row {
+            Some(Row {
                 file: name.into(),
                 st: st.into(),
                 add: add.parse().unwrap_or(0),
@@ -313,7 +320,8 @@ fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
                 binary: add == "-",
                 patch: shown.into(),
                 cut: shown.len() < body.len(),
-            }
+                mark: format!("{was}.{is}.{}.{}", first(old, 12), first(new, 12)),
+            })
         })
         .collect()
 }
@@ -373,7 +381,7 @@ pub fn pending(env: &Env, repo: &str, only: Option<&[String]>) -> Res<Pending> {
     };
     Ok(Pending {
         files: split(
-            &diff(&["--name-status", "-z"])?,
+            &diff(&["--raw", "--no-abbrev", "-z"])?,
             &diff(&["--numstat", "-z"])?,
             &diff(&[])?,
         ),
@@ -401,7 +409,7 @@ pub fn shown(env: &Env, repo: &str, sha: &str) -> Res<Value> {
         )
     };
     Ok(
-        json!({"files": split(&diff(&["--name-status", "-z"])?, &diff(&["--numstat", "-z"])?, &diff(&[])?), "message": message(env, repo, sha)?}),
+        json!({"files": split(&diff(&["--raw", "--no-abbrev", "-z"])?, &diff(&["--numstat", "-z"])?, &diff(&[])?), "message": message(env, repo, sha)?}),
     )
 }
 
