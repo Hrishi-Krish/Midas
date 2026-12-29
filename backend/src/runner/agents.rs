@@ -4,21 +4,20 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use indexmap::IndexSet;
 use serde_json::{Value, json};
 
 use super::{Go, Halt, Key, Runner, said};
+use crate::ended::Ended;
 use crate::os;
 use crate::panel;
 use crate::process::{self, Proc, hold};
-use crate::re;
 use crate::state::{Agent, Pending, Question};
 use crate::util::{
-    field, fill, first, head, list, now, number, quoted, random_hex, strings, tail, text, truthy,
-    whole,
+    field, fill, first, head, list, now, number, quoted, random_hex, strings, tail, text, whole,
 };
 
 const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
@@ -29,6 +28,26 @@ enum Outcome {
     Auth,
     Limit,
     Error,
+}
+
+/// Why a run is over without a good result, or None if it went well. The first that fits counts:
+/// what the program or the user did comes before Claude's own words, as a Claude that is being
+/// ended may still report a general error.
+fn why_ended(outcome: &Outcome, silent: bool, stopping: bool, skip: Option<&str>) -> Option<Ended> {
+    let said = match outcome {
+        Outcome::Ok => return None,
+        Outcome::Budget => Ended::Budget,
+        Outcome::Auth => Ended::Auth,
+        Outcome::Limit => Ended::Limit,
+        Outcome::Error => Ended::Error,
+    };
+    Some(match skip {
+        _ if silent => Ended::Silent,
+        _ if stopping => Ended::Stopped,
+        Some("hold") => Ended::Paused,
+        Some(_) => Ended::Dropped,
+        None => said,
+    })
 }
 
 /// What a step asks of an agent.
@@ -283,7 +302,9 @@ impl Runner {
             "Read(~/.claude/skills/**)".into(),
             "Read(~/.claude/project-context/**)".into(),
         ]);
+        // Claude Code's own memory is off: it asks agents to write in the user's home, which the guard blocks.
         let settings = json!({
+            "autoMemoryEnabled": false,
             "permissions": {"allow": allow, "deny": deny},
             "hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": format!("{} guard", quoted(&os::slashes(&ctx.program.to_string_lossy()))), "timeout": 10}]}]}});
         let mut cmd = claude(&ctx.tools.claude, &a.model);
@@ -327,7 +348,8 @@ impl Runner {
             p.kill();
         }
         let heard = Arc::new(AtomicU64::new(whole(now()).unsigned_abs()));
-        self.watchdog(&key, &p, &heard);
+        let silent = Arc::new(AtomicBool::new(false));
+        self.watchdog(&key, &p, &heard, &silent);
         self.lock().send(&key, msg);
         let mut outcome = Outcome::Error;
         let rest = follow(pipe, &mut raw, |d| {
@@ -344,19 +366,41 @@ impl Runner {
                 a.error = Some(rest);
             }
         }
+        let why = why_ended(
+            &outcome,
+            silent.load(Ordering::Relaxed),
+            c.stopping,
+            c.f(fid).skip.as_deref(),
+        );
         c.save();
+        drop(c);
+        if let Some(why) = why {
+            // A line break first: a Claude that was ended may have left half a line.
+            let mark = json!({"type": "autobuild", "ended": why, "at": now()});
+            if let Err(e) = write!(raw, "\n{mark}\n") {
+                tracing::warn!(agent = name, error = %e, "could not write why the run ended");
+            }
+        }
         Ok(outcome)
     }
 
-    /// Ends an agent that has said nothing for 45 minutes.
-    fn watchdog(self: &Arc<Self>, key: &Key, p: &Arc<Proc>, heard: &Arc<AtomicU64>) {
+    /// Ends an agent that has said nothing for 45 minutes, and notes in `silent` that it did.
+    fn watchdog(
+        self: &Arc<Self>,
+        key: &Key,
+        p: &Arc<Proc>,
+        heard: &Arc<AtomicU64>,
+        silent: &Arc<AtomicBool>,
+    ) {
         let (me, key, p, heard) = (self.clone(), key.clone(), p.clone(), heard.clone());
+        let silent = silent.clone();
         std::thread::spawn(move || {
             while p.wait_for(Duration::from_secs(5)).is_none() {
                 if now() - heard.load(Ordering::Relaxed) as f64 > 45.0 * 60.0 {
                     if let Some(a) = me.lock().fm(&key.0).agents.get_mut(&key.1) {
                         a.error = Some("silent for 45 minutes".into());
                     }
+                    silent.store(true, Ordering::Relaxed);
                     p.kill();
                 }
             }
@@ -397,26 +441,28 @@ impl Runner {
                 }
             }
             "result" => {
-                let said = first(d, &["result", "errors"]);
                 let mut error = None;
-                *outcome = if field(d, "subtype").contains("budget") {
-                    Outcome::Budget
-                } else if !truthy(d.get("is_error")) {
-                    Outcome::Ok
-                } else if re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached")
-                    .is_match(&said)
-                {
-                    if c.s.limit.until() < now() {
-                        c.s.limit.until = Some(now() + 1800.0);
+                *outcome = match Ended::of(d) {
+                    None => Outcome::Ok,
+                    Some(Ended::Budget) => Outcome::Budget,
+                    Some(Ended::Limit) => {
+                        if c.s.limit.until() < now() {
+                            c.s.limit.until = Some(now() + 1800.0);
+                        }
+                        Outcome::Limit
                     }
-                    Outcome::Limit
-                } else if re!(r"(?i)log ?in|authenticat|oauth").is_match(&said) {
-                    Outcome::Auth
-                } else if matches!(outcome, Outcome::Limit) {
-                    Outcome::Limit
-                } else {
-                    error = Some(head(&said, 300).to_string());
-                    Outcome::Error
+                    Some(Ended::Auth) => Outcome::Auth,
+                    Some(_) if matches!(outcome, Outcome::Limit) => Outcome::Limit,
+                    Some(
+                        Ended::Stopped
+                        | Ended::Paused
+                        | Ended::Dropped
+                        | Ended::Silent
+                        | Ended::Error,
+                    ) => {
+                        error = Some(head(&first(d, &["result", "errors"]), 300).to_string());
+                        Outcome::Error
+                    }
                 };
                 if let Some(a) = c.fm(fid).agents.get_mut(name) {
                     a.cost = a.cost.max(number(d, "total_cost_usd"));
@@ -750,4 +796,30 @@ impl super::Core {
 /// The first line to a Claude that has just been started.
 pub(super) fn begin(p: &Proc, prompt: &str) -> bool {
     p.write(&said(prompt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_program_or_the_user_did_comes_before_claudes_words() {
+        use Outcome::{Auth, Budget, Error, Limit, Ok};
+        for (outcome, silent, stopping, skip, want) in [
+            (Ok, true, true, Some("hold"), None),
+            (Ok, true, false, None, None),
+            (Error, true, true, Some("hold"), Some(Ended::Silent)),
+            (Error, false, true, Some("hold"), Some(Ended::Stopped)),
+            (Error, false, true, None, Some(Ended::Stopped)),
+            (Limit, false, false, Some("hold"), Some(Ended::Paused)),
+            (Error, false, false, Some("skip"), Some(Ended::Dropped)),
+            (Error, false, false, Some("delete"), Some(Ended::Dropped)),
+            (Budget, false, false, None, Some(Ended::Budget)),
+            (Auth, false, false, None, Some(Ended::Auth)),
+            (Limit, false, false, None, Some(Ended::Limit)),
+            (Error, false, false, None, Some(Ended::Error)),
+        ] {
+            assert_eq!(why_ended(&outcome, silent, stopping, skip), want);
+        }
+    }
 }
