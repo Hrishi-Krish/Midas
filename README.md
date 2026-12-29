@@ -126,8 +126,9 @@ An example with two repositories in one folder:
 
 **A task's own page** (click any task) shows its steps with time, tokens and cost. Between steps you can add input and choose *Wait here for my OK*. You can skip the checks or the test, and do a finished step again. *Mark as done* is for steps you did yourself: unfinished steps before it are marked too, nothing starts by itself, and the agents go on from the next step when you continue the task. They are told what you did if you write it down. If nothing is left, the task is ready for your review, and its results say *done by you*. *Undo* takes it back until something has run since. Pause a running task first. Its documents, changed files, agents and history are there too.
 
-**Tasks**, as a board (the default) or a list
-- The coloured **priority tags** filter both views; pick one or several. Moving a task while filtered places it next to the tasks you can see.
+**Tasks**, as a board (the default), a list or a map of what waits for what
+- The coloured **priority tags** filter every view; pick one or several. On the map, what does not match is dimmed. Moving a task while filtered places it next to the tasks you can see.
+- The **map** shows chains of tasks from left to right, and how many tasks each one holds up. A dashed line means it still waits, a solid one that it no longer does. Point at a task, or reach it with Tab, to light everything before and after it.
 - **Backlog** runs in its own order when the queue is empty. Untick *Carry on with the backlog* to build only what you queue.
 - **Queue** holds your picks. They are built first, in the order shown. Tick tasks in the list and press *Add to queue*, or drag cards on the board.
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
