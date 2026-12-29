@@ -125,6 +125,8 @@ fn each_reason_is_named_and_gets_its_own_advice() {
         ("auth", "ended because Claude was signed out", false),
         ("silent", "silent for 45 minutes", false),
         ("error", "ended with an error", false),
+        ("push_stopped", "ended by Stop the push", false),
+        ("late", "reached its time limit", false),
         ("something new", "reason not recorded", false),
     ] {
         let found = tips(&[("planner", vec![init(), ended(why)])]);

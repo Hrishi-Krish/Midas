@@ -20,6 +20,8 @@ pub enum Ended {
     Auth,
     Silent,
     Error,
+    PushStopped,
+    Late,
 }
 
 /// Whether Claude ended because the usage is used up.
@@ -57,6 +59,8 @@ impl Ended {
             Ended::Auth => "ended because Claude was signed out",
             Ended::Silent => "silent for 45 minutes",
             Ended::Error => "ended with an error",
+            Ended::PushStopped => "ended by Stop the push",
+            Ended::Late => "reached its time limit",
         }
     }
 
@@ -76,6 +80,12 @@ impl Ended {
             }
             Ended::Error => {
                 "Open the activity of the agent that had an error to see what went wrong."
+            }
+            Ended::PushStopped => {
+                "Stopping a push ends the agent that settles its conflict, and the next push starts that over. If you can wait, let it finish."
+            }
+            Ended::Late => {
+                "Settling a conflict ends after an hour. Settle that one yourself, or tell the agent how when you try again."
             }
         }
     }
@@ -118,6 +128,8 @@ mod tests {
             Ended::Auth,
             Ended::Silent,
             Ended::Error,
+            Ended::PushStopped,
+            Ended::Late,
         ] {
             let written = serde_json::to_string(&x).unwrap();
             assert_eq!(serde_json::from_str::<Ended>(&written).unwrap(), x);

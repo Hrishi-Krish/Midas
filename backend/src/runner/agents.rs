@@ -32,21 +32,35 @@ enum Outcome {
     Error,
 }
 
+impl Outcome {
+    /// What Claude's own words come to, or None if it went well.
+    fn ended(&self) -> Option<Ended> {
+        match self {
+            Outcome::Ok => None,
+            Outcome::Budget => Some(Ended::Budget),
+            Outcome::Auth => Some(Ended::Auth),
+            Outcome::Limit => Some(Ended::Limit),
+            Outcome::Error => Some(Ended::Error),
+        }
+    }
+}
+
 /// Why a run is over without a good result, or None if it went well. The first that fits counts:
 /// what the program or the user did comes before Claude's own words, as a Claude that is being
 /// ended may still report a general error.
-fn why_ended(outcome: &Outcome, silent: bool, stopping: bool, skip: Option<&str>) -> Option<Ended> {
-    let said = match outcome {
-        Outcome::Ok => return None,
-        Outcome::Budget => Ended::Budget,
-        Outcome::Auth => Ended::Auth,
-        Outcome::Limit => Ended::Limit,
-        Outcome::Error => Ended::Error,
-    };
+/// `said`: what Claude's own words come to, None if it went well. `cut`: what the program ended it for, if it did.
+pub(super) fn why_ended(
+    said: Option<Ended>,
+    cut: Option<Ended>,
+    stopping: bool,
+    skip: Option<&str>,
+) -> Option<Ended> {
+    let said = said?;
     Some(match skip {
-        _ if silent => Ended::Silent,
+        _ if let Some(cut) = cut => cut,
         _ if stopping => Ended::Stopped,
         Some("hold") => Ended::Paused,
+        Some(super::PUSH) => Ended::PushStopped,
         Some(_) => Ended::Dropped,
         None => said,
     })
@@ -146,6 +160,15 @@ pub(super) fn open_log_in(work: &Path, name: &str, mut mark: Value) -> std::io::
     (mark["type"], mark["at"]) = (json!("autobuild"), json!(now()));
     write!(raw, "\n{mark}\n")?;
     Ok(raw)
+}
+
+/// Writes to an agent's log why its run ended without a good result.
+pub(super) fn write_end(raw: &mut fs::File, agent: &str, why: Ended) {
+    // A line break first: a Claude that was ended may have left half a line.
+    let mark = json!({"type": "autobuild", "ended": why, "at": now()});
+    if let Err(e) = write!(raw, "\n{mark}\n") {
+        tracing::warn!(agent, error = %e, "could not write why the run ended");
+    }
 }
 
 /// The hook that keeps an agent's edits inside its folders. guard.rs answers it.
@@ -393,19 +416,15 @@ impl Runner {
             }
         }
         let why = why_ended(
-            &outcome,
-            silent.load(Ordering::Relaxed),
+            outcome.ended(),
+            silent.load(Ordering::Relaxed).then_some(Ended::Silent),
             c.stopping,
             c.f(fid).skip.as_deref(),
         );
         c.save();
         drop(c);
         if let Some(why) = why {
-            // A line break first: a Claude that was ended may have left half a line.
-            let mark = json!({"type": "autobuild", "ended": why, "at": now()});
-            if let Err(e) = write!(raw, "\n{mark}\n") {
-                tracing::warn!(agent = name, error = %e, "could not write why the run ended");
-            }
+            write_end(&mut raw, name, why);
         }
         Ok(outcome)
     }
@@ -484,7 +503,9 @@ impl Runner {
                         | Ended::Paused
                         | Ended::Dropped
                         | Ended::Silent
-                        | Ended::Error,
+                        | Ended::Error
+                        | Ended::PushStopped
+                        | Ended::Late,
                     ) => {
                         error = Some(head(&first(d, &["result", "errors"]), 300).to_string());
                         Outcome::Error
@@ -832,21 +853,27 @@ mod tests {
     #[test]
     fn what_the_program_or_the_user_did_comes_before_claudes_words() {
         use Outcome::{Auth, Budget, Error, Limit, Ok};
-        for (outcome, silent, stopping, skip, want) in [
-            (Ok, true, true, Some("hold"), None),
-            (Ok, true, false, None, None),
-            (Error, true, true, Some("hold"), Some(Ended::Silent)),
-            (Error, false, true, Some("hold"), Some(Ended::Stopped)),
-            (Error, false, true, None, Some(Ended::Stopped)),
-            (Limit, false, false, Some("hold"), Some(Ended::Paused)),
-            (Error, false, false, Some("skip"), Some(Ended::Dropped)),
-            (Error, false, false, Some("delete"), Some(Ended::Dropped)),
-            (Budget, false, false, None, Some(Ended::Budget)),
-            (Auth, false, false, None, Some(Ended::Auth)),
-            (Limit, false, false, None, Some(Ended::Limit)),
-            (Error, false, false, None, Some(Ended::Error)),
+        let silent = Some(Ended::Silent);
+        let late = Some(Ended::Late);
+        let push = Some(super::super::PUSH);
+        for (outcome, cut, stopping, skip, want) in [
+            (Ok, silent, true, Some("hold"), None),
+            (Ok, silent, false, None, None),
+            (Ok, late, false, None, None),
+            (Error, silent, true, Some("hold"), Some(Ended::Silent)),
+            (Error, late, false, Some("hold"), Some(Ended::Late)),
+            (Error, None, true, Some("hold"), Some(Ended::Stopped)),
+            (Error, None, true, None, Some(Ended::Stopped)),
+            (Limit, None, false, Some("hold"), Some(Ended::Paused)),
+            (Error, None, false, push, Some(Ended::PushStopped)),
+            (Error, None, false, Some("skip"), Some(Ended::Dropped)),
+            (Error, None, false, Some("delete"), Some(Ended::Dropped)),
+            (Budget, None, false, None, Some(Ended::Budget)),
+            (Auth, None, false, None, Some(Ended::Auth)),
+            (Limit, None, false, None, Some(Ended::Limit)),
+            (Error, None, false, None, Some(Ended::Error)),
         ] {
-            assert_eq!(why_ended(&outcome, silent, stopping, skip), want);
+            assert_eq!(why_ended(outcome.ended(), cut, stopping, skip), want);
         }
     }
 }
