@@ -16,13 +16,14 @@ const FILE: [Item; 2] = [
         "tab('tasks');$('find').focus()",
     ),
 ];
-const PAGES: [Item; 6] = [
-    ("Dashboard", "CmdOrCtrl+1", "tab('dash')"),
+const PAGES: [Item; 7] = [
+    ("Home", "CmdOrCtrl+1", "tab('dash')"),
     ("Tasks", "CmdOrCtrl+2", "tab('tasks')"),
     ("Usage", "CmdOrCtrl+3", "tab('usage')"),
     ("Services", "CmdOrCtrl+4", "tab('services')"),
-    ("Events", "CmdOrCtrl+5", "tab('events')"),
-    ("Help", "CmdOrCtrl+6", "tab('help')"),
+    ("Skills", "CmdOrCtrl+5", "tab('skills')"),
+    ("History", "CmdOrCtrl+6", "tab('events')"),
+    ("Settings", "CmdOrCtrl+7", "tab('settings')"),
 ];
 const RELOAD: &str = "reload";
 

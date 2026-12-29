@@ -5,9 +5,10 @@
     reason = "a test should stop at the first surprise"
 )]
 mod common;
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::time::Duration;
 
@@ -519,28 +520,51 @@ fn page_shows_agent_states() {
     w.only(1);
     w.flag("ask-BE-1");
     w.flag("hang-FE-1");
-    let seen = std::cell::RefCell::new(std::collections::HashSet::new());
-    w.go("the end", |w| {
-        for a in w.r.view()["agents"].as_array().unwrap() {
-            seen.borrow_mut().insert(format!(
-                "{} {}",
-                a["name"].as_str().unwrap(),
-                a["state"].as_str().unwrap()
-            ));
+    let seen = Arc::new(Mutex::new(HashSet::new()));
+    // Between the builders and the tester the agents pass in moments, too fast to catch by looking now and then.
+    let (r, at_checks) = (Arc::downgrade(&w.r), seen.clone());
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        if let Some(r) = r.upgrade() {
+            at_checks.lock().unwrap().extend(agent_states(&r));
         }
-        if seen.borrow().contains("FE-1 working") {
+    }));
+    w.go("the end", |w| {
+        let mut seen = seen.lock().unwrap();
+        seen.extend(agent_states(&w.r));
+        // FE-1 is held until both are seen: the other agents are too quick to be sure of.
+        if ["FE-1 working", "planner standby"]
+            .iter()
+            .all(|x| seen.contains(*x))
+        {
             w.r.lock().send(&(F.into(), "FE-1".into()), "go on");
         }
         w.st(F) == "built"
     });
+    let seen = seen.lock().unwrap();
     for x in [
         "brainstorm finished",
         "FE-1 working",
         "planner standby",
         "tester upcoming",
     ] {
-        assert!(seen.borrow().contains(x), "{x}: {seen:?}");
+        assert!(seen.contains(x), "{x}: {seen:?}");
     }
+}
+
+/// Every agent on the page with its state, such as "FE-1 working".
+fn agent_states(r: &Runner) -> Vec<String> {
+    r.view()["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            format!(
+                "{} {}",
+                a["name"].as_str().unwrap(),
+                a["state"].as_str().unwrap()
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -639,6 +663,350 @@ fn add_delete_restore() {
     w.on("delete", "ADD-001", json!({}));
     w.on("restore", "ADD-001", json!({}));
     assert_eq!(w.st("ADD-001"), "built");
+}
+
+/// Put lines into the requirements file, above the items that should be built later.
+fn write_items(w: &World, lines: &str) {
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    let at = "## Should have (2)";
+    fs::write(&file, text.replace(at, &format!("{lines}\n{at}"))).unwrap();
+}
+
+fn offers(w: &World) -> Vec<String> {
+    w.r.view()["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().into())
+        .collect()
+}
+
+fn include(w: &World, ids: &[&str]) -> Option<String> {
+    act(&w.r, json!({"action": "include", "ids": ids}))
+}
+
+fn events_from_list(w: &World) -> Vec<String> {
+    let all = w.r.lock().s.events.clone();
+    all.into_iter()
+        .filter(|e| e.contains("from the requirements list"))
+        .collect()
+}
+
+#[test]
+fn new_list_item_is_offered_and_added_to_the_end() {
+    let mut w = World::new();
+    w.quiet();
+    assert!(offers(&w).is_empty(), "the first run took every item");
+    write_items(&w, "- **SHOP-12 Pay by invoice** Customers can pay later");
+    assert_eq!(
+        w.r.view()["offers"],
+        json!([{"id": "SHOP-12", "title": "Pay by invoice", "tier": "Must have"}])
+    );
+    let calls = w.calls().len();
+    assert_eq!(include(&w, &["SHOP-12"]), None);
+    let f = w.r.lock().f("SHOP-12").clone();
+    assert_eq!(
+        (
+            f.title.as_str(),
+            f.tier.as_str(),
+            f.status.as_str(),
+            f.queued
+        ),
+        ("Pay by invoice", "Must have", "ready", false)
+    );
+    assert_eq!(f.line, "**SHOP-12 Pay by invoice** Customers can pay later");
+    assert_eq!(w.r.lock().s.order.last().unwrap(), "SHOP-12");
+    assert!(offers(&w).is_empty());
+    assert_eq!(w.calls().len(), calls, "adding starts no agent");
+    w.again(true);
+    assert_eq!(w.st("SHOP-12"), "ready");
+    assert!(offers(&w).is_empty());
+}
+
+#[test]
+fn several_new_items_are_added_once_each_in_the_order_of_the_file() {
+    let mut w = World::new();
+    w.quiet();
+    write_items(
+        &w,
+        "- **SHOP-13 Export** first\n- **SHOP-12 Pay** second\n- **SHOP-13 Again** third",
+    );
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text + "- **SHOP-12 Later** fourth\n").unwrap();
+    assert_eq!(offers(&w), ["SHOP-13", "SHOP-12"]);
+    let before = w.r.lock().s.order.clone();
+    assert_eq!(include(&w, &["SHOP-12", "SHOP-13"]), None);
+    let c = w.r.lock();
+    assert_eq!(c.s.order[..before.len()], before[..]);
+    assert_eq!(c.s.order[before.len()..], ["SHOP-13", "SHOP-12"]);
+    assert_eq!(c.f("SHOP-13").title, "Export");
+    assert_eq!(c.f("SHOP-12").tier, "Must have");
+    drop(c);
+    let events = events_from_list(&w);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].ends_with("Added by you from the requirements list: SHOP-13, SHOP-12"));
+}
+
+#[test]
+fn two_presses_at_once_add_one_task() {
+    let mut w = World::new();
+    w.quiet();
+    write_items(&w, "- **SHOP-12 Pay** later");
+    let press = || {
+        let r = w.r.clone();
+        spawn(move || act(&r, json!({"action": "include", "ids": ["SHOP-12"]})))
+    };
+    let (a, b) = (press(), press());
+    let got = [a.join().unwrap(), b.join().unwrap()];
+    assert_eq!(got.iter().filter(|x| x.is_none()).count(), 1, "{got:?}");
+    says(got.into_iter().flatten().next(), "nothing left");
+    let order = w.r.lock().s.order.clone();
+    assert_eq!(order.iter().filter(|x| *x == "SHOP-12").count(), 1);
+}
+
+#[test]
+fn existing_and_deleted_tasks_are_left_alone() {
+    let mut w = World::new();
+    w.quiet();
+    let before = w.f();
+    let order = w.r.lock().s.order.clone();
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replace("Two thing** does two", "Changed** other"),
+    )
+    .unwrap();
+    w.on("delete", "MV2-003", json!({}));
+    write_items(&w, "- **SHOP-12 Pay** later");
+    assert_eq!(offers(&w), ["SHOP-12"]);
+    assert_eq!(include(&w, &[F, "MV2-003", "SHOP-12"]), None);
+    let f = w.f();
+    assert_eq!(
+        (f.title, f.line, f.tier, f.status),
+        (before.title, before.line, before.tier, before.status)
+    );
+    assert_eq!(w.r.lock().s.order[..order.len()], order[..]);
+    assert_eq!(w.st("MV2-003"), "deleted");
+    w.on("restore", "MV2-003", json!({}));
+    assert_eq!(w.st("MV2-003"), "ready");
+}
+
+#[test]
+fn only_what_was_shown_and_is_still_listed_is_added() {
+    let mut w = World::new();
+    w.quiet();
+    write_items(&w, "- **SHOP-12 Pay** later");
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("- **SHOP-12 Pay** later\n", "")).unwrap();
+    says(include(&w, &["SHOP-12"]), "nothing left");
+    write_items(&w, "- **SHOP-13 Export** all\n- **SHOP-14 Import** all");
+    assert_eq!(include(&w, &["SHOP-12", "SHOP-13"]), None);
+    assert_eq!(w.st("SHOP-12"), "");
+    assert_eq!(offers(&w), ["SHOP-14"]);
+}
+
+#[test]
+fn nothing_is_offered_before_the_list_is_in_order() {
+    let mut w = World::new();
+    assert!(offers(&w).is_empty());
+    says(include(&w, &[F]), "nothing left");
+    w.flag("hang-triage");
+    w.run();
+    w.go("the ordering", |w| !w.d.join("hang-triage").exists());
+    assert!(offers(&w).is_empty());
+    says(include(&w, &[F]), "nothing left");
+    assert_eq!(w.st(F), "");
+}
+
+#[test]
+fn missing_list_offers_nothing() {
+    let mut w = World::new();
+    w.quiet();
+    fs::remove_file(w.ctx.requirements()).unwrap();
+    assert!(offers(&w).is_empty());
+    says(include(&w, &[F]), "nothing left");
+}
+
+#[test]
+fn items_written_after_an_empty_first_run_are_offered() {
+    let mut w = World::new();
+    fs::write(w.ctx.requirements(), "# Reqs\n## Must have\n").unwrap();
+    w.quiet();
+    fs::write(
+        w.ctx.requirements(),
+        "## Must have\n- **SHOP-12 Pay** later\n",
+    )
+    .unwrap();
+    assert_eq!(offers(&w), ["SHOP-12"]);
+}
+
+#[test]
+fn project_without_a_list_offers_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let mut ctx = ctx(&d);
+    let mut project = (*ctx.project).clone();
+    project.requirements = String::new();
+    ctx.project = Arc::new(project);
+    let r = Runner::new(Arc::new(ctx), Scripted::new(&d), true).unwrap();
+    let mut done = Feature::new("QUEUE", "Order the build queue", "", "", &[]);
+    done.steps
+        .insert("triage".into(), json!({"status": "done"}));
+    r.lock().s.triage = Some(done);
+    assert_eq!(r.view()["offers"], json!([]));
+}
+
+/// What an edit can change.
+fn editable(w: &World, fid: &str) -> (String, String, String, String, Vec<String>) {
+    let f = w.r.lock().f(fid).clone();
+    (f.title, f.line, f.slug, f.tier, f.depends_on)
+}
+
+#[test]
+fn edited_words_priority_and_waits_are_used() {
+    let mut w = World::new();
+    w.quiet();
+    let edit = json!({"title": "New *name*", "text": "First\nsecond", "tier": "Should have",
+        "depends_on": ["MV2-010", "nope", "MV2-010"]});
+    assert_eq!(w.on("edit", "MV2-003", edit), None);
+    let line = "**MV2-003 New name** First second";
+    let want = (
+        "New name".to_string(),
+        line.to_string(),
+        "mv2-003-new-name".to_string(),
+        "Should have".to_string(),
+        vec!["MV2-010".to_string()],
+    );
+    assert_eq!(editable(&w, "MV2-003"), want);
+    let view = w.r.view();
+    let shown = view["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "MV2-003")
+        .unwrap();
+    assert_eq!(shown["depends_on"], json!(["MV2-010"]));
+    assert_eq!(shown["waits"], json!(["MV2-010"]));
+
+    w.again(true);
+    assert_eq!(editable(&w, "MV2-003"), want, "after a restart");
+    w.again(false);
+
+    says(w.on("start", "MV2-003", json!({})), "waits for MV2-010");
+    assert_eq!(w.on("edit", "MV2-003", json!({"depends_on": []})), None);
+    assert_eq!(w.on("start", "MV2-003", json!({})), None);
+    w.to("MV2-003", "built");
+    let branch = w.r.lock().f("MV2-003").env.clone().unwrap().branch;
+    assert_eq!(branch, "feat/mv2-003-new-name");
+    assert!(
+        w.calls()
+            .iter()
+            .any(|x| x["name"] == "brainstorm" && x["line"] == line)
+    );
+}
+
+#[test]
+fn a_refused_edit_saves_nothing() {
+    let mut w = World::new();
+    w.quiet();
+    // MV2-001 waits for MV2-002 already
+    assert_eq!(
+        w.on("edit", "MV2-003", json!({"depends_on": ["MV2-001"]})),
+        None
+    );
+    let circle = "wait for each other";
+    for (fid, bad, why) in [
+        ("MV2-002", json!({"depends_on": ["MV2-001"]}), circle),
+        ("MV2-002", json!({"depends_on": ["MV2-003"]}), circle),
+        ("MV2-002", json!({"depends_on": ["MV2-002"]}), circle),
+        (
+            "MV2-002",
+            json!({"title": " ** "}),
+            "Give the task a title.",
+        ),
+        (
+            "MV2-002",
+            json!({"tier": "Whenever"}),
+            "priority does not exist",
+        ),
+    ] {
+        let before = editable(&w, fid);
+        let edit = midas::util::merged(
+            json!({"title": "Other", "text": "Other", "tier": "Could have"}),
+            bad.clone(),
+        );
+        says(w.on("edit", fid, edit), why);
+        assert_eq!(editable(&w, fid), before, "{bad}");
+    }
+}
+
+#[test]
+fn a_circle_made_by_agents_does_not_block_edits() {
+    let mut w = World::new();
+    w.quiet();
+    w.edit(|f| f.depends_on = vec!["MV2-001".into()]);
+    w.ok("edit", json!({"tier": "Could have"}));
+    w.ok("edit", json!({"depends_on": ["MV2-001", "MV2-003"]}));
+    w.ok("edit", json!({"depends_on": []}));
+    assert!(w.f().depends_on.is_empty());
+}
+
+#[test]
+fn words_are_fixed_once_agents_have_read_them() {
+    let mut w = World::new();
+    w.held("planner");
+    let before = editable(&w, F);
+    says(
+        w.act("edit", json!({"title": "Other", "tier": "Could have"})),
+        "Agents have read",
+    );
+    assert_eq!(editable(&w, F), before);
+    let f = w.f();
+    w.ok(
+        "edit",
+        json!({"title": format!("  {} ", f.title), "text": midas::panel::words(&f).replace(' ', "  "),
+            "tier": "Could have", "depends_on": ["MV2-010"]}),
+    );
+    let after = editable(&w, F);
+    assert_eq!(
+        (&after.0, &after.1, &after.2),
+        (&before.0, &before.1, &before.2)
+    );
+    assert_eq!(after.3, "Could have");
+    assert_eq!(after.4, ["MV2-010"]);
+}
+
+#[test]
+fn words_are_fixed_while_building_starts() {
+    let mut w = World::new();
+    w.quiet();
+    w.end(); // nothing picks it up
+    w.edit(|f| f.status = "building".into());
+    says(w.act("edit", json!({"text": "Other"})), "Agents have read");
+}
+
+#[test]
+fn a_finished_task_cannot_be_edited() {
+    let mut w = World::new();
+    w.quiet();
+    for status in ["approved", "merged", "already_done", "deleted"] {
+        w.edit(|f| f.status = status.into());
+        says(w.act("edit", json!({"tier": "Could have"})), "is finished");
+    }
+}
+
+#[test]
+fn a_priority_no_longer_in_the_settings_can_be_kept() {
+    let mut w = World::new();
+    w.quiet();
+    let old = w.f().tier;
+    w.ctx.set(|c| c.tiers.retain(|t| *t != old));
+    w.ok("edit", json!({"title": "Other", "tier": old}));
+    assert_eq!((w.f().title, w.f().tier), ("Other".to_string(), old));
 }
 
 #[test]
@@ -1189,4 +1557,420 @@ fn pause_and_delete_work_while_stopped() {
     w.ok("restore", json!({}));
     w.ok("start", json!({}));
     w.to(F, "built");
+}
+
+// ---- auto mode ----
+fn alone(w: &World, more: Value) {
+    let d = midas::util::merged(json!({"action": "auto_mode", "on": true}), more);
+    assert_eq!(act(&w.r, d), None);
+}
+/// The tasks auto mode added itself.
+fn own(w: &World) -> Vec<Feature> {
+    w.r.lock()
+        .s
+        .features
+        .values()
+        .filter(|f| f.made.is_some())
+        .cloned()
+        .collect()
+}
+/// Nothing is left but what auto mode finds.
+fn all_done(w: &mut World) {
+    w.quiet();
+    for f in w.r.lock().s.features.values_mut() {
+        f.status = "merged".into();
+    }
+}
+
+#[test]
+fn auto_mode_needs_no_ok_after_the_brainstorm() {
+    let mut w = World::new();
+    w.ctx
+        .set(|c| (c.stops, c.max_features_per_run) = (vec!["brainstorm".into()], Some(1)));
+    alone(&w, json!({}));
+    w.to(F, "built");
+    assert!(w.ws.alerts().is_empty(), "nobody is there to be told");
+    assert!(w.f().passed.contains(&"0-brainstorm".to_string()));
+    assert!(
+        !w.names().is_empty() && w.st("MV2-001") != "merged",
+        "it never merges by itself"
+    );
+}
+
+#[test]
+fn auto_mode_frees_what_already_waits_and_can_be_turned_off_again() {
+    let mut w = World::new();
+    w.ctx.set(|c| {
+        (c.stops, c.reply_minutes, c.max_waiting_approvals) =
+            (vec!["brainstorm".into()], 0.005, Some(2));
+    });
+    w.go("two summaries", |w| w.phase("need your OK before"));
+    w.ctx.set(|c| c.reply_minutes = 30.0);
+    alone(&w, json!({"decide": false}));
+    ms(300);
+    assert_eq!(w.st(F), "waiting", "deciding is a switch of its own");
+    alone(
+        &w,
+        json!({"decide": true, "findings": false, "ideas": false}),
+    );
+    w.to(F, "built");
+    w.to("MV2-003", "built");
+}
+
+#[test]
+fn auto_mode_frees_the_task_that_waits_right_now() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.stops = vec!["brainstorm".into()]);
+    w.go("the summary", World::gated);
+    alone(&w, json!({}));
+    w.to(F, "built");
+    assert_eq!(w.count("brainstorm"), 1);
+}
+
+#[test]
+fn auto_mode_does_not_set_aside_a_task_that_waited_too_long() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.stops = vec!["brainstorm".into()]);
+    w.go("the summary", World::gated);
+    w.ok("hold", json!({}));
+    w.go("on hold", |w| w.st(F) == "paused");
+    w.edit(|f| f.gate.as_mut().unwrap().since = 1.0);
+    alone(&w, json!({}));
+    w.ok("start", json!({}));
+    w.to(F, "built");
+    let c = w.r.lock();
+    assert!(!c.s.events.iter().any(|e| e.contains("set aside")));
+}
+
+#[test]
+fn auto_mode_still_waits_after_other_steps_the_user_chose() {
+    let mut w = World::new();
+    w.quiet();
+    w.ok("stops", json!({"stops": ["brainstorm", "plan"]}));
+    alone(&w, json!({"findings": false, "ideas": false}));
+    w.ok("start", json!({}));
+    w.go("the plan", |w| {
+        w.f().waiting().is_some_and(|g| g.step == "plan")
+    });
+}
+
+#[test]
+fn auto_mode_takes_the_recommended_answer_but_never_a_risky_one() {
+    let mut w = World::new();
+    w.only(1);
+    fs::write(w.d.join("ask-planner"), "").unwrap();
+    alone(&w, json!({}));
+    w.to(F, "built");
+    assert!(w.told("planner")[1].contains("Go with your recommendation: A"));
+    assert!(w.ws.alerts().is_empty());
+
+    let mut w = World::new();
+    fs::write(w.d.join("ask-planner"), "skip").unwrap();
+    alone(&w, json!({}));
+    w.to(F, "waiting");
+    assert_eq!(w.r.lock().s.questions[0].state, "parked");
+}
+
+#[test]
+fn auto_mode_adds_ideas_only_when_nothing_is_left_and_stops_at_its_limit() {
+    let mut w = World::new();
+    all_done(&mut w);
+    ms(300);
+    assert!(own(&w).is_empty(), "it is off until the user turns it on");
+    alone(&w, json!({"findings": false, "most": 2}));
+    w.go("its limit", |w| {
+        w.phase("that auto mode added are not merged")
+    });
+    let mine = own(&w);
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    assert!(mine.iter().all(|f| f.status == "built"));
+    assert!(mine[0].line.ends_with("Do *it* well") && mine[0].tier == "Should have");
+    assert!(mine[1].title.ends_with(" b") && mine[1].tier == "Must have");
+    let asked = w.told("ideas-r0").len() + w.told("ideas").len();
+    let calls = w
+        .calls()
+        .iter()
+        .filter(|x| x["name"].as_str().unwrap().starts_with("ideas"))
+        .count();
+    assert_eq!((asked, calls), (1, 1));
+    // dealing with them makes room for more, by a fresh agent
+    for f in &mine {
+        assert_eq!(w.on("approve", &f.id, json!({})), None);
+        assert_eq!(w.on("merged", &f.id, json!({})), None);
+    }
+    w.go("the next batch", |w| own(w).len() == 4);
+}
+
+#[test]
+fn auto_mode_rests_when_there_is_nothing_worth_building() {
+    let mut w = World::new();
+    all_done(&mut w);
+    w.flag("none-ideas");
+    alone(&w, json!({"findings": false}));
+    rests(&mut w, "nothing new is worth building");
+}
+
+#[test]
+fn auto_mode_rests_when_looking_for_ideas_fails() {
+    let mut w = World::new();
+    all_done(&mut w);
+    fs::write(w.d.join("ask-ideas"), "skip").unwrap();
+    alone(&w, json!({"findings": false}));
+    rests(&mut w, "did not work this time");
+}
+
+/// It says so once, and then costs nothing more.
+#[track_caller]
+fn rests(w: &mut World, said: &str) {
+    let heard = |w: &World| {
+        let c = w.r.lock();
+        c.s.events.iter().filter(|e| e.contains(said)).count()
+    };
+    w.go(said, |w| heard(w) == 1 && w.phase("waiting: "));
+    let n = w.calls().len();
+    ms(400);
+    assert_eq!((w.calls().len(), own(w).len()), (n, 0));
+    assert!(w.r.lock().s.questions.is_empty());
+    alone(w, json!({"findings": true})); // it wakes the loop, and may look again
+    w.go("another look", |w| w.calls().len() > n || heard(w) > 1);
+}
+
+#[test]
+fn auto_mode_makes_one_task_of_the_findings_and_not_twice() {
+    let mut w = World::new();
+    w.go("a queue", |w| w.st(F) == "built");
+    // two runs that opened the same file again and again
+    let logs = w.f().work().join("logs");
+    let read = json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {"file_path": "/a/b.rs"}}]}});
+    let mut log = vec![
+        json!({"type": "autobuild", "at": now(), "step": "plan-0"}),
+        json!({"type": "system", "subtype": "init", "session_id": "s"}),
+    ];
+    for i in 0..9 {
+        let mut r = read.clone();
+        r["message"]["id"] = json!(format!("m{i}"));
+        r["message"]["content"][0]["id"] = json!(format!("t{i}"));
+        log.push(r);
+    }
+    let log: Vec<String> = log.iter().map(Value::to_string).collect();
+    fs::write(logs.join("planner-x.jsonl"), log.join("\n") + "\n").unwrap();
+    all_done(&mut w);
+    alone(&w, json!({"ideas": false}));
+    w.go("its task", |w| {
+        own(w).first().is_some_and(|f| f.status == "built")
+    });
+    let mine = own(&w);
+    assert!(mine[0].line.contains("the same files again and again"));
+    assert_eq!(mine[0].made.as_deref(), Some("findings"));
+    w.go("nothing more", |w| w.phase("waiting: "));
+    assert_eq!(own(&w).len(), 1);
+    w.again(false);
+    w.go("nothing more after a restart", |w| w.phase("waiting: "));
+    assert_eq!(own(&w).len(), 1);
+}
+
+#[test]
+fn auto_mode_is_checked_and_kept() {
+    let mut w = World::new();
+    for bad in [json!(0), json!(51), json!("ten"), json!(1.5)] {
+        says(
+            act(&w.r, json!({"action": "auto_mode", "most": bad})),
+            "whole number",
+        );
+    }
+    alone(&w, json!({"most": 3, "ideas": false}));
+    w.again(true);
+    let a = w.r.view()["auto_mode"].clone();
+    assert_eq!(
+        (&a["on"], &a["most"], &a["ideas"], &a["findings"]),
+        (&json!(true), &json!(3), &json!(false), &json!(true))
+    );
+}
+
+// ---- daily spending limit ----
+fn daily(w: &World, amount: impl Into<Value>) -> Option<String> {
+    act(&w.r, json!({"action": "daily", "limit": amount.into()}))
+}
+fn paused(w: &World) -> Option<String> {
+    w.r.lock().s.paused.clone()
+}
+fn hit(w: &World) -> Option<String> {
+    w.r.lock().s.limit.daily_hit.clone()
+}
+fn today() -> String {
+    chrono::Local::now().date_naive().to_string()
+}
+/// Building has paused at a limit of $0.30, before the builders.
+fn at_the_limit() -> World {
+    let mut w = World::new();
+    w.only(1);
+    assert_eq!(daily(&w, "0.3"), None);
+    w.go("the limit", |w| paused(w).is_some());
+    w
+}
+
+#[test]
+fn the_daily_limit_holds_the_next_turn_and_pauses_only_once_a_day() {
+    let mut w = at_the_limit();
+    let text = "Today's spending limit of $0.30 is reached ($0.30 so far). Running agents finish their turn first. Go on to continue without a limit until midnight.";
+    assert_eq!(paused(&w).as_deref(), Some(text));
+    assert_eq!(w.calls().len(), 3);
+    ms(300);
+    assert_eq!(w.calls().len(), 3, "no further turn starts");
+    assert_eq!(w.ws.alerts().len(), 1, "{:?}", w.ws.alerts());
+    assert!(w.r.lock().s.events.iter().any(|e| e.contains(text)));
+    assert!(w.needs().contains(&("program".into(), true)));
+
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.to(F, "built");
+    w.r.watch_day();
+    assert_eq!((paused(&w), hit(&w)), (None, Some(today())));
+}
+
+#[test]
+fn starting_a_task_lifts_the_daily_limit_as_well() {
+    let mut w = at_the_limit();
+    assert_eq!(w.on("start", "MV2-003", json!({})), None);
+    w.to("MV2-003", "built");
+    w.r.watch_day();
+    assert_eq!(paused(&w), None);
+}
+
+#[test]
+fn approving_with_resume_lifts_the_daily_limit_as_well() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.stops = vec!["brainstorm".into()]);
+    w.only(1);
+    assert_eq!(daily(&w, "0.2"), None);
+    w.go("the summary", World::gated);
+    w.r.watch_day();
+    assert!(paused(&w).is_some());
+    w.ok("ok", json!({"resume": true}));
+    w.to(F, "built");
+    w.r.watch_day();
+    assert_eq!(paused(&w), None);
+}
+
+#[test]
+fn running_agents_finish_their_turn_at_the_daily_limit() {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("hang-BE-1");
+    assert_eq!(daily(&w, "0.4"), None);
+    w.go("the builder", |w| w.heard_from(F, "BE-1"));
+    w.go("the limit", |w| {
+        w.r.watch_day();
+        paused(w).is_some()
+    });
+    assert!(w.r.lock().live.keys().any(|k| k.1 == "BE-1"));
+    w.ok("message", json!({"agent": "BE-1", "text": "hello"}));
+    w.go("its end", |w| {
+        !w.r.lock().live.keys().any(|k| k.1 == "BE-1")
+    });
+    ms(300);
+    assert_eq!(w.calls().len(), 5, "{:?}", w.names());
+}
+
+#[test]
+fn the_daily_limit_applies_again_the_next_day() {
+    let w = at_the_limit();
+    {
+        let mut c = w.r.lock();
+        c.s.paused = None;
+        c.s.limit.daily_hit = Some("2000-01-01".into());
+        c.s.limit.daily = Some(0.1); // below what is spent, whatever the builders do meanwhile
+    }
+    w.r.watch_day();
+    assert!(paused(&w).is_some());
+    assert_eq!(hit(&w), Some(today()));
+}
+
+#[test]
+fn changing_the_daily_limit_after_it_paused() {
+    let mut w = World::new();
+    w.quiet();
+    w.r.watch_day(); // ordering the queue has cost $0.10
+    assert_eq!(daily(&w, "0.05"), None);
+    assert!(paused(&w).unwrap().contains("of $0.05 is reached ($0.10"));
+    assert_eq!(hit(&w), Some(today()));
+
+    assert_eq!(daily(&w, "20"), None);
+    assert_eq!(
+        paused(&w).as_deref(),
+        Some(
+            "Today's spending limit was reached. It is now $20.00, and $0.10 is spent so far. Go on to continue up to that amount."
+        )
+    );
+    assert_eq!(hit(&w), None);
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.r.watch_day();
+    assert_eq!(paused(&w), None);
+
+    assert_eq!(daily(&w, "0.05"), None);
+    assert!(paused(&w).is_some(), "the new amount held today");
+    assert_eq!(daily(&w, "0.08"), None);
+    assert!(paused(&w).unwrap().contains("of $0.08 is reached"));
+    assert_eq!(daily(&w, ""), None);
+    assert_eq!(
+        paused(&w).as_deref(),
+        Some(
+            "Today's spending limit was reached, and you have removed it since. Go on to continue."
+        )
+    );
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    assert_eq!(daily(&w, "0.05"), None);
+    assert_eq!(paused(&w), None, "no second pause that day");
+}
+
+#[test]
+fn a_pause_of_the_users_own_stays_and_the_daily_limit_follows_it() {
+    let mut w = World::new();
+    w.quiet();
+    w.r.watch_day();
+    assert_eq!(act(&w.r, json!({"action": "pause"})), None);
+    assert_eq!(daily(&w, "0.05"), None);
+    assert_eq!(
+        (paused(&w).as_deref(), hit(&w)),
+        (Some("you pressed Pause"), None)
+    );
+    let n = w.calls().len();
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.ok("start", json!({}));
+    w.go("the limit", |w| hit(w).is_some());
+    ms(300);
+    assert_eq!(w.calls().len(), n, "the next turn did not start");
+}
+
+#[test]
+fn the_daily_limit_is_checked_and_kept() {
+    let mut w = World::new();
+    assert_eq!(daily(&w, 12.25), None);
+    for bad in [
+        json!("x"),
+        json!(-1),
+        json!("nan"),
+        json!(100_000),
+        json!(null),
+    ] {
+        says(daily(&w, bad), "Give an amount in dollars");
+    }
+    says(
+        act(&w.r, json!({"action": "daily"})),
+        "Give an amount in dollars",
+    );
+    w.again(true);
+    assert_eq!(w.r.view()["limit"]["daily"], json!(12.25));
+}
+
+#[test]
+fn no_daily_limit_pause_without_one_or_while_shutting_down() {
+    let mut w = World::new();
+    w.quiet();
+    w.r.watch_day();
+    assert_eq!(paused(&w), None);
+    assert!(w.r.view()["limit"].get("daily").is_none());
+    w.r.lock().s.limit.daily = Some(0.05);
+    w.end();
+    w.r.watch_day();
+    assert_eq!((paused(&w), hit(&w)), (None, None));
 }
