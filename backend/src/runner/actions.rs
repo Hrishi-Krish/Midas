@@ -19,6 +19,9 @@ const NOT_NOW: &str = "That is not possible right now.";
 
 impl Runner {
     pub fn action(self: &Arc<Self>, d: &Value) -> Result<Refused, String> {
+        if field(d, "action") == "include" {
+            return Ok(self.include(&strings(d, "ids"))); // reads a file, so it takes the lock itself
+        }
         let mut c = self.lock();
         let why = self.act(&mut c, d)?;
         if why.is_none() {

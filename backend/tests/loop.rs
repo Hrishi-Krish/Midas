@@ -641,6 +641,201 @@ fn add_delete_restore() {
     assert_eq!(w.st("ADD-001"), "built");
 }
 
+/// Put lines into the requirements file, above the items that should be built later.
+fn write_items(w: &World, lines: &str) {
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    let at = "## Should have (2)";
+    fs::write(&file, text.replace(at, &format!("{lines}\n{at}"))).unwrap();
+}
+
+fn offers(w: &World) -> Vec<String> {
+    w.r.view()["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().into())
+        .collect()
+}
+
+fn include(w: &World, ids: &[&str]) -> Option<String> {
+    act(&w.r, json!({"action": "include", "ids": ids}))
+}
+
+fn events_from_list(w: &World) -> Vec<String> {
+    let all = w.r.lock().s.events.clone();
+    all.into_iter()
+        .filter(|e| e.contains("from the requirements list"))
+        .collect()
+}
+
+#[test]
+fn new_list_item_is_offered_and_added_to_the_end() {
+    let mut w = World::new();
+    w.quiet();
+    assert!(offers(&w).is_empty(), "the first run took every item");
+    write_items(&w, "- **SHOP-12 Pay by invoice** Customers can pay later");
+    assert_eq!(
+        w.r.view()["offers"],
+        json!([{"id": "SHOP-12", "title": "Pay by invoice", "tier": "Must have"}])
+    );
+    let calls = w.calls().len();
+    assert_eq!(include(&w, &["SHOP-12"]), None);
+    let f = w.r.lock().f("SHOP-12").clone();
+    assert_eq!(
+        (
+            f.title.as_str(),
+            f.tier.as_str(),
+            f.status.as_str(),
+            f.queued
+        ),
+        ("Pay by invoice", "Must have", "ready", false)
+    );
+    assert_eq!(f.line, "**SHOP-12 Pay by invoice** Customers can pay later");
+    assert_eq!(w.r.lock().s.order.last().unwrap(), "SHOP-12");
+    assert!(offers(&w).is_empty());
+    assert_eq!(w.calls().len(), calls, "adding starts no agent");
+    w.again(true);
+    assert_eq!(w.st("SHOP-12"), "ready");
+    assert!(offers(&w).is_empty());
+}
+
+#[test]
+fn several_new_items_are_added_once_each_in_the_order_of_the_file() {
+    let mut w = World::new();
+    w.quiet();
+    write_items(
+        &w,
+        "- **SHOP-13 Export** first\n- **SHOP-12 Pay** second\n- **SHOP-13 Again** third",
+    );
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text + "- **SHOP-12 Later** fourth\n").unwrap();
+    assert_eq!(offers(&w), ["SHOP-13", "SHOP-12"]);
+    let before = w.r.lock().s.order.clone();
+    assert_eq!(include(&w, &["SHOP-12", "SHOP-13"]), None);
+    let c = w.r.lock();
+    assert_eq!(c.s.order[..before.len()], before[..]);
+    assert_eq!(c.s.order[before.len()..], ["SHOP-13", "SHOP-12"]);
+    assert_eq!(c.f("SHOP-13").title, "Export");
+    assert_eq!(c.f("SHOP-12").tier, "Must have");
+    drop(c);
+    let events = events_from_list(&w);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].ends_with("Added by you from the requirements list: SHOP-13, SHOP-12"));
+}
+
+#[test]
+fn two_presses_at_once_add_one_task() {
+    let mut w = World::new();
+    w.quiet();
+    write_items(&w, "- **SHOP-12 Pay** later");
+    let press = || {
+        let r = w.r.clone();
+        spawn(move || act(&r, json!({"action": "include", "ids": ["SHOP-12"]})))
+    };
+    let (a, b) = (press(), press());
+    let got = [a.join().unwrap(), b.join().unwrap()];
+    assert_eq!(got.iter().filter(|x| x.is_none()).count(), 1, "{got:?}");
+    says(got.into_iter().flatten().next(), "nothing left");
+    let order = w.r.lock().s.order.clone();
+    assert_eq!(order.iter().filter(|x| *x == "SHOP-12").count(), 1);
+}
+
+#[test]
+fn existing_and_deleted_tasks_are_left_alone() {
+    let mut w = World::new();
+    w.quiet();
+    let before = w.f();
+    let order = w.r.lock().s.order.clone();
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replace("Two thing** does two", "Changed** other"),
+    )
+    .unwrap();
+    w.on("delete", "MV2-003", json!({}));
+    write_items(&w, "- **SHOP-12 Pay** later");
+    assert_eq!(offers(&w), ["SHOP-12"]);
+    assert_eq!(include(&w, &[F, "MV2-003", "SHOP-12"]), None);
+    let f = w.f();
+    assert_eq!(
+        (f.title, f.line, f.tier, f.status),
+        (before.title, before.line, before.tier, before.status)
+    );
+    assert_eq!(w.r.lock().s.order[..order.len()], order[..]);
+    assert_eq!(w.st("MV2-003"), "deleted");
+    w.on("restore", "MV2-003", json!({}));
+    assert_eq!(w.st("MV2-003"), "ready");
+}
+
+#[test]
+fn only_what_was_shown_and_is_still_listed_is_added() {
+    let mut w = World::new();
+    w.quiet();
+    write_items(&w, "- **SHOP-12 Pay** later");
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("- **SHOP-12 Pay** later\n", "")).unwrap();
+    says(include(&w, &["SHOP-12"]), "nothing left");
+    write_items(&w, "- **SHOP-13 Export** all\n- **SHOP-14 Import** all");
+    assert_eq!(include(&w, &["SHOP-12", "SHOP-13"]), None);
+    assert_eq!(w.st("SHOP-12"), "");
+    assert_eq!(offers(&w), ["SHOP-14"]);
+}
+
+#[test]
+fn nothing_is_offered_before_the_list_is_in_order() {
+    let mut w = World::new();
+    assert!(offers(&w).is_empty());
+    says(include(&w, &[F]), "nothing left");
+    w.flag("hang-triage");
+    w.run();
+    w.go("the ordering", |w| !w.d.join("hang-triage").exists());
+    assert!(offers(&w).is_empty());
+    says(include(&w, &[F]), "nothing left");
+    assert_eq!(w.st(F), "");
+}
+
+#[test]
+fn missing_list_offers_nothing() {
+    let mut w = World::new();
+    w.quiet();
+    fs::remove_file(w.ctx.requirements()).unwrap();
+    assert!(offers(&w).is_empty());
+    says(include(&w, &[F]), "nothing left");
+}
+
+#[test]
+fn items_written_after_an_empty_first_run_are_offered() {
+    let mut w = World::new();
+    fs::write(w.ctx.requirements(), "# Reqs\n## Must have\n").unwrap();
+    w.quiet();
+    fs::write(
+        w.ctx.requirements(),
+        "## Must have\n- **SHOP-12 Pay** later\n",
+    )
+    .unwrap();
+    assert_eq!(offers(&w), ["SHOP-12"]);
+}
+
+#[test]
+fn project_without_a_list_offers_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let mut ctx = ctx(&d);
+    let mut project = (*ctx.project).clone();
+    project.requirements = String::new();
+    ctx.project = Arc::new(project);
+    let r = Runner::new(Arc::new(ctx), Scripted::new(&d), true).unwrap();
+    let mut done = Feature::new("QUEUE", "Order the build queue", "", "", &[]);
+    done.steps
+        .insert("triage".into(), json!({"status": "done"}));
+    r.lock().s.triage = Some(done);
+    assert_eq!(r.view()["offers"], json!([]));
+}
+
 #[test]
 fn delete_and_hold_while_running() {
     let mut w = World::new();

@@ -7,6 +7,7 @@ mod agents;
 mod build;
 mod choose;
 mod explain;
+mod listed;
 mod marks;
 mod report;
 mod saving;
@@ -94,6 +95,8 @@ pub struct Core {
     pub relaunch: bool,
     /// The task the loop is inside right now.
     pub current: Option<String>,
+    /// The first run is putting the list in order.
+    ordering: bool,
     dev: Dev,
     pub phase: String,
     built_now: usize,
@@ -153,6 +156,7 @@ impl Runner {
             stopping: false,
             relaunch: false,
             current: None,
+            ordering: false,
             dev: Dev::default(),
             phase: if idle { "stopped" } else { "starting" }.into(),
             built_now: 0,
@@ -256,7 +260,10 @@ impl Runner {
             .as_ref()
             .is_none_or(|t| t.steps.is_empty())
         {
+            // its result is saved before its tasks are added: offer nothing in between
+            self.lock().ordering = true;
             self.triage()?;
+            self.lock().ordering = false;
         }
         loop {
             self.gate(None)?;
@@ -408,6 +415,7 @@ impl Runner {
 
     pub fn view(&self) -> Value {
         use crate::services;
+        let items = self.listed(); // reads a file, so before any lock
         let ctx = &self.ctx;
         let cur = self.lock().active().cloned();
         let dev = json!({"services": services::status(ctx, cur.as_ref()), "branches": services::branches(ctx, cur.as_ref()), "active": cur.as_ref().map(|f| &f.id), "folder": ctx.place(cur.as_ref())});
@@ -431,9 +439,14 @@ impl Runner {
         let cap = cfg
             .max_features_per_run
             .filter(|n| *n > 0 && c.built_now + usize::from(cur.is_some_and(|f| !f.queued)) >= *n);
+        let offers: Vec<Value> = c
+            .unlisted(&items)
+            .into_iter()
+            .map(|[id, title, tier, _]| json!({"id": id, "title": title, "tier": tier}))
+            .collect();
         json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "tiers": cfg.tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
             "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 7, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts,
-            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about()})
+            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
     }
 
     /// What the page needs to know about the project.
