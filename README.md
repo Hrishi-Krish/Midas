@@ -36,6 +36,18 @@ That makes `desktop/target/release/bundle/macos/Midas.app`, with the `midas` pro
 
 **Which system?** macOS, Linux and Windows. The tests have run on macOS only; on Linux and Windows the program has been compiled and checked by the compiler, but not yet run.
 
+## Try it without a project
+
+```bash
+midas demo
+```
+
+It opens Midas on a small made-up project, with tasks in every state. Scripted agents stand in for Claude, so it costs nothing and needs neither Claude Code nor a project; the costs it shows are invented. git is still needed. The first start takes some seconds to prepare. Press *Start building* to watch the agents work.
+
+- `midas demo` goes back to the demo, with what you did in it. `midas demo --fresh` deletes it and starts over; close the running demo first. `midas demo --no-window` only prints the page's address.
+- It is kept in a folder of its own: `demo` in Midas's data folder, beside `projects` (see [Where things are](#where-things-are)). `MIDAS_DEMO` names another one.
+- A push goes to a copy of each repository inside that folder, never anywhere else.
+
 ## When something does not work
 
 Run `midas check` in your project's folder, or open *What Midas needs* on the Services tab. Both look at Claude Code (installed and signed in), git, the programs under `needs`, free disk space, the ports of test builds, the project folder and each base branch, and say how to fix what is missing. They only look and change nothing. `midas check` ends with exit code 1 if something has to be fixed, and otherwise 0.
@@ -90,7 +102,7 @@ An example with two repositories in one folder:
 | `accounts`, `sign_in` | commands that list test accounts and print the address that signs in as `MIDAS_EMAIL` |
 | `spent`, `work_item` | a command that prints what the project's own AI calls cost; one that makes the folder for a task's documents |
 
-- Commands can use `{root}` (your project), `{ws}` (the copy), `{profile}` (the folder of the project file), `{task}`, `{slot}` and `{port:<id>}`, or the same as variables: `MIDAS_ROOT`, `MIDAS_WS`, `MIDAS_PORT_API` and so on.
+- Commands can use `{root}` (your project), `{ws}` (the copy), `{profile}` (the folder of the project file), `{task}`, `{slot}`, `{port:<id>}` and `{program}` (Midas itself), or the same as variables: `MIDAS_ROOT`, `MIDAS_WS`, `MIDAS_PORT_API` and so on.
 - Services in a task's copy get ports of their own: 100 higher for testing, 102 higher for *Try it*.
 - A `prompts/` folder beside the project file adds to the agents' instructions: `rules.md` for all of them, `spec.md`, `plan.md`, `build.md`, `test.md` and the others for one step.
 - Commands run through `sh` on macOS and Linux and `cmd` on Windows. Midas runs what this file says, so read it first in a project you did not write.
@@ -179,6 +191,7 @@ An example with two repositories in one folder:
 | `backend/src/services.rs`, `accounts.rs` | your own services; test accounts |
 | `backend/src/health.rs` | what `midas check` and *What Midas needs* look at |
 | `backend/src/guard.rs` | blocks what agents must not do |
+| `backend/src/demo/`, `backend/demo/` | `midas demo`: the made-up project, its scripted agents and their templates |
 | `desktop/` | the Mac app: its window, menu and start page |
 | `backend/prompts/` | the agents' instructions |
 | `backend/tests/` | the tests, with a stand-in for Claude |

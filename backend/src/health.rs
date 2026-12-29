@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, Ctx, TEST, TRY, Tools};
 use crate::envs::answers;
-use crate::os;
 use crate::process::{self, Out, Res, capture};
 use crate::project::Service;
 use crate::util::{expand, head, realpath, which};
+use crate::{demo, os};
 
 /// For the whole look: the page waits for it.
 const ALL: Duration = Duration::from_secs(9);
@@ -70,7 +70,10 @@ fn by<T>(rx: &Receiver<T>, end: Instant) -> Option<T> {
 pub fn look(home: &Path, project: Option<&str>, tools: &Tools) -> Vec<Row> {
     let end = Instant::now() + ALL;
     let program = tools.claude.clone();
-    let claude = later(move || claude_row(&program));
+    let claude = {
+        let (home, project) = (home.to_path_buf(), project.map(str::to_string));
+        later(move || agents_row(&home, project.as_deref(), &program))
+    };
     let git = later(git_row);
     let settings = {
         let (home, project) = (home.to_path_buf(), project.map(str::to_string));
@@ -238,6 +241,16 @@ fn signed_in(status: &str) -> Option<bool> {
     serde_json::from_str::<SignIn>(status).ok()?.logged_in
 }
 
+/// Claude Code, or in the demo what stands in for it. There Claude is not even asked for its version.
+fn agents_row(home: &Path, project: Option<&str>, program: &str) -> Row {
+    let demo = Ctx::settings(home, project).is_ok_and(|cfg| demo::of(&cfg).is_some());
+    if demo {
+        let detail = "Scripted for this demo, so Claude Code is not needed.";
+        return row("Agents", Level::Ok, detail, "");
+    }
+    claude_row(program)
+}
+
 fn claude_row(program: &str) -> Row {
     const NAME: &str = "Claude Code";
     let Some(at) = which(program) else {
@@ -290,6 +303,14 @@ fn git_row() -> (Git, Row) {
     match unusable("git", "git", &at, capture(c, None, false, GIT)) {
         Ok(version) => (Git::Works, row("git", Level::Ok, version, "")),
         Err(row) => (Git::Broken, row),
+    }
+}
+
+/// Err with what is wrong and what to do, if git cannot be used.
+pub fn need_git() -> Result<(), String> {
+    match git_row() {
+        (Git::Works, _) => Ok(()),
+        (_, row) => Err(format!("git: {} {}", row.detail, row.fix)),
     }
 }
 

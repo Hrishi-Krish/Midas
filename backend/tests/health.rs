@@ -159,6 +159,27 @@ fn all_is_well_and_nothing_is_changed() {
 }
 
 #[test]
+fn a_demo_needs_no_claude_and_starts_none() {
+    let c = Computer::new();
+    let mark = c.at("claude-was-started");
+    script(
+        &c.at("bin/claude"),
+        &format!("#!/bin/sh\n: > '{}'\n", mark.display()),
+    );
+    fs::create_dir_all(c.at("demo/project")).unwrap();
+    fs::write(c.at("demo/.midas-demo"), "").unwrap();
+    fs::rename(c.at("app"), c.at("demo/project/app")).unwrap();
+    let file = json!({"base": "trunk", "repos": [{"key": "app"}]});
+    fs::write(c.at("demo/project/midas.json"), file.to_string()).unwrap();
+    let project = c.at("demo/project/app").display().to_string();
+    let (code, out) = c.midas(&["check", "--project", &project]);
+    assert_eq!(code, 0, "{out}");
+    has(&out, "Agents", &["OK", "Claude Code is not needed"]);
+    assert!(!out.contains("Claude Code:"), "{out}");
+    assert!(!mark.exists(), "claude was started");
+}
+
+#[test]
 fn a_signed_out_claude_is_named_without_its_account() {
     let c = Computer::new();
     c.claude(r#"echo '{"loggedIn": false, "email": "me@example.com"}'; exit 1"#);
