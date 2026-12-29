@@ -658,7 +658,7 @@ let pointed=null,tabbed=null,light=()=>{}
 function mapBox(){const box=el('div',{id:'c-map'}),id=e=>e.target.closest?.('.node')?.dataset.id||null;pointed=tabbed=null;light=()=>{}
  box.onmouseover=e=>{pointed=id(e);light()};box.onmouseleave=()=>{pointed=null;light()}
  box.addEventListener('focusin',e=>{tabbed=id(e);light()});box.addEventListener('focusout',()=>{tabbed=null;light()});return box}
-function waitMap(s){const c=chains(s),all=[...c.by.values()],none=all.length>0&&!all.some(hit),box=$('c-map'),old=box.querySelector('.mapscroll'),keep=[old?.scrollLeft,old?.scrollTop,$('main').scrollTop],drawn=box.firstChild
+function waitMap(s){const c=chains(s),all=[...c.by.values()],none=all.length>0&&!all.some(hit),box=$('c-map'),old=box.querySelector('.mapscroll'),keep=[old?.scrollLeft,old?.scrollTop,$('main').scrollTop],drawn=box.firstChild,held=box.contains(document.activeElement)&&document.activeElement.id
  draw('c-map',[none,all.map(f=>[f.id,f.title,f.status,f.tier,f.queued,f.waits,c.before.get(f.id),hit(f)])],()=>{const seenIds=new Set(),groups=[];let done=0
   for(const f of all){if(seenIds.has(f.id)||!c.before.has(f.id)&&!c.after.has(f.id))continue;const g=reach(f.id,c.before,c.after).add(f.id);for(const i of g)seenIds.add(i);if([...g].every(i=>over(c.by.get(i))))done+=g.size;else groups.push(all.filter(x=>g.has(x.id)).map(x=>x.id))}
   const alone=all.filter(f=>!seenIds.has(f.id)&&!over(f)),can=f=>f.status==='ready'&&!f.waits.length,next=all.filter(f=>seenIds.has(f.id)&&can(f)),nodes=new Map(),lines=[],draws=svg('svg',{'aria-hidden':'true'}),inner=el('div',{class:'mapbox'},draws);let top=0,width=0
@@ -675,9 +675,11 @@ function waitMap(s){const c=chains(s),all=[...c.by.values()],none=all.length>0&&
   const under=f=>el('span',{class:'row'},el('span',{class:'id'},f.id),tier(f.tier),f.status!=='ready'&&pill(...FEAT[f.status])),empty=t=>el('p',{class:'mut'},t)
   return[groups.length>0&&empty('An arrow points to the task that waits. It can start when the one before it is merged.'),el('div',{class:'row mut mapkey'},groups.length>0&&[key('wait','Still waits'),key('free','No longer waits')],el('span',{role:'status',style:none?null:'visibility:hidden'},'No match.')),
    groups.length>0?el('div',{class:'card mapscroll'},inner):el('div',{class:'card none'},pic('midas','idle'),empty('No task waits for another one.'),!alone.length&&empty('Nothing here.')),done>0&&el('p',{class:'mut',style:'margin-bottom:var(--gap)'},`${many(done,'finished task')} are not shown.`),
-   next.length>0&&el('div',{class:'card'},el('h2',{},'Waits for nothing'),empty('These are on the map and can start in any order.'),el('ul',{class:'free'},next.map(f=>el('li',{class:hit(f)?null:'faint'},el('div',{},nameOf(f.id,f.title),under(f)),go(f))))),
+   next.length>0&&el('div',{class:'card'},el('h2',{},'Waits for nothing'),empty('These are on the map and can start in any order.'),el('ul',{class:'free'},next.map(f=>el('li',{class:hit(f)?null:'faint'},el('div',{},Object.assign(nameOf(f.id,f.title),{id:'next-'+f.id}),under(f)),go(f))))),
    alone.length>0&&el('div',{class:'card'},el('h2',{},'On their own'),empty('No other task is linked to these.'),el('ul',{class:'free alone'},alone.map(f=>el('li',{},task(f,'lone',null,el('span',{class:'nt'},f.title),under(f)),go(f)))))]})
- if(box.firstChild===drawn)return;const now=box.querySelector('.mapscroll');if(old&&now)[now.scrollLeft,now.scrollTop]=keep;$('main').scrollTop=keep[2];light()}
+ if(box.firstChild===drawn)return;const now=box.querySelector('.mapscroll');if(old&&now)[now.scrollLeft,now.scrollTop]=keep;$('main').scrollTop=keep[2]
+ // A task that left a list, for one because it started, still has its box: the keyboard goes there.
+ if(held&&!$(held))$('map-'+held.replace(/^[a-z]+-/,''))?.focus({preventScroll:true});light()}
 // A form in the window says a refusal inside itself, where it can be read, and keeps what was typed.
 function sends(request,done){const line=el('p',{class:'warn say',role:'alert'});let on=false
  const say=t=>{if(!line.isConnected||!$('dlg').open)return toast(t);line.textContent=t;line.scrollIntoView({block:'nearest'})}
