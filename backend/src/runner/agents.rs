@@ -11,14 +11,15 @@ use indexmap::IndexSet;
 use serde_json::{Value, json};
 
 use super::{Go, Halt, Key, Runner, said};
+use crate::envs;
 use crate::os;
 use crate::panel;
 use crate::process::{self, Proc, hold};
 use crate::re;
 use crate::state::{Agent, Pending, Question};
 use crate::util::{
-    field, fill, first, head, list, now, number, quoted, random_hex, strings, tail, text, truthy,
-    whole,
+    field, fill, first, head, list, now, number, quoted, random_hex, realpath, strings, tail, text,
+    truthy, whole,
 };
 
 pub(super) const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
@@ -206,18 +207,26 @@ impl Runner {
     }
 
     /// What agents may read without asking, and what never. The user's own .env files may hold real passwords.
+    /// They are looked up now, so one that appears during a turn is refused from the next one on.
     pub(super) fn may_read(&self) -> (Vec<String>, Vec<String>) {
         let ctx = &self.ctx;
         let rule = |at: &std::path::Path, more: &str| format!("Read(/{}{more})", os::rule_path(at));
-        let mut never: Vec<String> = ctx
+        // A repo may lie outside the project's folder, or be a link.
+        let repos: Vec<PathBuf> = ctx
             .project
             .repos
             .iter()
-            .map(|r| rule(&ctx.repo(r).join(".env"), ""))
+            .map(|r| realpath(&ctx.repo(r)))
             .collect();
-        never.push(rule(&ctx.url_file, ""));
+        // The top one also before it exists.
+        let mut never: IndexSet<String> = repos.iter().map(|x| rule(&x.join(".env"), "")).collect();
+        never.insert(rule(&ctx.url_file, ""));
+        // Not the data folder: the tasks' copies are there, and agents need their .env files.
+        let starts = [std::slice::from_ref(&ctx.root), &repos].concat();
+        let found = envs::env_files(&starts, &realpath(&ctx.data));
+        never.extend(found.iter().map(|x| rule(x, "")));
         let allowed = [rule(&ctx.root, "/**"), rule(&ctx.project.dir, "/**")];
-        (allowed.into(), never)
+        (allowed.into(), never.into_iter().collect())
     }
 
     /// Run one turn of an agent's session, resuming it if it exists.
