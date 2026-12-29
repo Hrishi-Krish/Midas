@@ -220,6 +220,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
+- *Log* shows the last 2,000 lines of a service. *Find in this log* and *Only problems* hide the other lines, and *Copy* takes exactly what is shown. While you read further up, the log stands still.
 - *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
 - *Test accounts* lists the project's accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 

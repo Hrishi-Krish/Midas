@@ -146,6 +146,26 @@ fn the_users_own_services_start_and_stop() {
 }
 
 #[test]
+fn a_log_shows_its_last_2000_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let mut file = shop(ports());
+    file["services"][0]["log"] = json!("web.log");
+    let root = project(&d, Some(&file));
+    let ctx = open(&d, &root);
+    let log = || services::log(&ctx, None, "web");
+    assert_eq!(log(), "No log yet.");
+    let written: Vec<String> = (1..=2_500).map(|n| format!("line {n}")).collect();
+    fs::write(root.join("web.log"), written.join("\n")).unwrap();
+    let text = log();
+    let shown: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        (shown.len(), shown.first(), shown.last()),
+        (2_000, Some(&"line 501"), Some(&"line 2500"))
+    );
+}
+
+#[test]
 fn a_project_without_a_file_works_too() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().canonicalize().unwrap();
