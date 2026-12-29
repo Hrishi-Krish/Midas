@@ -157,6 +157,8 @@ An example with two repositories in one folder:
 
 **Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 
+*Keyboard shortcuts* on the Help page, or `?` on any page, lists the keys: `1` to `6` for the pages, `/` to find, `n` for a new task, `v` for board or list, `j` and `k` through the cards, `[` and `]` through the tasks of a column.
+
 ## Built with
 
 - **Backend**: one Rust program in `backend/`. It is the loop, the local web server, the window and the guard.
