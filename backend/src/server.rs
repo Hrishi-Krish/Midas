@@ -118,6 +118,7 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
     match url {
         "/state" => return Some(runner.view()),
         "/usage" => return Some(runner.usage_view()),
+        "/settings" => return Some(runner.ctx.settings_view()),
         "/health" => {
             let root = runner.ctx.root.to_string_lossy();
             return Some(json!(health::look(

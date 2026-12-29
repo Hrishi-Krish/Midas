@@ -123,11 +123,11 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - **Needs you**, the pile, holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. What holds up work comes first.
 - The number on the tab is everything that needs you: gold when work is held up. Desktop alerts come only when work is held up and can be switched off in *Settings*.
 - **The crew**: one small figure per agent. Open eyes and moving: working. Closed eyes: on standby. A raised "!": it needs you. Every agent takes messages; one that is resting reads yours at its next turn.
-- **Approving a brainstorm**: the summary says what will be built, the features and screens, and everything new or changed. *Approve* starts the plan. *Send back with my reply* returns it with your changes or question, and it comes to you again. No reply is never taken as a yes: after 30 minutes the task is set aside and other work goes on, until three summaries wait (`max_waiting_approvals`, add it to `config.json` to change it). Time while the computer sleeps does not count.
+- **Approving a brainstorm**: the summary says what will be built, the features and screens, and everything new or changed. *Approve* starts the plan. *Send back with my reply* returns it with your changes or question, and it comes to you again. No reply is never taken as a yes: after 30 minutes the task is set aside and other work goes on, until three summaries wait (*Summaries that may wait for you* under Settings). Time while the computer sleeps does not count.
 - **Questions**: click an option or type a reply. After 30 minutes the recommendation is used, or the task is set aside if going ahead would be unsafe. Time while the computer sleeps does not count.
 
 **Ask or change**, on a task's page:
-- *Ask for an explanation* answers questions about what was built and why. Nothing can be changed by it, and building goes on meanwhile. The **reader** looks it up in the documents and code and is the cheapest (Sonnet, at most $1 a question). An agent **itself** remembers its reasons but re-reads everything it did first, so it costs much more (at most $4). A copy of it answers; the original is not disturbed. Limits: `ask_budget_usd` and `ask_agent_budget_usd` in `config.json`.
+- *Ask for an explanation* answers questions about what was built and why. Nothing can be changed by it, and building goes on meanwhile. The **reader** looks it up in the documents and code and is the cheapest (Sonnet, at most $1 a question). An agent **itself** remembers its reasons but re-reads everything it did first, so it costs much more (at most $4). A copy of it answers; the original is not disturbed. Settings changes both limits: *Dollars per question to the reader* and *to an agent itself*.
 - *Request a change* sends the task back for another round. If the planner finds that no code has to change, the task returns to your review with its answer.
 
 **A task's own page** (click any task) shows its steps with time, tokens and cost. Between steps you can add input and choose *Wait here for my OK*. You can skip the checks or the test, and do a finished step again. *Mark as done* is for steps you did yourself: unfinished steps before it are marked too, nothing starts by itself, and the agents go on from the next step when you continue the task. They are told what you did if you write it down. If nothing is left, the task is ready for your review, and its results say *done by you*. *Undo* takes it back until something has run since. Pause a running task first. Its documents, changed files, agents and history are there too.
@@ -218,6 +218,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 
 **Settings** (⌘, on macOS, Ctrl+, elsewhere)
 - *Appearance* has seven themes, each light and dark: Midas, Lapis, Graphite, Verdigris, Aubergine, Garnet and High contrast. It follows the system's light or dark setting unless you pick one. *Calm* stops the movement, which is also off when your system asks for less motion. There is a compact spacing. The choice is kept in the window, not in the project.
+- *Budgets and limits* changes budgets, limits, the time to answer a question, the rounds of fixing, the free disk space to keep and the usage level at which Midas waits. *Save* writes all changes to `config.json` or, if one value is wrong, none of them. They are used from the next step on, without a restart; an agent that is running keeps its budget. Other projects that are running use them from their next start. Folders, models, priorities and the budgets that are not listed there are changed in `config.json` itself and apply at the next start.
 - The daily spending limit, desktop alerts, auto mode and the list of keys are there too.
 
 **Keys**: ⌘K or Ctrl+K finds a task, page or command. `?` lists the others, such as `J` and `K` for the next and previous card, `A` for its gold button, `L` for *Later*, `N` for a new task and `P` to pause. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
@@ -266,7 +267,7 @@ Each project has a folder of its own for Midas: `~/Library/Application Support/M
 - `REPORT.md`: what was built, what was decided without you, what needs you.
 - `features/<ID>/`: the code, on its own `feat/...` branch. Your own checkouts are not touched. Do not move this folder: git remembers where each copy is.
 - `work/`: documents, test cases and agent logs, unless the project has a `work_item` command.
-- `config.json`, in Midas's own folder: models, reply time, budgets, tiers. Without that file the built-in settings are used. Changes apply at the next start.
+- `config.json`, in Midas's own folder: folders, models, priorities, and what Settings on the page changes. Without that file the built-in settings are used, and saving on the page creates it. Changes made in the file apply at the next start.
 
 Only one Midas can run per project. Several projects can run at the same time; the second gets another port.
 
@@ -275,8 +276,8 @@ Only one Midas can run per project. Several projects can run at the same time; t
 - Agents leave their work uncommitted; you commit it. A task that needs an unmerged one waits for you to merge it. Set `local_commits` to `true` to let the program commit on its own branches and build on top of them. It pushes only when you ask: with *Push*, or with *Review and merge for me* on a task.
 - Your `.env` files are not copied, and agents may not read them. That covers `.env` and every `.env.*` in your checkout, in any folder, such as `.env.local` or `apps/web/.env`. Only `.env.example` can be read. A file you add while an agent is working is covered from its next turn. Programs that an agent runs, such as your tests, can still open these files. Give a copy what it needs with `env` or `prepare`.
 - When Claude usage reaches 90% of a limit, it waits for the reset and then carries on.
-- Building pauses when less than `min_free_disk_gb` is free.
+- Building pauses when less is free than *Free disk space to keep* under Settings.
 - If the task list cannot be saved (disk full, folder read-only), building waits and a card says what to do. It goes on by itself once saving works. Keep Midas open until then.
 - The $2 testing cap covers a task in total, including later change rounds.
-- `max_features_per_run` limits what the program picks from the backlog. Tasks you queue or start yourself are not counted.
+- *Tasks from the backlog per run* under Settings limits what the program picks from the backlog. Tasks you queue or start yourself are not counted.
 - Test the program itself, free: `cargo test --manifest-path backend/Cargo.toml`

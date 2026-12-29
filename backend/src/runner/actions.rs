@@ -146,6 +146,11 @@ impl Runner {
                 }
             }
             ("alerts", _) => c.s.alerts = truthy(d.get("on")),
+            ("settings", _) => match self.ctx.change(&d["values"]) {
+                Err(why) => return Ok(Some(why)),
+                Ok(names) if names.is_empty() => {}
+                Ok(names) => c.event(&format!("Settings changed by you: {}", names.join(", "))),
+            },
             ("auto", _) => c.s.auto = truthy(d.get("on")),
             ("auto_mode", _) => return Ok(c.set_auto_mode(d)),
             ("daily", _) => {

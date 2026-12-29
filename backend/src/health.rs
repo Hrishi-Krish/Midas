@@ -330,7 +330,7 @@ fn disk_row(cfg: &Config) -> Row {
     let (free, need) = (free as f64, cfg.min_free_disk_gb);
     let detail = format!("{:.1} GB free, {need} GB needed.", free / 1e9);
     if free < need * 1e9 {
-        let fix = "Free some space, or lower `min_free_disk_gb` in config.json.";
+        let fix = "Free some space, or lower \"Free disk space to keep\" in Settings.";
         row("Disk space", Level::Fix, detail, fix)
     } else {
         row("Disk space", Level::Ok, detail, "")

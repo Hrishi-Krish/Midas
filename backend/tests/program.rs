@@ -115,6 +115,10 @@ fn starts_answers_and_keeps_its_token_from_the_agents() {
         get(port, "/health", "secret-token"),
         get(port, "/health", "wrong"),
     ];
+    let settings = [
+        get(port, "/settings", "secret-token"),
+        get(port, "/settings", "wrong"),
+    ];
     let send = |path: &str, token: &str, body: &str| {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         write!(s, "POST {path} HTTP/1.1\r\nHost: localhost:{port}\r\nX-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -149,6 +153,12 @@ fn starts_answers_and_keeps_its_token_from_the_agents() {
         health[0]
     );
     assert!(health[1].starts_with("HTTP/1.1 403"), "{}", health[1]);
+    assert!(
+        settings[0].starts_with("HTTP/1.1 200") && settings[0].contains(r#""key":"reply_minutes""#),
+        "{}",
+        settings[0]
+    );
+    assert!(settings[1].starts_with("HTTP/1.1 403"), "{}", settings[1]);
     for r in &refused {
         assert!(
             r.starts_with("HTTP/1.1 403")
