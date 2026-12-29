@@ -179,7 +179,10 @@ impl Core {
                 return Some(format!("{e:?}"));
             }
         }
-        self.fm(fid).queued = false;
+        // one that is to be merged stays queued, or the loop would not pick it
+        if self.f(fid).status == "built" {
+            self.fm(fid).queued = false;
+        }
         if self.f(fid).next_round {
             self.start_round(fid);
         }
@@ -222,7 +225,11 @@ impl Core {
                 f.result = b.was;
             }
         }
-        if f.status == "built" {
+        let landing = f.landing();
+        if let Some(land) = f.land.as_mut() {
+            land.again();
+        }
+        if f.status == "built" || landing {
             f.status = "paused".into();
         }
         f.from = Some(From {
