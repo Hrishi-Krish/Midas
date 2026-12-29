@@ -11,6 +11,7 @@ mod craft;
 mod daily;
 mod explain;
 mod land;
+mod listed;
 mod marks;
 mod report;
 mod saving;
@@ -85,6 +86,10 @@ struct Dev {
     last: Option<Value>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says one thing of its own, and any of them can be true together"
+)]
 pub struct Core {
     ctx: Arc<Ctx>,
     ws: Arc<dyn Workspace>,
@@ -105,6 +110,8 @@ pub struct Core {
     pub resume: bool,
     /// The task the loop is inside right now.
     pub current: Option<String>,
+    /// The first run is putting the list in order.
+    ordering: bool,
     dev: Dev,
     pub phase: String,
     built_now: usize,
@@ -167,6 +174,7 @@ impl Runner {
             relaunch: false,
             resume: false,
             current: None,
+            ordering: false,
             dev: Dev::default(),
             phase: if idle { "stopped" } else { "starting" }.into(),
             built_now: 0,
@@ -279,7 +287,10 @@ impl Runner {
             .as_ref()
             .is_none_or(|t| t.steps.is_empty())
         {
+            // its result is saved before its tasks are added: offer nothing in between
+            self.lock().ordering = true;
             self.triage()?;
+            self.lock().ordering = false;
         }
         loop {
             self.gate(None)?;
@@ -471,6 +482,7 @@ impl Runner {
 
     pub fn view(&self) -> Value {
         use crate::services;
+        let items = self.listed(); // reads a file, so before any lock
         let ctx = &self.ctx;
         let cur = self.lock().active().cloned();
         let dev = json!({"services": services::status(ctx, cur.as_ref()), "branches": services::branches(ctx, cur.as_ref()), "active": cur.as_ref().map(|f| &f.id), "folder": ctx.place(cur.as_ref())});
@@ -500,9 +512,14 @@ impl Runner {
             let mine = cur.is_some_and(|f| !f.queued && !f.landing());
             *n > 0 && c.built_now + usize::from(mine) >= *n
         });
+        let offers: Vec<Value> = c
+            .unlisted(&items)
+            .into_iter()
+            .map(|[id, title, tier, _]| json!({"id": id, "title": title, "tier": tier}))
+            .collect();
         json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": cfg.tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
             "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
-            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about()})
+            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
     }
 
     /// What the page needs to know about the project.
