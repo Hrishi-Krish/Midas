@@ -13,9 +13,10 @@ use serde_json::{Value, json};
 use crate::conflict::Conflict;
 use crate::envs::{keep_out, web_url};
 use crate::process::{EnvError, Out, Res, capture};
+use crate::project::{Server, host};
 use crate::re;
 use crate::state::{Env, Feature, Tally, Texts};
-use crate::util::{encode, head as first, realpath, tail};
+use crate::util::{capital, encode, head as first, realpath, tail};
 
 /// Characters of one file's changes that the page shows.
 const SHOWN: usize = 60_000;
@@ -186,7 +187,7 @@ pub struct Repo {
     pub out: Vec<String>,
     pub commits: Vec<Commit>,
     pub undo: Option<String>,
-    /// Where to go on GitLab.
+    /// Where to go on the git server.
     pub link: String,
     pub error: String,
     /// The branch this work is meant for, without its server.
@@ -262,11 +263,11 @@ fn new_request(env: &Env, repo: &str) -> Res<String> {
         return Ok(web);
     }
     let (from, to) = (encode(&env.branch), encode(target));
-    let host = web.split('/').nth(2).unwrap_or("");
-    if host.contains("bitbucket") {
+    let server = Server::of(&web);
+    if server == Some(Server::Bitbucket) {
         return Ok(format!("{web}/pull-requests/new?source={from}&dest={to}"));
     }
-    if host.contains("github") || host.contains("gitea") || host.contains("codeberg") {
+    if matches!(server, Some(Server::GitHub | Server::Gitea)) || host(&web).contains("codeberg") {
         return Ok(format!("{web}/compare/{to}...{from}?expand=1"));
     }
     let q = [
@@ -515,7 +516,7 @@ pub fn commit(env: &mut Env, repo: &str, files: &[String], text: &str, seen: &st
 }
 
 /// Take back the last commit. Its changes stay in the files. Returns its message.
-pub fn undo(env: &mut Env, repo: &str, sha: &str, mine: &[String]) -> Res<String> {
+pub fn undo(env: &mut Env, repo: &str, sha: &str, mine: &[String], server: &str) -> Res<String> {
     on_branch(env, repo)?;
     let cs = commits(env, repo)?;
     let Some(last) = cs.first().filter(|c| c.sha == sha) else {
@@ -525,9 +526,9 @@ pub fn undo(env: &mut Env, repo: &str, sha: &str, mine: &[String]) -> Res<String
         return Err(EnvError("Only the last commit can be undone.".into()));
     }
     if last.pushed {
-        return Err(EnvError(
-            "This commit is already on GitLab, so it cannot be undone from here.".into(),
-        ));
+        return Err(EnvError(format!(
+            "This commit is already on {server}, so it cannot be undone from here."
+        )));
     }
     if !mine.iter().any(|x| x == sha) {
         return Err(EnvError(
@@ -674,8 +675,8 @@ fn merge(env: &Env, repo: &str, new: &str) -> Res<Option<Conflict>> {
     )))
 }
 
-/// Send the branch up to `sha` to GitLab. Never forces. Returns the merge request's address if there already is one.
-pub fn push(env: &Env, repo: &str, sha: &str) -> Res<Option<String>> {
+/// Send the branch up to `sha` to the git server. Never forces. Returns the merge request's address if there already is one.
+pub fn push(env: &Env, repo: &str, sha: &str, server: &str) -> Res<Option<String>> {
     let r = run(
         env,
         repo,
@@ -692,7 +693,10 @@ pub fn push(env: &Env, repo: &str, sha: &str) -> Res<Option<String>> {
         let why = tail(r.err.trim(), 800);
         return Err(EnvError(
             if re!(r"non-fast-forward|fetch first").is_match(&r.err) {
-                "GitLab has commits on this branch that are not here, so it did not accept the push. Nothing was overwritten. Bring them in first, for example from the Terminal button.".into()
+                format!(
+                    "{} has commits on this branch that are not here, so it did not accept the push. Nothing was overwritten. Bring them in first, for example from the Terminal button.",
+                    capital(server)
+                )
             } else if why.is_empty() {
                 "The push did not work.".into()
             } else {

@@ -525,7 +525,7 @@ impl Runner {
     /// What the page needs to know about the project.
     fn about(&self) -> Value {
         let p = &self.ctx.project;
-        json!({"name": p.name, "root": self.ctx.root, "repos": p.repos.iter().map(|r| json!({"key": r.key, "id": r.id, "name": r.name})).collect::<Vec<_>>(), "base": p.base(), "after_merge": !p.after_merge.is_empty(),
+        json!({"name": p.name, "root": self.ctx.root, "repos": p.repos.iter().map(|r| json!({"key": r.key, "id": r.id, "name": r.name})).collect::<Vec<_>>(), "base": p.base(), "server": p.server_name(), "after_merge": !p.after_merge.is_empty(),
             "actions": p.actions.iter().map(|a| json!({"id": a.id, "name": a.name, "ask": a.ask})).collect::<Vec<_>>(), "open": p.front().map(|s| &s.name), "accounts": !p.accounts.is_empty(), "requirements": p.requirements})
     }
 

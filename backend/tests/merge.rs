@@ -18,6 +18,7 @@ use common::{
 };
 use midas::config::Ctx;
 use midas::envs;
+use midas::project::{Project, Server};
 use midas::runner::Runner;
 use midas::saving::{self, Pulled};
 use midas::state::{Env, Feature};
@@ -39,6 +40,10 @@ struct World {
 
 impl World {
     fn new() -> World {
+        World::on(None)
+    }
+    /// A project that takes its git server for this one. The remotes stay on disk.
+    fn on(server: Option<Server>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().canonicalize().unwrap();
         let (ws, mut bases) = (d.join("ws"), IndexMap::new());
@@ -110,6 +115,10 @@ impl World {
         }
         let mut ctx = ctx(&d);
         ctx.tools.claude = d.join("claude").display().to_string();
+        ctx.project = Arc::new(Project {
+            server,
+            ..Project::clone(&ctx.project)
+        });
         let (ctx, seen) = (Arc::new(ctx), Scripted::new(&d));
         let real: Arc<dyn Workspace> = Arc::new(OnlyGit(seen.clone()));
         let r = Runner::new(ctx.clone(), real.clone(), true).unwrap();
@@ -210,6 +219,21 @@ impl World {
         let from = from.to_str().unwrap();
         git(&self.d, &["clone", "-q", "-b", "development", from, to]);
         fs::write(other.join(file), text).unwrap();
+        git(&other, &["add", "."]);
+        let who = ["-c", "user.name=O", "-c", "user.email=o@example.com"];
+        git(
+            &other,
+            &[&who[..], &["commit", "-qm", "colleague"]].concat(),
+        );
+        git(&other, &["push", "-q"]);
+    }
+    /// A colleague adds a commit to the task's branch, which was pushed before.
+    fn colleague_on_the_branch(&self) {
+        let other = self.d.join("other");
+        let (from, to) = (self.bare(), other.to_str().unwrap());
+        let from = from.to_str().unwrap();
+        git(&self.d, &["clone", "-q", "-b", "feat/x", from, to]);
+        fs::write(other.join("b.txt"), "b\n").unwrap();
         git(&other, &["add", "."]);
         let who = ["-c", "user.name=O", "-c", "user.email=o@example.com"];
         git(
@@ -467,7 +491,7 @@ fn no_undo_after_push_and_later_commits_join_the_branch() {
     w.commit_all();
     w.act("approve", json!({}));
     w.push(&[BACKEND]);
-    says(w.undo(), "already on GitLab");
+    says(w.undo(), "already on the git server");
     w.edit(|f| drop(f.steps.insert("spec".into(), json!({}))));
     w.act("revise", json!({"text": "more"}));
     w.edit(|f| f.status = "built".into());
@@ -489,33 +513,7 @@ fn push_refuses_what_was_not_seen_and_never_forces() {
         "changed since",
     );
     w.push(&[BACKEND]);
-    let other = w.d.join("other");
-    git(
-        &w.d,
-        &[
-            "clone",
-            "-q",
-            "-b",
-            "feat/x",
-            w.bare().to_str().unwrap(),
-            other.to_str().unwrap(),
-        ],
-    );
-    fs::write(other.join("b.txt"), "b\n").unwrap();
-    git(&other, &["add", "."]);
-    git(
-        &other,
-        &[
-            "-c",
-            "user.name=O",
-            "-c",
-            "user.email=o@example.com",
-            "commit",
-            "-qm",
-            "colleague",
-        ],
-    );
-    git(&other, &["push", "-q"]);
+    w.colleague_on_the_branch();
     let top = git(&w.bare(), &["rev-parse", "feat/x"]);
     w.write("a.txt", "5\n");
     w.commit_all();
@@ -543,6 +541,50 @@ fn push_refuses_what_was_not_seen_and_never_forces() {
             "save"
         }]
     );
+}
+
+#[test]
+fn texts_name_the_projects_git_server() {
+    for (server, name, start) in [
+        (Some(Server::GitHub), "GitHub", "GitHub"),
+        (Some(Server::GitLab), "GitLab", "GitLab"),
+        (None, "the git server", "The git server"),
+    ] {
+        let w = World::on(server);
+        w.commit_all();
+        w.act("approve", json!({}));
+        assert_eq!(w.push(&[BACKEND]), None);
+        let view = w.r.view();
+        assert_eq!(view["project"]["server"], json!(name));
+        assert_eq!(
+            view["needs"][0]["text"],
+            json!(format!(
+                "Pushed. Merge it on {name}, then mark it as merged here."
+            ))
+        );
+        let event = format!("{F}: pushed. Merge it on {name}, then mark it as merged");
+        assert!(
+            view["events"].to_string().contains(&event),
+            "{}",
+            view["events"]
+        );
+        assert_eq!(
+            w.undo(),
+            Some(format!(
+                "This commit is already on {name}, so it cannot be undone from here."
+            ))
+        );
+        w.colleague_on_the_branch();
+        w.write("a.txt", "5\n");
+        w.commit_all();
+        w.push(&[BACKEND]);
+        assert_eq!(
+            w.f().git.error[BACKEND],
+            format!(
+                "{start} has commits on this branch that are not here, so it did not accept the push. Nothing was overwritten. Bring them in first, for example from the Terminal button."
+            )
+        );
+    }
 }
 
 #[test]
@@ -971,6 +1013,44 @@ fn web_address() {
     ] {
         git(&w.be, &["remote", "set-url", "origin", remote]);
         assert_eq!(envs::web_url(&w.be).unwrap(), web);
+    }
+}
+
+#[test]
+fn the_link_to_a_new_request_depends_on_the_server() {
+    let w = World::new();
+    w.commit_all();
+    w.act("approve", json!({}));
+    assert_eq!(w.push(&[BACKEND]), None);
+    w.edit(|f| f.git.links.clear());
+    for (remote, link) in [
+        (
+            "git@github.com:a/b.git",
+            "https://github.com/a/b/compare/development...feat%2Fx?expand=1",
+        ),
+        (
+            "https://gitea.example.com/a/b.git",
+            "https://gitea.example.com/a/b/compare/development...feat%2Fx?expand=1",
+        ),
+        (
+            "git@bitbucket.org:a/b.git",
+            "https://bitbucket.org/a/b/pull-requests/new?source=feat%2Fx&dest=development",
+        ),
+        (
+            "https://codeberg.org/a/b.git",
+            "https://codeberg.org/a/b/compare/development...feat%2Fx?expand=1",
+        ),
+        (
+            "git@gitlab.com:a/b.git",
+            "https://gitlab.com/a/b/-/merge_requests/new?merge_request%5Bsource_branch%5D=feat%2Fx&merge_request%5Btarget_branch%5D=development",
+        ),
+        (
+            "git@git.example.com:a/b.git",
+            "https://git.example.com/a/b/-/merge_requests/new?merge_request%5Bsource_branch%5D=feat%2Fx&merge_request%5Btarget_branch%5D=development",
+        ),
+    ] {
+        git(&w.be, &["remote", "set-url", "origin", remote]);
+        assert_eq!(w.r.task(F)["git"]["repos"][BACKEND]["link"], json!(link));
     }
 }
 
