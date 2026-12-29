@@ -12,13 +12,16 @@ use midas::project::FILE;
 use midas::runner::Runner;
 use midas::util::which;
 use midas::workspace::Real;
-use midas::{app, guard, server};
+use midas::{app, demo, guard, server};
 
 const HELP: &str = "Midas builds a project's tasks one at a time with Claude agents.
 
   midas                  open the page as its own window; no agent runs until you press Start building
   midas app --no-window  the same, but only print the page's address
   midas app --install    add Midas to your apps
+  midas demo             look around in a made-up project with scripted agents; costs nothing
+  midas demo --fresh     the same, from the start again
+  midas demo --no-window only print the page's address
   midas run              start building straight away, and open the page in your browser
   midas run --idle       the same, but wait for Start building
   midas run --no-open    do not open the browser
@@ -47,13 +50,17 @@ fn main() {
         }
         Ok(())
     };
-    let load = || named().and_then(|()| Ctx::load(&find_home(), project));
+    let load = || named().and_then(|()| load(project));
     let done = match args.first().map(String::as_str) {
         Some("guard") => exit(guard::main()),
+        // as Claude is started: in the demo, Midas stands in for it
+        Some("-p") => exit(demo::agent::main(&args)),
+        Some("demo-part") => exit(demo::parts::main(args.get(1..).unwrap_or_default())),
         _ if has("--help") || has("-h") => {
             println!("{HELP}");
             Ok(())
         }
+        Some("demo") => demo::open(&find_home(), has("--fresh"), !has("--no-window")),
         None | Some("--project") => load().and_then(|ctx| app::open(&ctx, true)),
         Some("app") if has("--install") => {
             load().and_then(|ctx| app::install(&ctx, project.is_some()))
@@ -67,6 +74,20 @@ fn main() {
     if let Err(why) = done {
         eprintln!("{why}");
         exit(1);
+    }
+}
+
+/// The project to work on. A half-made demo is refused.
+fn load(project: Option<&str>) -> Result<Ctx, String> {
+    let home = find_home();
+    match Ctx::load(&home, project) {
+        Ok(ctx) => demo::finished(&ctx).map(|()| ctx),
+        // a half-made demo may not have its project yet: say that rather than what is missing
+        Err(why) => Ctx::settings(&home, project)
+            .ok()
+            .and_then(|cfg| demo::of(&cfg))
+            .map_or(Ok(()), |demo| demo::ready(&demo))
+            .and(Err(why)),
     }
 }
 
@@ -185,16 +206,19 @@ fn run(mut ctx: Ctx, token: Option<String>, idle: bool, open: bool) -> Result<()
     while !work.is_finished() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let relaunch = {
+    let (relaunch, resume) = {
         let mut c = r.lock();
         c.save();
         c.report();
-        c.relaunch
+        (c.relaunch, c.resume)
     };
     if relaunch {
+        let idle: &[&str] = if resume { &[] } else { &["--idle"] };
         let done = os::replace(
             Command::new(&ctx.program)
-                .args(["run", "--idle", "--no-open", "--project"])
+                .arg("run")
+                .args(idle)
+                .args(["--no-open", "--project"])
                 .arg(&ctx.root)
                 .env(TOKEN, &r.token)
                 .env("MIDAS_HOME", &ctx.home),

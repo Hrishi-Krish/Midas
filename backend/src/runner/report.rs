@@ -93,6 +93,16 @@ fn built(f: &Feature, result: &Value) -> Vec<String> {
             f.work.as_deref().unwrap_or("")
         ),
     ];
+    if let Some(review) = f.land.as_ref().and_then(|x| x.review.as_ref()) {
+        let found = match review.must.len() {
+            0 => "no problems found".into(),
+            n => format!("{n} thing(s) must be fixed"),
+        };
+        o.push(format!(
+            "- Review: {found}, {} remark(s)",
+            review.remarks.len()
+        ));
+    }
     if !f.decisions.is_empty() {
         o.push("- Choices the agents made:".into());
         o.extend(f.decisions.iter().map(|d| format!("  - {d}")));

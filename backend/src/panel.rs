@@ -11,11 +11,16 @@ use crate::state::{Feature, State};
 use crate::usage::{Row, Tokens};
 use crate::util::{count, field, first, head, list, merged, now, round, strings, whole};
 
-const ROLE: [(&str, &str, &str); 4] = [
+const ROLE: [(&str, &str, &str); 6] = [
     (
         "triage",
         "Queue planner",
         "Puts the features in a sensible build order",
+    ),
+    (
+        "ideas",
+        "Idea finder",
+        "Looks for the next things worth building, in auto mode",
     ),
     (
         "brainstorm",
@@ -31,6 +36,11 @@ const ROLE: [(&str, &str, &str); 4] = [
         "tester",
         "Tester",
         "Writes test_cases.md and tries the task on a local build",
+    ),
+    (
+        "reviewer",
+        "Reviewer",
+        "Reads all changes before they are merged",
     ),
 ];
 /// Steps without AI.
@@ -144,10 +154,7 @@ fn lanes_of(p: &Project, f: &Feature, r: usize) -> Vec<Lane> {
 
 fn describe(p: &Project, work: Option<&str>, name: &str, lanes: &[Lane]) -> (String, String) {
     let kind = name.split('-').next().unwrap_or(name);
-    if let Some(r) = ROLE
-        .iter()
-        .find(|r| r.0 == name || r.0 == "tester" && kind.starts_with("tester"))
-    {
+    if let Some(r) = ROLE.iter().find(|r| r.0 == name || r.0 == kind) {
         return (r.1.into(), r.2.into());
     }
     let side = p.of_agent(name).map_or("Project", |r| &r.name);
@@ -192,6 +199,8 @@ fn owner(key: &str, fixers: &IndexMap<&str, String>, tester: &str) -> Option<Str
         "spec" => Some("brainstorm".into()),
         "plan" | "decide" => Some("planner".into()),
         "triage" => Some("triage".into()),
+        "ideas" => Some("ideas".into()),
+        "review" => key.split_once('-').map(|x| format!("reviewer-{}", x.1)),
         _ => None,
     }
 }
@@ -235,7 +244,7 @@ pub fn agents(f: &Feature, s: &State, logs: &Logs) -> Vec<Value> {
         "build" | "checks" => fixers.values().any(|x| x == n),
         _ => false,
     };
-    let over = f.is(&["built", "approved", "merged", "already_done", "deleted"]);
+    let over = f.landing() || f.is(&["built", "approved", "merged", "already_done", "deleted"]);
     let mail = |n: &str| f.mail.get(n).map_or(0, Vec::len);
     let mut out = vec![];
     for (n, a) in &f.agents {
@@ -253,7 +262,7 @@ pub fn agents(f: &Feature, s: &State, logs: &Logs) -> Vec<Value> {
             )
         } else if a.status == "working" {
             ("working", String::new())
-        } else if over {
+        } else if over && !(f.landing() && pending.contains(n)) {
             ("finished", String::new())
         } else if pending.contains(n) {
             (
@@ -317,7 +326,7 @@ pub fn open(state: &str) -> bool {
 
 /// Where a task stands in ORDER.
 pub fn place(f: &Feature) -> &str {
-    if f.is(&["built", "approved", "merged"]) {
+    if f.landing() || f.is(&["built", "approved", "merged"]) {
         return "review";
     }
     if let Some(g) = f.waiting() {
@@ -440,6 +449,11 @@ pub fn needs(s: &State) -> Vec<Value> {
                    more: Value| {
         out.push(merged(json!({"kind": kind, "now": now, "feature": f.map(|f| &f.id), "title": f.map_or("", |f| &f.title), "text": text, "since": since}), more));
     };
+    if let Some(u) = &s.unsaved {
+        let file = u.file.display().to_string();
+        let more = json!({"file": file, "fix": u.fix});
+        add("unsaved", true, None, &u.reason, None, more); // before all others
+    }
     if let Some(p) = s
         .paused
         .as_deref()
@@ -480,6 +494,34 @@ pub fn needs(s: &State) -> Vec<Value> {
             );
         } else if f.status == "failed" {
             add("failed", true, Some(f), &f.note, f.since, json!({}));
+        } else if let Some((land, stop)) = f
+            .land
+            .as_ref()
+            .and_then(|l| Some((l, l.stop.as_ref()?)))
+            .filter(|_| f.status != "deleted")
+        {
+            // it stands for the review, save, push and merge entries
+            let must = land
+                .review
+                .as_ref()
+                .filter(|_| stop.step == "review")
+                .map(|x| x.must.clone())
+                .unwrap_or_default();
+            let links = f
+                .git
+                .sum
+                .as_ref()
+                .filter(|_| ["push", "merge"].contains(&stop.step.as_str()))
+                .map(|x| x.links.clone())
+                .unwrap_or_default();
+            add(
+                "land",
+                true,
+                Some(f),
+                &stop.text,
+                Some(stop.at),
+                json!({"step": stop.step, "must": must, "links": links}),
+            );
         } else if let Some(e) = f.git.error.values().next().filter(|_| approved) {
             add("push", true, Some(f), e, f.git.at, json!({}));
         } else if let Some(n) = sum.filter(|n| !f.git.busy && (n.left > 0 || n.local > 0)) {
@@ -497,13 +539,25 @@ pub fn needs(s: &State) -> Vec<Value> {
                 json!({}),
             );
         } else if sum.is_some_and(|n| n.pushed > 0) {
+            let into = f.landed();
+            let what = if into.is_empty() {
+                format!(
+                    "Pushed. Merge it on {}, then mark it as merged here.",
+                    s.project.server_name()
+                )
+            } else {
+                format!(
+                    "Looks merged into {}. Mark it as merged here, so that tasks waiting for it can start.",
+                    into.join(" and ")
+                )
+            };
             add(
                 "merge",
                 false,
                 Some(f),
-                "Pushed. Merge it on GitLab, then mark it as merged here.",
+                &what,
                 f.git.at.or(f.since),
-                json!({}),
+                json!({"landed": !into.is_empty()}),
             );
         } else if f.status == "built" {
             add(
@@ -587,7 +641,7 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
                 "checks" => (&["fix"], &["checks", "fix"]),
                 "test" => (&["test", "retest"], &["test"]),
                 "setup" => (&[], &["setup"]),
-                _ => (&[], &["review"]),
+                _ => (&["review", "settle"], &["review", "land"]),
             };
             let mine: Vec<&&Row> = runs.iter().filter(|x| kinds.contains(&x.step.as_str())).collect();
             let time: f64 = f.trail.iter().filter(|t| own.contains(&t.step.as_str())).map(|t| t.end.unwrap_or_else(now) - t.at - t.held.unwrap_or(0.0)).sum();
@@ -607,6 +661,36 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
                 "fails": mine.iter().map(|x| x.fails).sum::<i64>(), "agents": mine.iter().map(|x| &x.agent).collect::<BTreeSet<_>>()})
         })
         .collect();
+    let gate = f
+        .waiting()
+        .map(|g| merged(json!(g), json!({"sum": summary(&s.project, f, &g.step)})));
+    let askable: Vec<Value> = f
+        .agents
+        .iter()
+        .filter(|(_, a)| a.session.is_some())
+        .map(|(n, _)| json!({"name": n, "title": title(&s.project, n), "memory": memory(runs, n)}))
+        .collect();
+    let mut land = json!(f.land);
+    if let Some(x) = land.as_object_mut() {
+        x.remove("print");
+        x.remove("program");
+    }
+    json!({"id": f.id, "land": land, "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": documents(f), "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
+        "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "memo": f.memo, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
+        "events": f.events, "tips": []})
+}
+
+/// How many tokens an agent carries with it. Asking it a question means reading them all again.
+fn memory(runs: &[&Row], agent: &str) -> i64 {
+    runs.iter()
+        .rev()
+        .filter(|x| x.agent == agent)
+        .find_map(|x| x.memory.filter(|m| *m > 0))
+        .unwrap_or(0)
+}
+
+/// The task's documents that are worth opening, as `file` and `name`, in the order the page lists them.
+pub fn documents(f: &Feature) -> Vec<Value> {
     let work = f.work();
     let mut docs: Vec<Value> = DOCS
         .iter()
@@ -630,27 +714,7 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
             .iter()
             .map(|n| json!({"file": format!("lanes/{n}.md"), "name": format!("What {n} did")})),
     );
-    let gate = f
-        .waiting()
-        .map(|g| merged(json!(g), json!({"sum": summary(&s.project, f, &g.step)})));
-    let askable: Vec<Value> = f
-        .agents
-        .iter()
-        .filter(|(_, a)| a.session.is_some())
-        .map(|(n, _)| json!({"name": n, "title": title(&s.project, n), "memory": memory(runs, n)}))
-        .collect();
-    json!({"id": f.id, "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": docs, "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
-        "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "memo": f.memo, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
-        "events": s.events.iter().filter(|e| e.get(18..).is_some_and(|x| x.starts_with(&f.id))).collect::<Vec<_>>(), "tips": []})
-}
-
-/// How many tokens an agent carries with it. Asking it a question means reading them all again.
-fn memory(runs: &[&Row], agent: &str) -> i64 {
-    runs.iter()
-        .rev()
-        .filter(|x| x.agent == agent)
-        .find_map(|x| x.memory.filter(|m| *m > 0))
-        .unwrap_or(0)
+    docs
 }
 
 /// One of the task's documents. Never a file from anywhere else.
@@ -708,6 +772,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_save_comes_before_the_programs_own_pause() {
+        let mut s = State::empty();
+        s.paused = Some("Claude is signed out.".into());
+        let e = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        s.unsaved = Some(crate::state::Unsaved::new("/x/state.json".into(), &e));
+        let cards = needs(&s);
+        assert_eq!(
+            cards
+                .iter()
+                .map(|x| [&x["kind"], &x["file"], &x["fix"]])
+                .collect::<Vec<_>>(),
+            [
+                [
+                    &json!("unsaved"),
+                    &json!("/x/state.json"),
+                    &json!("Free some space on this disk.")
+                ],
+                [&json!("program"), &Value::Null, &Value::Null]
+            ]
+        );
+    }
+
+    #[test]
     fn documents_stay_inside_the_task() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("w")).unwrap();
@@ -719,6 +806,39 @@ mod tests {
         assert_eq!(
             ["a.md", "../secret.md", "b.txt", "none.md"].map(|n| document(&f, n)),
             ["A", "Not found.", "Not found.", "Not found."].map(String::from)
+        );
+    }
+
+    #[test]
+    fn documents_are_listed_in_order() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("lanes")).unwrap();
+        let long = "x".repeat(61);
+        for (p, t) in [
+            ("plan.md", long.as_str()),
+            ("brief.md", &long),
+            ("decisions.md", "#"),
+            ("lanes/B-1.md", "B"),
+            ("lanes/A-1.md", "A"),
+            ("lanes/x.txt", "x"),
+        ] {
+            std::fs::write(d.path().join(p), t).unwrap();
+        }
+        let mut f = Feature::new("A", "t", "", "", &[]);
+        f.work = Some(d.path().to_string_lossy().into());
+        assert_eq!(
+            documents(&f),
+            [
+                json!({"file": "brief.md", "name": "Brief"}),
+                json!({"file": "plan.md", "name": "Plan"}),
+                json!({"file": "lanes/A-1.md", "name": "What A-1 did"}),
+                json!({"file": "lanes/B-1.md", "name": "What B-1 did"}),
+            ]
+        );
+        f.work = None;
+        assert!(
+            documents(&f).is_empty(),
+            "a task without a work folder has documents"
         );
     }
 }
