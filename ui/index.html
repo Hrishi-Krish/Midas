@@ -752,7 +752,7 @@ const sayMemo=id=>{if($('memo')?.dataset.task===id)$('memosay').textContent=MEMO
 // One save at a time, so that an older one cannot overtake. When the page is left there is no time to wait.
 async function keepMemo(id,leaving){const m=memoOf(id);clearTimeout(m.timer);m.timer=0;if(m.text===null||m.busy&&!leaving)return
  const text=m.text,n=++m.n,body=JSON.stringify({action:'memo',feature:id,text});let why;m.busy=true
- try{const r=await fetch('/api',{method:'POST',keepalive:!!leaving&&new Blob([body]).size<6e4,headers:{'X-Token':token},body}),d=await r.json();why=r.status===403?'This window has an old key. Copy your text, then close the window and open Midas again.':d.error||(r.ok?'':'Midas did not accept it.')}catch{why='Not connected.'}
+ try{const r=await fetch('/api',{method:'POST',keepalive:!!leaving&&new Blob([body]).size<6e4,headers:{'X-Token':token},body}),d=await r.json();why=r.status===403?'This window has an old key. Copy your text before you close or reload it.':d.error||(r.ok?'':'Midas did not accept it.')}catch{why='Not connected. Copy your text before you close or reload this window.'}
  if(n!==m.n)return
  m.busy=false;if(!why){m.kept=text;m.late=true;if(T?.id===id){T.memo=text;m.at=T}if(m.text===text)m.text=null}
  m.say=why?'Not saved. '+why:m.text===null?'Saved':'';sayMemo(id)
@@ -1097,8 +1097,8 @@ let busy=false,again=false,mrs={}
 const APP=R.dataset.shell,RELOAD=`Choose Reload in the View menu (${APP==='mac'?'⌘R':'Ctrl+R'}).`
 const WHY={gone:['Midas does not answer.','What you see is from before. '+(APP?RELOAD:"If you closed Midas, or this stays, open it again from your apps or run `midas` in your project's folder.")],
  old:['This window is out of date.','Midas was started again since. '+(APP?RELOAD:"Close this window and open Midas from your apps, or run `midas` in your project's folder.")]}
-// Boxes that scroll stay usable, so only what is in them and beside them is switched off. The crew's tray can still be closed.
-const SCROLLS='.board,.cards,.scroll,.docu,.mapbox,pre,#trayx',freeze=e=>{if(e.matches(SCROLLS)||e.querySelector(SCROLLS)){e.inert=false;[...e.children].forEach(freeze)}else e.inert=true}
+// Boxes that scroll stay usable, so only what is in them and beside them is switched off. The crew's tray can still be closed. Notes that could not be saved can still be copied.
+const SCROLLS='.board,.cards,.scroll,.docu,.mapbox,pre,#trayx,#memo,#memosay',freeze=e=>{if(e.matches(SCROLLS)||e.querySelector(SCROLLS)){e.inert=false;[...e.children].forEach(freeze)}else e.inert=true}
 // Also after something is drawn while there is no answer. Never #tabs: its `inert` means that a new version is ready.
 function quieten(){if(!down)return;[...$('main').children,...$('tray').children,...document.querySelectorAll('#nowb,#new,#palb,#isl .rb')].forEach(freeze);const a=document.activeElement;if(a?.closest('[inert]')){kept=a;a.blur()}}
 const lift=()=>{const e=$('offline');if(down){e.hidePopover();e.showPopover()}}
@@ -1108,7 +1108,8 @@ function offline(why){const e=$('offline')
   if(kept?.isConnected&&[document.body,$('main')].includes(document.activeElement))kept.focus({preventScroll:true});kept=null;toast('Connected again.');return}
  if(!misses||Date.now()-missAt>1000){misses++;missAt=Date.now()}if(misses<2)return
  const first=!down,same=why===down;down=why;quieten();if(same)return
- const[head,text]=WHY[why];e.replaceChildren(el('strong',{},head),' ',...text.split('`').map((t,i)=>i%2?el('code',{},t):t))
+ const[head,about]=WHY[why],text=about+(MEMO[$('memo')?.dataset.task]?.text!=null?' Copy your unsaved notes first.':'')
+ e.replaceChildren(el('strong',{},head),' ',...text.split('`').map((t,i)=>i%2?el('code',{},t):t))
  document.body.classList.add('away');if(first)e.showPopover();delete seen.phase;delete seen.isl;for(const x of[$('phase'),document.querySelector('#isl em')])if(x&&x.textContent!=='Not connected')x.textContent='Not connected'
  // Said from inside an open window, because a screen reader hears nothing outside it.
  const say=el('div',{class:'sr',role:'alert'});([$('dlg'),$('pal')].find(d=>d.open)||document.body).append(say);setTimeout(()=>say.textContent=`${head} ${text.replaceAll('`','')}`,100);setTimeout(()=>say.remove(),8000)}
