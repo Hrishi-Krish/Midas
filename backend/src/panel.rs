@@ -695,7 +695,7 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
     }
     json!({"id": f.id, "land": land, "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": docs, "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
         "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
-        "events": s.events.iter().filter(|e| e.get(18..).is_some_and(|x| x.starts_with(&f.id))).collect::<Vec<_>>(), "tips": []})
+        "events": f.events, "tips": []})
 }
 
 /// How many tokens an agent carries with it. Asking it a question means reading them all again.

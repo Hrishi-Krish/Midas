@@ -679,7 +679,7 @@ function task(s){const f=s.features.find(x=>x.id===taskId),t=T;if(!f||!t||t.id!=
  draw('t-git',[t.git,st,f.branch,landing(f)],()=>t.git?gitCard(f,t.git):[])
  talk(f,t,st,live)
  crew('t-agents',t.agents,'No agent has worked on this yet.')
- draw('t-more',[t.decisions,t.asked,t.events.length],()=>[t.decisions.length>0&&el('details',{class:'card',id:'tdec'},el('summary',{},`${many(t.decisions.length,'choice')} the agents made`),el('ul',{},t.decisions.map(d=>el('li',{},named(d))))),t.asked.length>0&&el('details',{class:'card',id:'task-q'},el('summary',{},`${many(t.asked.length,'question')} asked`),t.asked.map(q=>el('p',{},el('strong',{},q.question),' ',q.answer?`${q.state==='auto'?'No reply, so it went with':'You said'}: ${q.answer}`:'No answer yet.'))),
+ draw('t-more',[t.decisions,t.asked,t.events],()=>[t.decisions.length>0&&el('details',{class:'card',id:'tdec'},el('summary',{},`${many(t.decisions.length,'choice')} the agents made`),el('ul',{},t.decisions.map(d=>el('li',{},named(d))))),t.asked.length>0&&el('details',{class:'card',id:'task-q'},el('summary',{},`${many(t.asked.length,'question')} asked`),t.asked.map(q=>el('p',{},el('strong',{},q.question),' ',q.answer?`${q.state==='auto'?'No reply, so it went with':'You said'}: ${q.answer}`:'No answer yet.'))),
   t.events.length>0&&el('details',{class:'card',id:'thist'},el('summary',{},'History'),t.events.slice().reverse().map(e=>el('p',{class:'mut'},e.slice(5,16)+' '+cap(named(e.slice(18).replace(/^\S+?:? /,''))))))])}
 
 // Two things in one box: ask why or how something was done, or send work back.

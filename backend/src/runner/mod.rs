@@ -31,7 +31,7 @@ use crate::envs::{Files, Services};
 use crate::panel;
 use crate::process::{EnvError, Proc, hold};
 use crate::re;
-use crate::state::{Feature, Question, State, Stop, Trail, stage_step};
+use crate::state::{Feature, Question, State, Stop, Trail, event_task, keep_newest, stage_step};
 use crate::usage::{Found, Task, Usage};
 use crate::util::{self, clock, now, truthy};
 use crate::workspace::Workspace;
@@ -808,9 +808,12 @@ impl Core {
     pub fn event(&mut self, text: &str) {
         let line = format!("{}  {text}", clock());
         println!("{line}");
+        if let Some(f) = self.s.features.get_mut(event_task(text)) {
+            f.events.push(line.clone());
+            keep_newest(&mut f.events);
+        }
         self.s.events.push(line);
-        let extra = self.s.events.len().saturating_sub(200);
-        self.s.events.drain(..extra);
+        keep_newest(&mut self.s.events);
         self.save();
     }
 
