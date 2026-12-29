@@ -440,6 +440,11 @@ pub fn needs(s: &State) -> Vec<Value> {
                    more: Value| {
         out.push(merged(json!({"kind": kind, "now": now, "feature": f.map(|f| &f.id), "title": f.map_or("", |f| &f.title), "text": text, "since": since}), more));
     };
+    if let Some(u) = &s.unsaved {
+        let file = u.file.display().to_string();
+        let more = json!({"file": file, "fix": u.fix});
+        add("unsaved", true, None, &u.reason, None, more); // before all others
+    }
     if let Some(p) = s
         .paused
         .as_deref()
@@ -704,6 +709,29 @@ mod tests {
                 "backend fixer".into(),
                 "frontend builder 1-r1".into()
             )
+        );
+    }
+
+    #[test]
+    fn a_failed_save_comes_before_the_programs_own_pause() {
+        let mut s = State::empty();
+        s.paused = Some("Claude is signed out.".into());
+        let e = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        s.unsaved = Some(crate::state::Unsaved::new("/x/state.json".into(), &e));
+        let cards = needs(&s);
+        assert_eq!(
+            cards
+                .iter()
+                .map(|x| [&x["kind"], &x["file"], &x["fix"]])
+                .collect::<Vec<_>>(),
+            [
+                [
+                    &json!("unsaved"),
+                    &json!("/x/state.json"),
+                    &json!("Free some space on this disk.")
+                ],
+                [&json!("program"), &Value::Null, &Value::Null]
+            ]
         );
     }
 

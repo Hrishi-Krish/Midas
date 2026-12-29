@@ -123,6 +123,12 @@ impl Runner {
             ("undo", Some(f)) => return Ok(c.undo(f, &field(d, "repo"), &field(d, "sha"))),
             ("push", Some(f)) => return Ok(self.push(c, f, &d["shas"])),
             ("draft", Some(f)) => return Ok(self.draft(c, f, &d["repos"])),
+            ("retry", _) => {
+                c.save();
+                if let Some(u) = &c.s.unsaved {
+                    return Ok(Some(format!("It still cannot be saved. {}", u.reason)));
+                }
+            }
             ("alerts", _) => c.s.alerts = truthy(d.get("on")),
             ("auto", _) => c.s.auto = truthy(d.get("on")),
             ("revise", Some(f)) if !text.is_empty() => {

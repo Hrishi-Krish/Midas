@@ -1,6 +1,7 @@
 //! What Midas remembers between runs: state.json. Fields this version does not know are kept.
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -36,12 +37,53 @@ pub struct State {
     /// The project these tasks belong to. Not kept here; its own file says what it is.
     #[serde(skip)]
     pub project: Arc<Project>,
+    /// There while this file cannot be written.
+    #[serde(skip)]
+    pub unsaved: Option<Unsaved>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
 
 fn yes() -> bool {
     true
+}
+
+/// Why the last save failed. Only in memory: it is about this run, not about the tasks.
+#[derive(Clone, Debug)]
+pub struct Unsaved {
+    pub file: PathBuf,
+    /// A full sentence, or the system's own words.
+    pub reason: String,
+    /// What the user can do about it.
+    pub fix: &'static str,
+    /// When saving was last tried.
+    pub tried: Instant,
+}
+
+impl Unsaved {
+    pub fn new(file: PathBuf, e: &std::io::Error) -> Unsaved {
+        use std::io::ErrorKind as Kind;
+        let (reason, fix) = match e.kind() {
+            Kind::StorageFull | Kind::QuotaExceeded => {
+                ("The disk is full.".into(), "Free some space on this disk.")
+            }
+            Kind::PermissionDenied | Kind::ReadOnlyFilesystem => (
+                "The folder is read-only, or your user may not write in it.".into(),
+                "Make the folder writable for your user.",
+            ),
+            Kind::NotFound => (
+                "The folder is gone.".into(),
+                "Put the folder back, or connect its disk again.",
+            ),
+            _ => (e.to_string(), "Check the folder and its disk."),
+        };
+        Unsaved {
+            file,
+            reason,
+            fix,
+            tried: Instant::now(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -418,6 +460,7 @@ impl State {
             active: None,
             triage: None,
             project: Arc::default(),
+            unsaved: None,
             other: Map::new(),
         }
     }
@@ -584,6 +627,49 @@ mod tests {
             slugify("ADD-002", "A (big) list, of many small new words"),
             "add-002-a-list-of-many-small"
         );
+    }
+
+    #[test]
+    fn a_failed_save_is_told_in_plain_words() {
+        use std::io::{Error, ErrorKind as Kind};
+        let told = |e: Error| {
+            let u = Unsaved::new("state.json".into(), &e);
+            (u.reason, u.fix)
+        };
+        for (kinds, reason, fix) in [
+            (
+                &[Kind::StorageFull, Kind::QuotaExceeded][..],
+                "The disk is full.",
+                "Free some space on this disk.",
+            ),
+            (
+                &[Kind::PermissionDenied, Kind::ReadOnlyFilesystem][..],
+                "The folder is read-only, or your user may not write in it.",
+                "Make the folder writable for your user.",
+            ),
+            (
+                &[Kind::NotFound][..],
+                "The folder is gone.",
+                "Put the folder back, or connect its disk again.",
+            ),
+        ] {
+            for &kind in kinds {
+                assert_eq!(told(kind.into()), (reason.into(), fix), "{kind:?}");
+            }
+        }
+        assert_eq!(
+            told(Error::other("odd")),
+            ("odd".into(), "Check the folder and its disk.")
+        );
+    }
+
+    #[test]
+    fn a_failed_save_is_not_written_to_the_file() {
+        let mut s = State::empty();
+        let e = std::io::Error::other("odd");
+        s.unsaved = Some(Unsaved::new("state.json".into(), &e));
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v.get("unsaved"), None, "{v}");
     }
 
     #[test]

@@ -6,8 +6,10 @@
 )]
 mod common;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::time::Duration;
 
@@ -28,6 +30,7 @@ struct World {
     ws: Arc<Scripted>,
     r: Arc<Runner>,
     t: Option<JoinHandle<()>>,
+    watcher: Option<JoinHandle<()>>,
     _dir: tempfile::TempDir,
 }
 
@@ -53,6 +56,7 @@ impl World {
             ws,
             r,
             t: None,
+            watcher: None,
             _dir: dir,
         }
     }
@@ -71,9 +75,14 @@ impl World {
     }
     fn end(&mut self) {
         self.r.shutdown();
-        if let Some(t) = self.t.take() {
+        for t in [self.t.take(), self.watcher.take()].into_iter().flatten() {
             t.join().unwrap();
         }
+    }
+    /// The thread that tries a failed save again.
+    fn watch(&mut self) {
+        let r = self.r.clone();
+        self.watcher = Some(spawn(move || r.watch()));
     }
     fn run(&mut self) {
         let r = self.r.clone();
@@ -1128,6 +1137,191 @@ fn old_state_is_upgraded_without_asking_again() {
     );
     assert_eq!(w.r.lock().f("MV2-001").stops, ["brainstorm"]);
     assert!(w.r.view().is_object() && w.r.task(F).is_object() && w.r.usage_view().is_object());
+}
+
+/// The data folder cannot be written while this lives. It owns its path, so it can be dropped before `World`.
+struct Locked(PathBuf);
+
+impl Locked {
+    fn new(w: &World) -> Locked {
+        let dir = Locked(w.ctx.data.clone());
+        dir.mode(0o500);
+        assert!(
+            fs::write(dir.0.join("probe"), "").is_err(),
+            "these tests need a normal user, not root"
+        );
+        dir
+    }
+    fn mode(&self, mode: u32) {
+        fs::set_permissions(&self.0, fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.mode(0o755);
+    }
+}
+
+const SAVED_AGAIN: &str = "Program saved the task list again";
+
+fn card(w: &World) -> Value {
+    w.r.view()["needs"][0].clone()
+}
+fn unsaved(w: &World) -> bool {
+    w.needs().iter().any(|x| x.0 == "unsaved")
+}
+/// Alerts come from a thread of their own.
+#[track_caller]
+fn alerted_once(w: &World) {
+    ms(200);
+    let a = w.ws.alerts();
+    assert!(
+        a.len() == 1 && a[0].contains("The task list cannot be saved."),
+        "{a:?}"
+    );
+}
+/// Saving works again: the card goes away without a click.
+#[track_caller]
+fn clears_by_itself(w: &World) {
+    until(&w.r, "the card to go", 20, || !unsaved(w));
+}
+
+#[test]
+fn building_waits_while_the_task_list_cannot_be_saved() {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("hang-planner");
+    w.watch();
+    w.go("the planner", |w| w.heard_from(F, "planner"));
+    let locked = Locked::new(&w);
+    // this fails to save, and lets the planner finish
+    w.ok("message", json!({"agent": "planner", "text": "hello"}));
+    assert_eq!(w.needs()[0], ("unsaved".to_string(), true));
+    let c = card(&w);
+    assert_eq!(
+        (&c["file"], &c["text"], &c["fix"]),
+        (
+            &json!(w.ctx.state()),
+            &json!("The folder is read-only, or your user may not write in it."),
+            &json!("Make the folder writable for your user.")
+        )
+    );
+    w.go("the plan", |w| w.f().steps.contains_key("plan-0"));
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    says(
+        act(&w.r, json!({"action": "retry"})),
+        "It still cannot be saved. The folder is read-only",
+    );
+    ms(500);
+    assert_eq!((w.count("BE-1"), w.count("FE-1")), (0, 0));
+    assert!(unsaved(&w));
+    alerted_once(&w);
+    drop(locked);
+    clears_by_itself(&w);
+    assert!(w.r.lock().s.events.iter().any(|x| x.contains(SAVED_AGAIN)));
+    assert!(w.peek().steps.contains_key("plan-0"));
+    w.to(F, "built");
+}
+
+#[test]
+fn checks_wait_while_the_task_list_cannot_be_saved() {
+    let mut w = World::new();
+    w.only(1);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let n = ran.clone();
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+    }));
+    w.flag("hang-FE-1");
+    w.watch();
+    w.go("the builder", |w| w.heard_from(F, "FE-1"));
+    let before = ran.load(Ordering::SeqCst); // the untouched code was checked already
+    let locked = Locked::new(&w);
+    w.ok("message", json!({"agent": "FE-1", "text": "hello"}));
+    w.go("the checks", |w| w.phase("running lint"));
+    ms(300);
+    assert_eq!(ran.load(Ordering::SeqCst), before);
+    drop(locked);
+    w.to(F, "built");
+    assert!(ran.load(Ordering::SeqCst) > before);
+}
+
+#[test]
+fn a_task_is_not_set_up_while_the_task_list_cannot_be_saved() {
+    let mut w = World::new();
+    w.watch();
+    w.quiet();
+    let locked = Locked::new(&w);
+    w.edit(|f| f.queued = true); // saves nothing, so setting up is the first to find out
+    w.go("the setting up", |w| unsaved(w) && w.phase("setting up"));
+    ms(300);
+    let f = w.f();
+    assert!(f.work.is_none() && f.env.is_none());
+    drop(locked);
+    w.to(F, "built");
+}
+
+#[test]
+fn start_now_waits_until_the_task_list_can_be_saved() {
+    let mut w = World::new();
+    w.watch();
+    w.quiet();
+    let locked = Locked::new(&w);
+    w.ok("start", json!({}));
+    assert!(unsaved(&w));
+    ms(500);
+    assert_eq!(w.st(F), "ready");
+    assert!(w.names().is_empty());
+    drop(locked);
+    w.to(F, "built");
+}
+
+#[test]
+fn a_pause_stays_when_saving_works_again() {
+    for off in [false, true] {
+        let mut w = World::new();
+        if off {
+            w.again(true);
+        } else {
+            act(&w.r, json!({"action": "pause"}));
+        }
+        let paused = w.r.lock().s.paused.clone();
+        assert!(paused.is_some());
+        w.watch();
+        let locked = Locked::new(&w);
+        act(&w.r, json!({"action": "alerts", "on": true}));
+        assert!(unsaved(&w), "off: {off}");
+        drop(locked);
+        clears_by_itself(&w);
+        assert_eq!(w.r.lock().s.paused, paused, "off: {off}");
+    }
+}
+
+#[test]
+fn try_again_now_saves_at_once() {
+    let w = World::new();
+    let locked = Locked::new(&w);
+    act(&w.r, json!({"action": "alerts", "on": true}));
+    assert!(unsaved(&w));
+    drop(locked);
+    assert_eq!(act(&w.r, json!({"action": "retry"})), None);
+    assert!(!unsaved(&w));
+}
+
+#[test]
+fn a_new_reason_gives_no_second_alert() {
+    let w = World::new();
+    let locked = Locked::new(&w);
+    act(&w.r, json!({"action": "alerts", "on": true}));
+    drop(locked);
+    let away = w.d.join("data-away");
+    fs::rename(&w.ctx.data, &away).unwrap();
+    says(act(&w.r, json!({"action": "retry"})), "The folder is gone.");
+    assert_eq!(card(&w)["text"], "The folder is gone.");
+    alerted_once(&w);
+    fs::rename(&away, &w.ctx.data).unwrap();
+    assert_eq!(act(&w.r, json!({"action": "retry"})), None);
 }
 
 #[test]

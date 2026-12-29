@@ -24,7 +24,7 @@ use crate::envs::{Files, Services};
 use crate::panel;
 use crate::process::{EnvError, Proc, hold};
 use crate::re;
-use crate::state::{Feature, Question, State, Trail, stage_step};
+use crate::state::{Feature, Question, State, Trail, Unsaved, stage_step};
 use crate::usage::{Found, Task, Usage};
 use crate::util::{self, clock, now, truthy};
 use crate::workspace::Workspace;
@@ -35,6 +35,8 @@ pub const MARKS: [&str; 5] = ["brainstorm", "plan", "build", "checks", "test"];
 /// After these the program can wait for the user's OK.
 const STOPS: [&str; 4] = ["brainstorm", "plan", "build", "checks"];
 const NO_LANES: &str = "the plan has no lanes to build";
+/// How long after a failed save it is tried again: quick enough to seem automatic, rare enough to cost nothing.
+const RETRY: Duration = Duration::from_secs(10);
 
 /// Why a task did not go on.
 #[derive(Debug)]
@@ -205,13 +207,25 @@ impl Runner {
         )
     }
 
-    /// Every agent turn passes here: stop, skip, pause and usage limits.
+    /// Every agent turn passes here: stop, skip, pause, usage limits and a task list that cannot be saved.
     fn gate(&self, fid: Option<&str>) -> Go<()> {
+        self.wait_until(fid, |c| {
+            c.s.unsaved.is_none() && c.s.paused.is_none() && now() >= c.s.limit.until()
+        })
+    }
+
+    /// The program's own steps pass here. They use no AI, so a pause or a usage limit does not hold them.
+    fn savable(&self, fid: &str) -> Go<()> {
+        self.wait_until(Some(fid), |c| c.s.unsaved.is_none())
+    }
+
+    /// Wait until the way is open, or the task is stopped. Time spent waiting is not the step's own.
+    fn wait_until(&self, fid: Option<&str>, open: impl Fn(&Core) -> bool) -> Go<()> {
         let mut since = None;
         let mut c = self.lock();
         loop {
             c.halted_now(fid)?;
-            if c.s.paused.is_none() && now() >= c.s.limit.until() {
+            if open(&c) {
                 if let (Some(since), Some(e)) = (since, fid.and_then(|x| c.fm(x).trail.last_mut()))
                 {
                     let start = f64::max(since, e.at).max(e.held_to.unwrap_or(0.0));
@@ -506,6 +520,7 @@ impl Runner {
     pub fn watch(&self) {
         let mut looked = 0.0;
         while !self.lock().stopping {
+            self.lock().save_again();
             if now() > looked + 60.0 {
                 looked = now(); // the user may also commit in an editor or a terminal
                 let ids: Vec<String> = self
@@ -678,24 +693,62 @@ impl Core {
             f.seen.clone_from(&f.status); // when each feature last changed status, for the board's order
             f.since = Some(now());
         }
-        let (file, tmp) = (self.ctx.state(), self.ctx.data.join("state.tmp"));
-        let written = serde_json::to_vec_pretty(&self.s)
-            .map_err(std::io::Error::from)
-            .and_then(|raw| std::fs::write(&tmp, raw))
-            .and_then(|()| std::fs::rename(&tmp, &file));
-        if let Err(e) = written {
-            error!(file = %file.display(), error = %e, "the task list was not saved");
+        match self.write() {
+            Err(e) => self.not_saved(&e),
+            Ok(()) if self.s.unsaved.take().is_some() => {
+                // "Program" first, so that Events labels the line as the program's
+                self.note("Program saved the task list again");
+                if let Err(e) = self.write() {
+                    self.not_saved(&e); // so that the line is in the file too
+                }
+            }
+            Ok(()) => {}
         }
         self.wake.notify_all();
     }
 
+    fn write(&self) -> std::io::Result<()> {
+        let tmp = self.ctx.data.join("state.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.s)?)?;
+        std::fs::rename(&tmp, self.ctx.state())
+    }
+
+    /// Keep why, for the card and the gate. The user is told once, not at every try.
+    fn not_saved(&mut self, e: &std::io::Error) {
+        let new = Unsaved::new(self.ctx.state(), e);
+        let text = format!("The task list cannot be saved. {} {}", new.reason, new.fix);
+        let file = new.file.display().to_string();
+        // set before the alert, which counts the cards
+        if self.s.unsaved.replace(new).is_none() {
+            error!(%file, error = %e, "the task list was not saved");
+            self.alert(&text);
+        }
+    }
+
+    /// Try a failed save once more, when it is time: there may be no next change that would.
+    fn save_again(&mut self) {
+        if self
+            .s
+            .unsaved
+            .as_ref()
+            .is_some_and(|u| u.tried.elapsed() >= RETRY)
+        {
+            self.save();
+        }
+    }
+
     pub fn event(&mut self, text: &str) {
+        self.note(text);
+        self.save();
+    }
+
+    /// An event that is not saved yet.
+    fn note(&mut self, text: &str) {
         let line = format!("{}  {text}", clock());
         println!("{line}");
         self.s.events.push(line);
         let extra = self.s.events.len().saturating_sub(200);
         self.s.events.drain(..extra);
-        self.save();
     }
 
     /// An event that is also what the loop is doing now.
