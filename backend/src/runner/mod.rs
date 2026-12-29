@@ -16,6 +16,7 @@ mod marks;
 mod report;
 mod saving;
 mod settle;
+mod sleep;
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -31,10 +32,14 @@ use crate::envs::{Files, Services};
 use crate::panel;
 use crate::process::{EnvError, Proc, hold};
 use crate::re;
-use crate::state::{Feature, Question, State, Stop, Trail, stage_step};
+use crate::state::{
+    Feature, Question, State, Stop, Trail, Unsaved, event_task, keep_newest, stage_step,
+};
+use crate::times;
 use crate::usage::{Found, Task, Usage};
 use crate::util::{self, clock, now, truthy};
 use crate::workspace::Workspace;
+use sleep::Clocks;
 
 pub const IDLE: &str = "Building is stopped";
 /// Steps the user can mark as done.
@@ -42,6 +47,8 @@ pub const MARKS: [&str; 5] = ["brainstorm", "plan", "build", "checks", "test"];
 /// After these the program can wait for the user's OK.
 const STOPS: [&str; 4] = ["brainstorm", "plan", "build", "checks"];
 const NO_LANES: &str = "the plan has no lanes to build";
+/// How long after a failed save it is tried again: quick enough to seem automatic, rare enough to cost nothing.
+const RETRY: Duration = Duration::from_secs(10);
 
 /// Why a task did not go on.
 #[derive(Debug)]
@@ -116,6 +123,10 @@ pub struct Core {
     pub phase: String,
     built_now: usize,
     fail_streak: usize,
+    /// Shows how long the computer slept.
+    pub clocks: Clocks,
+    /// When each running agent last said something.
+    pub heard: HashMap<Key, f64>,
     /// Auto mode looks for new ideas again after this.
     rest_until: f64,
 }
@@ -179,6 +190,8 @@ impl Runner {
             phase: if idle { "stopped" } else { "starting" }.into(),
             built_now: 0,
             fail_streak: 0,
+            clocks: Clocks::read(),
+            heard: HashMap::new(),
             rest_until: 0.0,
         };
         core.s.project = ctx.project.clone();
@@ -210,7 +223,9 @@ impl Runner {
     }
 
     pub fn lock(&self) -> Held<'_> {
-        Held(hold(&self.core))
+        let mut c = Held(hold(&self.core));
+        c.slept(); // before anything is checked against a time
+        c
     }
 
     /// Look at one task.
@@ -220,39 +235,54 @@ impl Runner {
 
     /// Wait until something changes, for at most this long.
     fn nap<'a>(&self, c: Held<'a>, limit: Duration) -> Held<'a> {
-        Held(
+        let mut c = Held(
             self.wake
                 .wait_timeout(c.0, limit)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0,
-        )
+        );
+        c.slept();
+        c
     }
 
-    /// Every agent turn passes here: stop, skip, pause, usage limits and the user's daily spending limit.
+    /// Every agent turn passes here: stop, skip, pause, usage limits, the user's daily spending limit and a task list
+    /// that cannot be saved.
     fn gate(&self, fid: Option<&str>) -> Go<()> {
+        self.wait_until_open(fid, true)
+    }
+
+    /// The program's own steps pass here. They use no AI, so a pause or a usage limit does not hold them.
+    fn savable(&self, fid: &str) -> Go<()> {
+        self.wait_until_open(Some(fid), false)
+    }
+
+    /// Wait until the way is open, or the task is stopped. Time spent waiting is not the step's own.
+    /// `ai`: what comes next uses Claude, so a pause and the limits hold it too.
+    fn wait_until_open(&self, fid: Option<&str>, ai: bool) -> Go<()> {
         let (mut since, mut counted) = (None, false);
         let mut c = self.lock();
         loop {
+            // Before the stop below, so that the wait is also booked when the task ends during it.
+            if let (Some(since), Some(fid)) = (since, fid) {
+                c.hold_up(fid, since);
+            }
             c.halted_now(fid)?;
-            if c.s.paused.is_none() && now() >= c.s.limit.until() {
-                if !counted && c.s.limit.daily.is_some() {
+            let open = c.s.unsaved.is_none()
+                && (!ai || c.s.paused.is_none() && now() >= c.s.limit.until());
+            if open {
+                if ai && !counted && c.s.limit.daily.is_some() {
                     drop(c); // reading the logs must not hold up the page
                     self.watch_day();
                     counted = true;
                     c = self.lock();
                     continue;
                 }
-                if let (Some(since), Some(e)) = (since, fid.and_then(|x| c.fm(x).trail.last_mut()))
-                {
-                    let start = f64::max(since, e.at).max(e.held_to.unwrap_or(0.0));
-                    e.held = Some(e.held.unwrap_or(0.0) + (now() - start).max(0.0));
-                    e.held_to = Some(now());
-                }
                 return Ok(());
             }
             counted = false; // more may have been spent while it waited
             since.get_or_insert_with(now);
-            c = self.nap(c, Duration::from_secs(5));
+            // Short, so that the step's time on the page stands still.
+            c = self.nap(c, Duration::from_secs(1));
         }
     }
 
@@ -317,7 +347,7 @@ impl Runner {
                 )
             } else if full {
                 format!(
-                    "done: reached the limit of {} feature(s) for this run (max_features_per_run). Tasks you queue still run",
+                    "done: reached the limit of {} feature(s) for this run. Change it in Settings. Tasks you queue still run",
                     cap.unwrap_or(0)
                 )
             } else if c.crowded() {
@@ -486,7 +516,12 @@ impl Runner {
         let ctx = &self.ctx;
         let cur = self.lock().active().cloned();
         let dev = json!({"services": services::status(ctx, cur.as_ref()), "branches": services::branches(ctx, cur.as_ref()), "active": cur.as_ref().map(|f| &f.id), "folder": ctx.place(cur.as_ref())});
-        let (found, cfg) = (self.found(), ctx.cfg());
+        let found = self.found();
+        // copied, so that the settings are free again before the main lock is taken (see `Ctx::cfg`)
+        let (tiers, max_features) = {
+            let cfg = ctx.cfg();
+            (cfg.tiers.clone(), cfg.max_features_per_run)
+        };
         let c = self.lock();
         let dev = util::merged(json!({"busy": c.dev.busy, "last": c.dev.last}), dev);
         let fs: Vec<Value> = c
@@ -508,7 +543,7 @@ impl Runner {
                         .as_ref()
                         .filter(|t| t.steps.is_empty() || !t.pending.is_empty())
                 });
-        let cap = cfg.max_features_per_run.filter(|n| {
+        let cap = max_features.filter(|n| {
             let mine = cur.is_some_and(|f| !f.queued && !f.landing());
             *n > 0 && c.built_now + usize::from(mine) >= *n
         });
@@ -517,16 +552,21 @@ impl Runner {
             .into_iter()
             .map(|[id, title, tier, _]| json!({"id": id, "title": title, "tier": tier}))
             .collect();
-        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": cfg.tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
+        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
             "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
-            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
+            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "eta": cur.filter(|f| f.id != "QUEUE").and_then(|f| times::eta(f, &c.s)).map(util::whole), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
     }
 
     /// What the page needs to know about the project.
     fn about(&self) -> Value {
         let p = &self.ctx.project;
-        json!({"name": p.name, "root": self.ctx.root, "repos": p.repos.iter().map(|r| json!({"key": r.key, "id": r.id, "name": r.name})).collect::<Vec<_>>(), "base": p.base(), "after_merge": !p.after_merge.is_empty(),
-            "actions": p.actions.iter().map(|a| json!({"id": a.id, "name": a.name, "ask": a.ask})).collect::<Vec<_>>(), "open": p.front().map(|s| &s.name), "accounts": !p.accounts.is_empty(), "requirements": p.requirements})
+        let mut out = json!({"name": p.name, "root": self.ctx.root, "repos": p.repos.iter().map(|r| json!({"key": r.key, "id": r.id, "name": r.name})).collect::<Vec<_>>(), "base": p.base(), "server": p.server_name(), "after_merge": !p.after_merge.is_empty(),
+            "actions": p.actions.iter().map(|a| json!({"id": a.id, "name": a.name, "ask": a.ask})).collect::<Vec<_>>(), "open": p.front().map(|s| &s.name), "accounts": !p.accounts.is_empty(), "requirements": p.requirements});
+        // only in the demo: the page labels it
+        if self.ctx.demo {
+            out["demo"] = json!(true);
+        }
+        out
     }
 
     /// Everything the task screen shows.
@@ -554,8 +594,24 @@ impl Runner {
         let repos = git.then(|| self.look(fid));
         let c = self.lock();
         let g = &c.f(fid).git;
-        out["git"] = repos.map_or(Value::Null, |r| json!({"repos": r, "why": c.busy_git(fid, false), "whyPush": c.busy_git(fid, true), "busy": g.busy, "clash": g.clash, "error": g.error.get("push").map_or("", String::as_str)}));
+        out["git"] = repos.map_or(Value::Null, |r| json!({"repos": r, "landed": c.f(fid).landed(), "why": c.busy_git(fid, false), "whyPush": c.busy_git(fid, true), "busy": g.busy, "clash": g.clash, "error": g.error.get("push").map_or("", String::as_str)}));
         out
+    }
+
+    /// Every task's documents, for the search. Deleted tasks are left out.
+    pub fn docs(&self) -> Value {
+        // the lock is let go before the disk is read, so that a slow disk does not hold up the loop
+        let tasks: Vec<Feature> = {
+            let c = self.lock();
+            c.ordered()
+                .filter(|f| !f.is(&["deleted"]))
+                .cloned()
+                .collect()
+        };
+        tasks
+            .iter()
+            .map(|f| json!({"id": f.id, "docs": panel::documents(f)}))
+            .collect()
     }
 
     pub fn usage_view(&self) -> Value {
@@ -593,6 +649,7 @@ impl Runner {
     pub fn watch(&self) {
         let mut looked = 0.0;
         while !self.lock().stopping {
+            self.lock().save_again();
             if now() > looked + 60.0 {
                 looked = now(); // the user may also commit in an editor or a terminal
                 let ids: Vec<String> = self
@@ -714,6 +771,18 @@ impl Core {
         Ok(())
     }
 
+    /// Time held up since `from` is not the step's own. Agents that wait at the same time count once, through `held_to`.
+    fn hold_up(&mut self, fid: &str, from: f64) {
+        let Some(e) = self.fm(fid).trail.last_mut().filter(|e| e.end.is_none()) else {
+            return;
+        };
+        let (start, end) = (from.max(e.at).max(e.held_to.unwrap_or(0.0)), now());
+        if end > start {
+            e.held = Some(e.held.unwrap_or(0.0) + end - start);
+            e.held_to = Some(end);
+        }
+    }
+
     /// What was going on when the program ended cannot go on: say so, and let the user try again.
     fn recover(&mut self) {
         for f in self.s.features.values_mut() {
@@ -794,24 +863,65 @@ impl Core {
             f.seen.clone_from(&f.status); // when each feature last changed status, for the board's order
             f.since = Some(now());
         }
-        let (file, tmp) = (self.ctx.state(), self.ctx.data.join("state.tmp"));
-        let written = serde_json::to_vec_pretty(&self.s)
-            .map_err(std::io::Error::from)
-            .and_then(|raw| std::fs::write(&tmp, raw))
-            .and_then(|()| std::fs::rename(&tmp, &file));
-        if let Err(e) = written {
-            error!(file = %file.display(), error = %e, "the task list was not saved");
+        match self.write() {
+            Err(e) => self.not_saved(&e),
+            Ok(()) if self.s.unsaved.take().is_some() => {
+                // "Program" first, so that Events labels the line as the program's
+                self.note("Program saved the task list again");
+                if let Err(e) = self.write() {
+                    self.not_saved(&e); // so that the line is in the file too
+                }
+            }
+            Ok(()) => {}
         }
         self.wake.notify_all();
     }
 
+    fn write(&self) -> std::io::Result<()> {
+        let tmp = self.ctx.state_tmp();
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.s)?)?;
+        std::fs::rename(&tmp, self.ctx.state())
+    }
+
+    /// Keep why, for the card and the gate. The user is told once, not at every try.
+    fn not_saved(&mut self, e: &std::io::Error) {
+        let new = Unsaved::new(self.ctx.state(), e);
+        let text = format!("The task list cannot be saved. {} {}", new.reason, new.fix);
+        let file = new.file.display().to_string();
+        // set before the alert, which counts the cards
+        if self.s.unsaved.replace(new).is_none() {
+            error!(%file, error = %e, "the task list was not saved");
+            self.alert(&text);
+        }
+    }
+
+    /// Try a failed save once more, when it is time: there may be no next change that would.
+    fn save_again(&mut self) {
+        if self
+            .s
+            .unsaved
+            .as_ref()
+            .is_some_and(|u| u.tried.elapsed() >= RETRY)
+        {
+            self.save();
+        }
+    }
+
     pub fn event(&mut self, text: &str) {
+        self.note(text);
+        self.save();
+    }
+
+    /// An event that is not saved yet.
+    fn note(&mut self, text: &str) {
         let line = format!("{}  {text}", clock());
         println!("{line}");
+        if let Some(f) = self.s.features.get_mut(event_task(text)) {
+            f.events.push(line.clone());
+            keep_newest(&mut f.events);
+        }
         self.s.events.push(line);
-        let extra = self.s.events.len().saturating_sub(200);
-        self.s.events.drain(..extra);
-        self.save();
+        keep_newest(&mut self.s.events);
     }
 
     /// An event that is also what the loop is doing now.
@@ -1109,4 +1219,33 @@ fn requirements(text: &str, tiers: &[String]) -> Vec<[String; 4]> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Real;
+
+    #[test]
+    fn only_a_demo_says_that_it_is_one() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, marked) in [("real", false), ("demo", true)] {
+            let at = d.path().join(name);
+            std::fs::create_dir_all(at.join("project/app/.git")).unwrap();
+            std::fs::write(
+                at.join("project/midas.json"),
+                r#"{"base": "trunk", "repos": [{"key": "app"}]}"#,
+            )
+            .unwrap();
+            if marked {
+                std::fs::write(at.join(crate::demo::MARK), "").unwrap();
+            }
+            let mut cfg = crate::demo::settings(&at).unwrap();
+            cfg.min_free_disk_gb = 0.0;
+            let ctx = Arc::new(Ctx::new(&at, cfg).unwrap());
+            let r = Runner::new(ctx.clone(), Real::new(ctx), true).unwrap();
+            let about = r.about();
+            assert_eq!(about.get("demo").is_some(), marked, "{about}");
+        }
+    }
 }

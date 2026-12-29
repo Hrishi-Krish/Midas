@@ -79,6 +79,8 @@ fn main() {
     let sid = after("--resume").or_else(|| after("--session-id")).unwrap();
     emit(json!({"type": "system", "subtype": "init", "session_id": sid}));
     let msg = heard();
+    // every call in full, so a test can tell what an agent was never told
+    note(sc.join("told.log"), json!({"args": args[1..], "msg": msg}));
     if after("--tools").is_some_and(|x| x.contains("Write")) {
         // writes a skill or plugin: the files in `craft`, into the folder it was started in
         note(sc.join("asks.log"), json!({"args": args[1..], "msg": msg}));

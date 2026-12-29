@@ -7,7 +7,9 @@
 mod common;
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::time::Duration;
@@ -16,8 +18,8 @@ use serde_json::{Value, json};
 
 use common::{Scripted, act, ctx, kinds, says, until};
 use midas::config::Ctx;
-use midas::runner::{IDLE, Runner};
-use midas::state::{Feature, Gate, Trail};
+use midas::runner::{Core, IDLE, Runner};
+use midas::state::{Feature, Gate, Question, Trail};
 use midas::util::now;
 use midas::workspace::Workspace;
 
@@ -29,6 +31,7 @@ struct World {
     ws: Arc<Scripted>,
     r: Arc<Runner>,
     t: Option<JoinHandle<()>>,
+    watcher: Option<JoinHandle<()>>,
     _dir: tempfile::TempDir,
 }
 
@@ -60,6 +63,7 @@ impl World {
             ws,
             r,
             t: None,
+            watcher: None,
             _dir: dir,
         }
     }
@@ -78,9 +82,14 @@ impl World {
     }
     fn end(&mut self) {
         self.r.shutdown();
-        if let Some(t) = self.t.take() {
+        for t in [self.t.take(), self.watcher.take()].into_iter().flatten() {
             t.join().unwrap();
         }
+    }
+    /// The thread that tries a failed save again.
+    fn watch(&mut self) {
+        let r = self.r.clone();
+        self.watcher = Some(spawn(move || r.watch()));
     }
     fn run(&mut self) {
         let r = self.r.clone();
@@ -201,6 +210,28 @@ impl World {
         });
         self.r.lock().s.questions[0].id.clone()
     }
+    /// As if `secs` went by with the computer awake.
+    fn later(&self, secs: f64) {
+        pass(&mut self.r.lock(), secs);
+    }
+    /// As if the computer slept for `secs`. The next look at the state notices it.
+    fn asleep(&self, secs: f64) {
+        let mut c = self.r.lock();
+        pass(&mut c, secs);
+        c.clocks.wall -= secs;
+    }
+    /// How long the first question still has, in seconds.
+    fn left(&self) -> f64 {
+        self.r.lock().s.questions[0].deadline - now()
+    }
+    /// How long the summary has waited, in seconds.
+    fn waited(&self) -> f64 {
+        now() - self.f().gate.unwrap().since
+    }
+    /// Why an agent's last turn went wrong.
+    fn error(&self, agent: &str) -> Option<String> {
+        self.f().agents[agent].error.clone()
+    }
     fn step(&self, id: &str) -> Value {
         self.r.task(F)["steps"]
             .as_array()
@@ -218,6 +249,20 @@ impl World {
     }
     fn marked(&self) -> Vec<String> {
         self.f().marked.keys().cloned().collect()
+    }
+}
+
+/// Everything a limit is measured from gets `secs` older.
+fn pass(c: &mut Core, secs: f64) {
+    for q in c.s.questions.iter_mut().filter(|q| q.state == "open") {
+        q.deadline -= secs;
+    }
+    let gates = c.s.features.values_mut().filter_map(|f| f.gate.as_mut());
+    for g in gates.filter(|g| g.answer.is_none()) {
+        g.since -= secs;
+    }
+    for at in c.heard.values_mut() {
+        *at -= secs;
     }
 }
 
@@ -256,6 +301,53 @@ fn order_models_and_dependencies() {
     w.ok("approve", json!({}));
     w.ok("merged", json!({}));
     w.to("MV2-001", "built");
+}
+
+#[test]
+fn documents_of_every_task_are_listed_for_the_search() {
+    let w = World::new();
+    let add = |id: &str, file: Option<&str>| {
+        let mut f = Feature::new(id, "T", "Must have", "", &[]);
+        if let Some(file) = file {
+            let dir = w.d.join(format!("docs-{id}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(file), "x".repeat(61)).unwrap();
+            f.work = Some(dir.to_string_lossy().into());
+        }
+        let mut c = w.r.lock();
+        c.s.order.push(id.into());
+        c.s.features.insert(id.into(), f);
+    };
+    add("MV2-001", Some("brief.md"));
+    add("MV2-002", Some("plan.md"));
+    add("MV2-003", Some("brief.md"));
+    add("MV2-010", None);
+    w.r.lock().fm("MV2-003").status = "deleted".into();
+    let all = w.r.docs();
+    let of = |id: &str| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == id)
+            .map(|x| x["docs"].clone())
+    };
+    assert_eq!(
+        of("MV2-001"),
+        Some(json!([{"file": "brief.md", "name": "Brief"}]))
+    );
+    assert_eq!(
+        of("MV2-002"),
+        Some(json!([{"file": "plan.md", "name": "Plan"}]))
+    );
+    assert_eq!(of("MV2-003"), None, "a deleted task is left out");
+    assert_eq!(of("MV2-010"), Some(json!([])), "no folder, no documents");
+    for id in ["MV2-001", "MV2-002", "MV2-010"] {
+        assert_eq!(
+            of(id),
+            Some(w.r.task(id)["docs"].clone()),
+            "the task's page lists the same"
+        );
+    }
 }
 
 #[test]
@@ -653,6 +745,102 @@ fn queued_message_survives_restart() {
     assert!(w.told("BE-1").iter().any(|x| x.contains("a:1:1")));
 }
 
+/// A task whose checks found something, held at the usage limit before the fix can be sent.
+fn held_in_the_checks() -> World {
+    let mut w = World::new();
+    w.only(1);
+    w.ws.fail("backend: ruff", "a:1:1: x");
+    let r = Arc::downgrade(&w.r);
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        if let Some(r) = r.upgrade() {
+            r.lock().s.limit.until = Some(now() + 3600.0);
+        }
+    }));
+    w.go("the hold", |w| {
+        let c = w.r.lock();
+        let f = c.s.features.get(F);
+        f.is_some_and(|f| f.trail.iter().any(|t| t.held.is_some()))
+    });
+    *w.ws.before_checks.lock().unwrap() = None;
+    w
+}
+
+fn checks_ms(w: &World) -> i64 {
+    w.step("checks")["ms"].as_i64().unwrap()
+}
+
+#[test]
+fn a_step_stands_still_at_the_usage_limit() {
+    let mut w = held_in_the_checks();
+    let before = checks_ms(&w);
+    ms(2500);
+    let after = checks_ms(&w);
+    assert!(after - before < 1500, "{before} became {after}");
+    w.r.lock().s.limit.until = Some(0.0);
+    w.to(F, "built");
+    let held: f64 = w.f().trail.iter().filter_map(|t| t.held).sum();
+    assert!(held >= 2.0, "held {held}");
+}
+
+#[test]
+fn time_held_up_stays_taken_off_when_the_task_is_stopped_during_it() {
+    let mut w = held_in_the_checks();
+    ms(2500);
+    w.ok("hold", json!({}));
+    w.done("paused");
+    let stopped = checks_ms(&w);
+    assert!(stopped < 1500, "{stopped}");
+    ms(1200);
+    assert_eq!(checks_ms(&w), stopped);
+}
+
+/// A finished task that took these times.
+fn finished(id: &str, stages: &[(&str, f64)]) -> Feature {
+    let mut f = Feature::new(id, "t", "", "", &[]);
+    f.status = "built".into();
+    let mut at = 1000.0;
+    for (step, secs) in stages {
+        f.trail.push(Trail {
+            step: (*step).into(),
+            text: (*step).into(),
+            at,
+            end: Some(at + secs),
+            held: None,
+            held_to: None,
+            bad: None,
+        });
+        at += secs;
+    }
+    f
+}
+
+#[test]
+fn the_page_gets_the_usual_times_and_what_is_left() {
+    let mut w = World::new();
+    w.flag("hang-planner");
+    w.quiet();
+    w.ok("start", json!({}));
+    w.go("the planner", |w| w.heard_from(F, "planner"));
+    let add = |f: Feature| w.r.lock().s.features.insert(f.id.clone(), f);
+    add(finished("OLD-1", &[("plan", 540.0), ("build", 100.0)]));
+    let eta = || (w.r.task(F)["eta"].clone(), w.r.view()["eta"].clone());
+    assert_eq!(
+        (w.r.task(F)["usual"].clone(), eta()),
+        (Value::Null, (Value::Null, Value::Null)),
+        "one finished task"
+    );
+    add(finished("OLD-2", &[("plan", 60.0), ("build", 100.0)]));
+    assert_eq!(
+        w.r.task(F)["usual"],
+        json!({"plan": 300_000, "build": 100_000})
+    );
+    let (task, view) = eta();
+    let (task, view) = (task.as_i64().unwrap(), view.as_i64().unwrap());
+    assert!((task - view).abs() <= 1 && task > 300, "{task} {view}");
+    w.r.lock().s.paused = Some("you pressed Pause".into());
+    assert_eq!(eta(), (Value::Null, Value::Null), "paused");
+}
+
 #[test]
 fn testing_budget_covers_change_rounds() {
     let mut w = World::new();
@@ -799,6 +987,21 @@ fn dependency_needs_a_yes() {
     assert_eq!(w.st("MV2-001"), "ready");
     assert_eq!(w.on("start", "MV2-001", json!({"force": true})), None);
     w.to("MV2-001", "built");
+}
+
+#[test]
+fn the_page_gets_every_wait() {
+    let mut w = World::new();
+    w.quiet();
+    let waits = |w: &World| {
+        let view = w.r.view();
+        let fs = view["features"].as_array().unwrap();
+        let f = fs.iter().find(|f| f["id"] == "MV2-001").unwrap();
+        (f["depends_on"].clone(), f["waits"].clone())
+    };
+    assert_eq!(waits(&w), (json!(["MV2-002"]), json!(["MV2-002"])));
+    w.r.lock().fm("MV2-001").status = "paused".into();
+    assert_eq!(waits(&w), (json!(["MV2-002"]), json!([])));
 }
 
 #[test]
@@ -1661,6 +1864,290 @@ fn old_state_is_upgraded_without_asking_again() {
     assert!(w.r.view().is_object() && w.r.task(F).is_object() && w.r.usage_view().is_object());
 }
 
+/// The data folder cannot be written while this lives. It owns its path, so it can be dropped before `World`.
+struct Locked(PathBuf);
+
+impl Locked {
+    fn new(w: &World) -> Locked {
+        let dir = Locked(w.ctx.data.clone());
+        dir.mode(0o500);
+        assert!(
+            fs::write(dir.0.join("probe"), "").is_err(),
+            "these tests need a normal user, not root"
+        );
+        dir
+    }
+    fn mode(&self, mode: u32) {
+        fs::set_permissions(&self.0, fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.mode(0o755);
+    }
+}
+
+const SAVED_AGAIN: &str = "Program saved the task list again";
+
+fn card(w: &World) -> Value {
+    w.r.view()["needs"][0].clone()
+}
+fn unsaved(w: &World) -> bool {
+    w.needs().iter().any(|x| x.0 == "unsaved")
+}
+/// Alerts come from a thread of their own.
+#[track_caller]
+fn alerted_once(w: &World) {
+    ms(200);
+    let a = w.ws.alerts();
+    assert!(
+        a.len() == 1 && a[0].contains("The task list cannot be saved."),
+        "{a:?}"
+    );
+}
+/// Saving works again: the card goes away without a click.
+#[track_caller]
+fn clears_by_itself(w: &World) {
+    until(&w.r, "the card to go", 20, || !unsaved(w));
+}
+
+#[test]
+fn building_waits_while_the_task_list_cannot_be_saved() {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("hang-planner");
+    w.watch();
+    w.go("the planner", |w| w.heard_from(F, "planner"));
+    let locked = Locked::new(&w);
+    // this fails to save, and lets the planner finish
+    w.ok("message", json!({"agent": "planner", "text": "hello"}));
+    assert_eq!(w.needs()[0], ("unsaved".to_string(), true));
+    let c = card(&w);
+    assert_eq!(
+        (&c["file"], &c["text"], &c["fix"]),
+        (
+            &json!(w.ctx.state()),
+            &json!("The folder is read-only, or your user may not write in it."),
+            &json!("Make the folder writable for your user.")
+        )
+    );
+    w.go("the plan", |w| w.f().steps.contains_key("plan-0"));
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    says(
+        act(&w.r, json!({"action": "retry"})),
+        "It still cannot be saved. The folder is read-only",
+    );
+    ms(500);
+    assert_eq!((w.count("BE-1"), w.count("FE-1")), (0, 0));
+    assert!(unsaved(&w));
+    alerted_once(&w);
+    drop(locked);
+    clears_by_itself(&w);
+    assert!(w.r.lock().s.events.iter().any(|x| x.contains(SAVED_AGAIN)));
+    assert!(w.peek().steps.contains_key("plan-0"));
+    w.to(F, "built");
+}
+
+#[test]
+fn checks_wait_while_the_task_list_cannot_be_saved() {
+    let mut w = World::new();
+    w.only(1);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let n = ran.clone();
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+    }));
+    w.flag("hang-FE-1");
+    w.watch();
+    w.go("the builder", |w| w.heard_from(F, "FE-1"));
+    let before = ran.load(Ordering::SeqCst); // the untouched code was checked already
+    let locked = Locked::new(&w);
+    w.ok("message", json!({"agent": "FE-1", "text": "hello"}));
+    w.go("the checks", |w| w.phase("running lint"));
+    ms(300);
+    assert_eq!(ran.load(Ordering::SeqCst), before);
+    drop(locked);
+    w.to(F, "built");
+    assert!(ran.load(Ordering::SeqCst) > before);
+}
+
+#[test]
+fn a_task_is_not_set_up_while_the_task_list_cannot_be_saved() {
+    let mut w = World::new();
+    w.watch();
+    w.quiet();
+    let locked = Locked::new(&w);
+    w.edit(|f| f.queued = true); // saves nothing, so setting up is the first to find out
+    w.go("the setting up", |w| unsaved(w) && w.phase("setting up"));
+    ms(300);
+    let f = w.f();
+    assert!(f.work.is_none() && f.env.is_none());
+    drop(locked);
+    w.to(F, "built");
+}
+
+#[test]
+fn start_now_waits_until_the_task_list_can_be_saved() {
+    let mut w = World::new();
+    w.watch();
+    w.quiet();
+    let locked = Locked::new(&w);
+    w.ok("start", json!({}));
+    assert!(unsaved(&w));
+    ms(500);
+    assert_eq!(w.st(F), "ready");
+    assert!(w.names().is_empty());
+    drop(locked);
+    w.to(F, "built");
+}
+
+#[test]
+fn a_pause_stays_when_saving_works_again() {
+    for off in [false, true] {
+        let mut w = World::new();
+        if off {
+            w.again(true);
+        } else {
+            act(&w.r, json!({"action": "pause"}));
+        }
+        let paused = w.r.lock().s.paused.clone();
+        assert!(paused.is_some());
+        w.watch();
+        let locked = Locked::new(&w);
+        act(&w.r, json!({"action": "alerts", "on": true}));
+        assert!(unsaved(&w), "off: {off}");
+        drop(locked);
+        clears_by_itself(&w);
+        assert_eq!(w.r.lock().s.paused, paused, "off: {off}");
+    }
+}
+
+#[test]
+fn try_again_now_saves_at_once() {
+    let w = World::new();
+    let locked = Locked::new(&w);
+    act(&w.r, json!({"action": "alerts", "on": true}));
+    assert!(unsaved(&w));
+    drop(locked);
+    assert_eq!(act(&w.r, json!({"action": "retry"})), None);
+    assert!(!unsaved(&w));
+}
+
+#[test]
+fn a_new_reason_gives_no_second_alert() {
+    let w = World::new();
+    let locked = Locked::new(&w);
+    act(&w.r, json!({"action": "alerts", "on": true}));
+    drop(locked);
+    let away = w.d.join("data-away");
+    fs::rename(&w.ctx.data, &away).unwrap();
+    says(act(&w.r, json!({"action": "retry"})), "The folder is gone.");
+    assert_eq!(card(&w)["text"], "The folder is gone.");
+    alerted_once(&w);
+    fs::rename(&away, &w.ctx.data).unwrap();
+    assert_eq!(act(&w.r, json!({"action": "retry"})), None);
+}
+
+/// Two tasks whose numbers start alike.
+fn shop() -> World {
+    let w = World::new();
+    for id in ["SHOP-1", "SHOP-12"] {
+        let f = Feature::new(id, "Title", "small", "", &[]);
+        w.r.lock().s.features.insert(id.into(), f);
+    }
+    w
+}
+
+/// What the task's page gets, without the times.
+fn history(w: &World, id: &str) -> Vec<String> {
+    w.r.task(id)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap().get(18..).unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_task_keeps_its_own_history() {
+    let mut w = shop();
+    {
+        let mut c = w.r.lock();
+        c.event("SHOP-1: first");
+        c.event("SHOP-1: second");
+        for n in 0..299 {
+            c.event(&format!("SHOP-12: step {n}"));
+        }
+        c.event("SHOP-12 Title: built. Ready for your review.");
+        c.event("Paused: SHOP-1 is stuck");
+        c.event("QUEUE: ordered");
+    }
+    let (one, twelve) = (history(&w, "SHOP-1"), history(&w, "SHOP-12"));
+    assert_eq!(one, ["SHOP-1: first", "SHOP-1: second"]);
+    assert_eq!(
+        (twelve.len(), twelve[0].as_str(), twelve[199].as_str()),
+        (
+            200,
+            "SHOP-12: step 100",
+            "SHOP-12 Title: built. Ready for your review."
+        )
+    );
+    {
+        let c = w.r.lock();
+        assert_eq!(c.s.events.len(), 200);
+        for text in ["Paused: SHOP-1 is stuck", "QUEUE: ordered"] {
+            assert!(c.s.events.iter().any(|e| e.ends_with(text)), "{text}");
+            assert!(
+                c.s.features
+                    .values()
+                    .all(|f| f.events.iter().all(|e| !e.ends_with(text))),
+                "{text}"
+            );
+        }
+    }
+    w.again(true);
+    assert_eq!(history(&w, "SHOP-1"), one);
+    assert_eq!(history(&w, "SHOP-12"), twelve);
+}
+
+#[test]
+fn older_state_gets_its_history_once() {
+    let mut w = shop();
+    for text in [
+        "SHOP-1: first",
+        "SHOP-12 Title: built",
+        "Paused: SHOP-1 is stuck",
+    ] {
+        w.r.lock().event(text);
+    }
+    w.end();
+    let file = w.ctx.state();
+    let read = || -> Value { serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap() };
+    let mut s = read();
+    for f in s["features"].as_object_mut().unwrap().values_mut() {
+        f.as_object_mut().unwrap().remove("events");
+    }
+    if let Some(t) = s["triage"].as_object_mut() {
+        t.remove("events");
+    }
+    fs::write(&file, s.to_string()).unwrap();
+    w.again(true);
+    assert_eq!(history(&w, "SHOP-1"), ["SHOP-1: first"]);
+    assert_eq!(history(&w, "SHOP-12"), ["SHOP-12 Title: built"]);
+
+    w.r.lock().event("SHOP-1: second");
+    w.again(true);
+    assert_eq!(history(&w, "SHOP-1"), ["SHOP-1: first", "SHOP-1: second"]);
+
+    w.end();
+    let mut s = read();
+    s["features"]["SHOP-1"]["events"] = json!([]);
+    fs::write(&file, s.to_string()).unwrap();
+    w.again(true);
+    assert!(history(&w, "SHOP-1").is_empty());
+}
+
 #[test]
 fn alerts_only_for_what_needs_you() {
     let mut w = World::new();
@@ -1720,6 +2207,379 @@ fn pause_and_delete_work_while_stopped() {
     w.ok("restore", json!({}));
     w.ok("start", json!({}));
     w.to(F, "built");
+}
+
+#[test]
+fn notes_are_kept_as_typed() {
+    let mut w = World::new();
+    w.quiet();
+    let text = "  check zq7431 first\n\n  <b>not bold</b> żółć 日本語  \n";
+    let memo = |w: &World| w.r.task(F)["memo"].as_str().unwrap().to_string();
+    let events = w.r.lock().s.events.len();
+    w.ok("memo", json!({"text": text}));
+    assert_eq!(memo(&w), text);
+    assert_eq!(w.r.task("MV2-003")["memo"], "");
+    assert!(!w.r.view().to_string().contains("zq7431"));
+    assert_eq!(
+        w.r.lock().s.events.len(),
+        events,
+        "saving notes is no event"
+    );
+    w.again(true);
+    assert_eq!(memo(&w), text);
+    for status in [
+        "ready",
+        "in_progress",
+        "paused",
+        "waiting",
+        "failed",
+        "skipped",
+        "built",
+        "approved",
+        "merged",
+        "already_done",
+        "deleted",
+        "building",
+    ] {
+        w.edit(|f| f.status = status.into());
+        w.ok("memo", json!({"text": status}));
+        assert_eq!(memo(&w), status);
+    }
+    w.edit(|f| f.status = "ready".into());
+
+    let full = "ż".repeat(20_000);
+    w.ok("memo", json!({"text": full}));
+    says(
+        w.act("memo", json!({"text": format!("{full}x")})),
+        "at most 20,000 characters",
+    );
+    says(w.act("memo", json!({})), "not possible");
+    says(
+        w.on("memo", "MV2-999", json!({"text": "x"})),
+        "not possible",
+    );
+    assert_eq!(memo(&w), full);
+
+    w.ok("delete", json!({}));
+    w.ok("restore", json!({}));
+    assert_eq!(memo(&w), full);
+
+    w.ok("memo", json!({"text": ""}));
+    let saved: Value = serde_json::from_str(&fs::read_to_string(w.ctx.state()).unwrap()).unwrap();
+    let tasks = saved["features"].as_object().unwrap();
+    assert!(tasks.values().all(|f| f.get("memo").is_none()));
+    w.again(true);
+    assert_eq!(memo(&w), "");
+}
+
+/// Every file under a folder whose bytes contain the word. Links are not followed.
+fn holding(dir: &std::path::Path, word: &str) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let kind = e.file_type().unwrap();
+        if kind.is_dir() {
+            out.extend(holding(&e.path(), word));
+        } else if kind.is_file()
+            && fs::read(e.path())
+                .unwrap()
+                .windows(word.len())
+                .any(|x| x == word.as_bytes())
+        {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// Git in a folder of a test, for what the scripted workspace does not do.
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn notes_never_reach_an_agent() {
+    let (private, control) = ("private-zq7431", "control-zq7431");
+    let mut w = World::new();
+    w.quiet();
+    w.ok("memo", json!({"text": private}));
+    w.ok("start", json!({}));
+    w.done("built");
+    for (n, agent) in ["reader", "planner"].into_iter().enumerate() {
+        w.ok("explain", json!({"text": control, "agent": agent}));
+        w.go("the answer", |w| {
+            w.f().asks.len() == n + 1 && w.r.lock().asking.is_empty()
+        });
+    }
+    w.ok("revise", json!({"text": control}));
+    w.go("round 1", |w| {
+        w.f().round == 1 && w.st(F) == "built" && w.r.lock().current.is_none()
+    });
+
+    // a commit message draft needs a repo with something to commit
+    let repo = w.d.join(F).join("mimir-backend");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("a.txt"), "1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    git(&repo, &["tag", "c0"]);
+    fs::write(repo.join("a.txt"), "2\n").unwrap();
+    w.ok("draft", json!({"repos": {"mimir-backend": ["a.txt"]}}));
+    w.go("the draft", |w| {
+        w.f().git.draft.is_some_and(|d| d.state != "working")
+    });
+    w.end();
+
+    let mut found = holding(&w.d, private);
+    found.retain(|x| *x != w.ctx.state());
+    assert_eq!(found, Vec::<PathBuf>::new());
+
+    // the search is not blind
+    let told_log = w.d.join("told.log");
+    let found = holding(&w.d, control);
+    assert!(found.contains(&told_log), "{found:?}");
+    assert!(
+        found.iter().any(|x| *x != told_log && *x != w.ctx.state()),
+        "{found:?}"
+    );
+    let told = lines(&told_log);
+    let args = |x: &Value| x["args"].to_string();
+    assert!(told.iter().any(|x| args(x).contains("--add-dir")));
+    assert!(
+        told.iter()
+            .any(|x| args(x).contains(r#""--tools","Read,Grep,Glob""#))
+    );
+    assert!(told.iter().any(|x| {
+        args(x).contains(r#""--tools","""#)
+            && x["msg"].as_str().unwrap().contains("=== mimir-backend")
+    }));
+    assert!(fs::read_to_string(w.ctx.state()).unwrap().contains(private));
+    assert_eq!(w.f().memo, private);
+}
+
+#[test]
+fn agents_may_not_read_the_task_list() {
+    let mut w = World::new();
+    w.only(1);
+    w.done("built");
+    w.ok("explain", json!({"text": "Why?"}));
+    w.go("the answer", |w| {
+        w.f().asks.len() == 1 && w.r.lock().asking.is_empty()
+    });
+    let rules = [w.ctx.state(), w.ctx.state_tmp()].map(|x| format!("Read(/{})", x.display()));
+    assert!(rules.iter().all(|x| x.starts_with("Read(//")), "{rules:?}");
+    let (mut readers, mut builders) = (0, 0);
+    for call in lines(&w.d.join("told.log")) {
+        let args: Vec<&str> = call["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        let Some(i) = args.iter().position(|x| *x == "--settings") else {
+            continue;
+        };
+        let settings: Value = serde_json::from_str(args[i + 1]).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        for rule in &rules {
+            assert!(deny.iter().any(|x| x == rule), "{rule} is not in {deny:?}");
+        }
+        if args.contains(&"--tools") {
+            readers += 1;
+        } else {
+            builders += 1;
+        }
+    }
+    assert!(readers > 0 && builders > 0, "{readers} {builders}");
+}
+
+/// About this many seconds: the tests themselves take a moment.
+#[track_caller]
+fn near(got: f64, expected: f64) {
+    assert!(
+        (got - expected).abs() < 10.0,
+        "{got} seconds, expected about {expected}"
+    );
+}
+
+/// A question that has waited ten minutes of thirty, then an hour of sleep.
+fn asked_then_slept(on_timeout: &str) -> (World, String) {
+    let mut w = World::new();
+    w.only(1);
+    w.ctx.set(|c| c.reply_minutes = 30.0);
+    fs::write(w.d.join("ask-brainstorm"), on_timeout).unwrap();
+    let id = w.question();
+    w.later(600.0);
+    w.asleep(3600.0);
+    (w, id)
+}
+
+#[test]
+fn sleep_does_not_use_up_the_time_for_a_question() {
+    let (mut w, id) = asked_then_slept("");
+    let view = w.r.view();
+    let need = &view["needs"][0];
+    assert_eq!(need["kind"], "question");
+    near(
+        need["since"].as_f64().unwrap() - view["now"].as_f64().unwrap(),
+        1200.0,
+    );
+    w.ok("answer", json!({"id": id, "text": "B"}));
+    w.to(F, "built");
+    assert!(w.told("brainstorm")[1].contains("The user says: B"));
+}
+
+#[test]
+fn a_question_still_times_out_after_the_time_awake() {
+    let (mut w, _) = asked_then_slept("");
+    near(w.left(), 1200.0);
+    w.later(1260.0);
+    w.go("the report", |w| w.report().contains("Went with: A"));
+}
+
+#[test]
+fn a_question_that_must_not_be_guessed_still_sets_the_task_aside() {
+    let (mut w, _) = asked_then_slept("skip");
+    near(w.left(), 1200.0);
+    w.later(1260.0);
+    w.to(F, "waiting");
+}
+
+#[test]
+fn sleep_does_not_use_up_the_time_for_an_ok() {
+    let mut w = World::new();
+    w.only(1);
+    w.ctx
+        .set(|c| (c.stops, c.reply_minutes) = (vec!["brainstorm".into()], 30.0));
+    w.go("the summary", World::gated);
+    w.later(600.0);
+    w.asleep(3600.0);
+    ms(500);
+    assert_eq!(w.st(F), "building", "it still waits for the OK");
+    near(w.waited(), 600.0);
+    w.later(1260.0);
+    w.to(F, "waiting");
+}
+
+/// The first builder at work, waiting for a message.
+fn building() -> World {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("hang-BE-1");
+    w.go("the builder", |w| w.heard_from(F, "BE-1"));
+    w
+}
+
+#[test]
+fn an_agent_is_not_silent_while_the_computer_sleeps() {
+    let mut w = building();
+    w.later(60.0);
+    w.asleep(3600.0);
+    ms(6000); // the watchdog looks every 5 seconds
+    assert_eq!(w.error("BE-1"), None);
+    w.ok("message", json!({"agent": "BE-1", "text": "go on"}));
+    w.to(F, "built");
+    assert_eq!(w.count("BE-1"), 1);
+}
+
+#[test]
+fn an_agent_silent_for_45_minutes_awake_is_ended() {
+    let mut w = building();
+    w.later(46.0 * 60.0);
+    w.go("the watchdog", |w| {
+        w.error("BE-1").as_deref() == Some("silent for 45 minutes")
+    });
+}
+
+fn waiting_question(id: &str, state: &str, deadline: f64) -> Question {
+    Question {
+        id: id.into(),
+        feature: "MV2-003".into(),
+        agent: "planner".into(),
+        question: "Which?".into(),
+        why: String::new(),
+        options: vec![],
+        recommended: "A".into(),
+        on_timeout: "recommended".into(),
+        deadline,
+        answer: None,
+        state: state.into(),
+    }
+}
+
+#[test]
+fn several_sleeps_move_every_open_question_and_nothing_else() {
+    let mut w = World::new();
+    w.only(1);
+    w.ctx.set(|c| c.reply_minutes = 30.0);
+    w.flag("ask-brainstorm");
+    w.question();
+    let (deadline, past) = (now() + 1000.0, now() - 100.0);
+    {
+        let mut c = w.r.lock();
+        for state in ["open", "answered", "auto", "parked"] {
+            c.s.questions.push(waiting_question(state, state, deadline));
+        }
+        c.s.limit.until = Some(past);
+    }
+    // A real sleep: the wall clock got ahead and the saved times are as they were.
+    w.r.lock().clocks.wall -= 600.0;
+    w.r.lock().clocks.wall -= 900.0;
+    let c = w.r.lock();
+    let by_id = |id: &str| c.s.questions.iter().find(|q| q.id == id).unwrap().deadline;
+    near(by_id("open"), deadline + 1500.0);
+    for id in ["answered", "auto", "parked"] {
+        assert!((by_id(id) - deadline).abs() < 1e-3, "{id} moved");
+    }
+    assert!((c.s.limit.until.unwrap() - past).abs() < 1e-3);
+}
+
+#[test]
+fn moved_times_are_saved() {
+    let mut w = World::new();
+    w.only(1);
+    w.ctx
+        .set(|c| (c.stops, c.reply_minutes) = (vec!["brainstorm".into()], 30.0));
+    w.go("the summary", World::gated);
+    let (deadline, since) = {
+        let mut c = w.r.lock();
+        let deadline = now() + 1000.0;
+        c.s.questions.push(waiting_question("q", "open", deadline));
+        let since = c.f(F).gate.as_ref().unwrap().since - 4000.0;
+        c.fm(F).gate.as_mut().unwrap().since = since;
+        c.clocks.wall -= 3600.0;
+        (deadline, since)
+    };
+    drop(w.r.lock());
+    // Read the file itself: starting again would renew the deadline.
+    let saved: Value = serde_json::from_slice(&fs::read(w.ctx.state()).unwrap()).unwrap();
+    near(
+        saved["questions"][0]["deadline"].as_f64().unwrap(),
+        deadline + 3600.0,
+    );
+    near(
+        saved["features"][F]["gate"]["since"].as_f64().unwrap(),
+        since + 3600.0,
+    );
 }
 
 // ---- auto mode ----

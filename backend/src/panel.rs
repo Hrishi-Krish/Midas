@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::project::Project;
 use crate::re;
 use crate::state::{Feature, State};
+use crate::times;
 use crate::usage::{Row, Tokens};
 use crate::util::{count, field, first, head, list, merged, now, round, strings, whole};
 
@@ -56,7 +57,8 @@ const DOCS: [(&str, &str); 5] = [
     ("test_cases.md", "Test cases"),
     ("research.md", "Research"),
 ];
-const ORDER: [&str; 7] = [
+/// The path of a task, as the page draws it.
+pub const ORDER: [&str; 7] = [
     "setup",
     "brainstorm",
     "plan",
@@ -449,6 +451,11 @@ pub fn needs(s: &State) -> Vec<Value> {
                    more: Value| {
         out.push(merged(json!({"kind": kind, "now": now, "feature": f.map(|f| &f.id), "title": f.map_or("", |f| &f.title), "text": text, "since": since}), more));
     };
+    if let Some(u) = &s.unsaved {
+        let file = u.file.display().to_string();
+        let more = json!({"file": file, "fix": u.fix});
+        add("unsaved", true, None, &u.reason, None, more); // before all others
+    }
     if let Some(p) = s
         .paused
         .as_deref()
@@ -534,13 +541,25 @@ pub fn needs(s: &State) -> Vec<Value> {
                 json!({}),
             );
         } else if sum.is_some_and(|n| n.pushed > 0) {
+            let into = f.landed();
+            let what = if into.is_empty() {
+                format!(
+                    "Pushed. Merge it on {}, then mark it as merged here.",
+                    s.project.server_name()
+                )
+            } else {
+                format!(
+                    "Looks merged into {}. Mark it as merged here, so that tasks waiting for it can start.",
+                    into.join(" and ")
+                )
+            };
             add(
                 "merge",
                 false,
                 Some(f),
-                "Pushed. Merge it on GitLab, then mark it as merged here.",
+                &what,
                 f.git.at.or(f.since),
-                json!({}),
+                json!({"landed": !into.is_empty()}),
             );
         } else if f.status == "built" {
             add(
@@ -589,8 +608,9 @@ pub fn program_runs(s: &State) -> Vec<Row> {
             step: t.step.clone(),
             model: String::new(),
             at: Some(t.at),
-            ms: whole(1000.0 * (t.end.unwrap_or_else(now) - t.at - t.held.unwrap_or(0.0)).max(0.0)),
+            ms: whole(1000.0 * t.spent()),
             wait: 0,
+            slowest: None,
             cost: 0.0,
             ok: true,
             cmds: 0,
@@ -619,17 +639,17 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
         .iter()
         .enumerate()
         .map(|(i, k)| {
-            let (kinds, own): (&[&str], &[&str]) = match *k {
-                "brainstorm" => (&["spec", "respec"], &["brainstorm"]),
-                "plan" => (&["plan", "replan", "decide"], &["plan"]),
-                "build" => (&["build"], &["build", "baseline"]),
-                "checks" => (&["fix"], &["checks", "fix"]),
-                "test" => (&["test", "retest"], &["test"]),
-                "setup" => (&[], &["setup"]),
-                _ => (&["review", "settle"], &["review", "land"]),
+            let kinds: &[&str] = match *k {
+                "brainstorm" => &["spec", "respec"],
+                "plan" => &["plan", "replan", "decide"],
+                "build" => &["build"],
+                "checks" => &["fix"],
+                "test" => &["test", "retest"],
+                "setup" => &[],
+                _ => &["review", "settle"],
             };
             let mine: Vec<&&Row> = runs.iter().filter(|x| kinds.contains(&x.step.as_str())).collect();
-            let time: f64 = f.trail.iter().filter(|t| own.contains(&t.step.as_str())).map(|t| t.end.unwrap_or_else(now) - t.at - t.held.unwrap_or(0.0)).sum();
+            let time = times::spent(f, k, 0.0);
             let mut state = if at.is_some_and(|a| i < a) || f.is(&["approved", "merged"]) { "done" } else if at == Some(i) { "now" } else { "next" };
             if state == "now" && f.waiting().is_some() {
                 state = "you";
@@ -646,6 +666,42 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
                 "fails": mine.iter().map(|x| x.fails).sum::<i64>(), "agents": mine.iter().map(|x| &x.agent).collect::<BTreeSet<_>>()})
         })
         .collect();
+    let gate = f
+        .waiting()
+        .map(|g| merged(json!(g), json!({"sum": summary(&s.project, f, &g.step)})));
+    let askable: Vec<Value> = f
+        .agents
+        .iter()
+        .filter(|(_, a)| a.session.is_some())
+        .map(|(n, _)| json!({"name": n, "title": title(&s.project, n), "memory": memory(runs, n)}))
+        .collect();
+    let mut land = json!(f.land);
+    if let Some(x) = land.as_object_mut() {
+        x.remove("print");
+        x.remove("program");
+    }
+    let usual = times::usual(f, s).map(|u| {
+        u.into_iter()
+            .map(|(step, secs)| (step, whole(1000.0 * secs)))
+            .collect::<IndexMap<_, _>>()
+    });
+    json!({"id": f.id, "land": land, "usual": usual, "eta": times::eta(f, s).map(whole), "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": documents(f), "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
+        "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "memo": f.memo, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
+        "events": f.events, "tips": []})
+}
+
+/// How many tokens an agent carries with it. Asking it a question means reading them all again.
+fn memory(runs: &[&Row], agent: &str) -> i64 {
+    runs.iter()
+        .rev()
+        .filter(|x| x.agent == agent)
+        .find_map(|x| x.memory.filter(|m| *m > 0))
+        .unwrap_or(0)
+}
+
+/// The task's documents that are worth opening, as `file` and `name`, in the order the page lists them.
+/// The task's page, the reader and the search all list these.
+pub fn documents(f: &Feature) -> Vec<Value> {
     let work = f.work();
     let mut docs: Vec<Value> = DOCS
         .iter()
@@ -669,32 +725,7 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
             .iter()
             .map(|n| json!({"file": format!("lanes/{n}.md"), "name": format!("What {n} did")})),
     );
-    let gate = f
-        .waiting()
-        .map(|g| merged(json!(g), json!({"sum": summary(&s.project, f, &g.step)})));
-    let askable: Vec<Value> = f
-        .agents
-        .iter()
-        .filter(|(_, a)| a.session.is_some())
-        .map(|(n, _)| json!({"name": n, "title": title(&s.project, n), "memory": memory(runs, n)}))
-        .collect();
-    let mut land = json!(f.land);
-    if let Some(x) = land.as_object_mut() {
-        x.remove("print");
-        x.remove("program");
-    }
-    json!({"id": f.id, "land": land, "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": docs, "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
-        "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
-        "events": s.events.iter().filter(|e| e.get(18..).is_some_and(|x| x.starts_with(&f.id))).collect::<Vec<_>>(), "tips": []})
-}
-
-/// How many tokens an agent carries with it. Asking it a question means reading them all again.
-fn memory(runs: &[&Row], agent: &str) -> i64 {
-    runs.iter()
-        .rev()
-        .filter(|x| x.agent == agent)
-        .find_map(|x| x.memory.filter(|m| *m > 0))
-        .unwrap_or(0)
+    docs
 }
 
 /// One of the task's documents. Never a file from anywhere else.
@@ -752,6 +783,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_save_comes_before_the_programs_own_pause() {
+        let mut s = State::empty();
+        s.paused = Some("Claude is signed out.".into());
+        let e = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        s.unsaved = Some(crate::state::Unsaved::new("/x/state.json".into(), &e));
+        let cards = needs(&s);
+        assert_eq!(
+            cards
+                .iter()
+                .map(|x| [&x["kind"], &x["file"], &x["fix"]])
+                .collect::<Vec<_>>(),
+            [
+                [
+                    &json!("unsaved"),
+                    &json!("/x/state.json"),
+                    &json!("Free some space on this disk.")
+                ],
+                [&json!("program"), &Value::Null, &Value::Null]
+            ]
+        );
+    }
+
+    #[test]
     fn documents_stay_inside_the_task() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("w")).unwrap();
@@ -763,6 +817,39 @@ mod tests {
         assert_eq!(
             ["a.md", "../secret.md", "b.txt", "none.md"].map(|n| document(&f, n)),
             ["A", "Not found.", "Not found.", "Not found."].map(String::from)
+        );
+    }
+
+    #[test]
+    fn documents_are_listed_in_order() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("lanes")).unwrap();
+        let long = "x".repeat(61);
+        for (p, t) in [
+            ("plan.md", long.as_str()),
+            ("brief.md", &long),
+            ("decisions.md", "#"),
+            ("lanes/B-1.md", "B"),
+            ("lanes/A-1.md", "A"),
+            ("lanes/x.txt", "x"),
+        ] {
+            std::fs::write(d.path().join(p), t).unwrap();
+        }
+        let mut f = Feature::new("A", "t", "", "", &[]);
+        f.work = Some(d.path().to_string_lossy().into());
+        assert_eq!(
+            documents(&f),
+            [
+                json!({"file": "brief.md", "name": "Brief"}),
+                json!({"file": "plan.md", "name": "Plan"}),
+                json!({"file": "lanes/A-1.md", "name": "What A-1 did"}),
+                json!({"file": "lanes/B-1.md", "name": "What B-1 did"}),
+            ]
+        );
+        f.work = None;
+        assert!(
+            documents(&f).is_empty(),
+            "a task without a work folder has documents"
         );
     }
 }

@@ -221,16 +221,18 @@ impl Runner {
                 break (answer, g.text, g.n);
             }
             self.gate(Some(fid))?;
-            if self.lock().go_ahead(fid) {
+            let mut c = self.lock();
+            if c.go_ahead(fid) {
                 continue; // auto mode was turned on meanwhile, however long it has waited
             }
-            if now() > g.since + self.ctx.cfg().reply_minutes * 60.0 {
+            // read again: the copy above is from before a possible sleep
+            let Some(since) = c.f(fid).waiting().map(|g| g.since) else {
+                continue; // answered meanwhile
+            };
+            if now() > since + self.ctx.cfg().reply_minutes * 60.0 {
                 return Err(Halt::Parked);
             }
-            let c = self.lock();
-            if c.f(fid).waiting().is_some() {
-                drop(self.nap(c, Duration::from_secs(5)));
-            }
+            drop(self.nap(c, Duration::from_secs(5)));
         };
         let ok = answer != "change";
         if !ok {
@@ -267,6 +269,7 @@ impl Runner {
             self.gate(Some(fid))?;
         }
         self.stage(fid, "setting up its branch and dependencies");
+        self.savable(fid)?;
         let (slug, work) = self.read(fid, |f| (f.slug.clone(), f.work.clone()));
         let out = work.map_or_else(|| self.ws.new_work_item(&slug), Ok)?;
         let work = out.trim().lines().last().unwrap_or("").to_string();
@@ -375,7 +378,11 @@ impl Runner {
                     let prompt = self.fill(
                         "build",
                         fid,
-                        &[("lane", lane.clone()), ("repo", repo.clone())],
+                        &[
+                            ("lane", lane.clone()),
+                            ("repo", repo.clone()),
+                            ("checks", self.checks_after(fid, repo)),
+                        ],
                     )?;
                     self.step(
                         fid,
@@ -509,6 +516,7 @@ impl Runner {
             return Ok(());
         }
         self.stage(fid, "checking the untouched code first, for comparison");
+        self.savable(fid)?;
         let already = self.ws.checks(&env, &|| self.cancelled(fid))?;
         self.gate(Some(fid))?;
         let mut c = self.lock();
@@ -591,6 +599,7 @@ impl Runner {
         let mut n = 0;
         loop {
             self.stage(fid, "running lint, tests and builds (no AI)");
+            self.savable(fid)?;
             let now = self.ws.checks(&env, &|| self.cancelled(fid))?;
             let bad = {
                 let mut c = self.lock();
@@ -684,6 +693,7 @@ impl Runner {
         let mut n = 0;
         loop {
             self.stage(fid, "testing locally (Sonnet)");
+            self.savable(fid)?;
             self.ws.ready(&env)?;
             let stack = match self.ws.stack(&env, TEST) {
                 Ok(s) => s,

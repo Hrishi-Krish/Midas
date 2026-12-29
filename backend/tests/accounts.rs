@@ -50,8 +50,14 @@ impl World {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().canonicalize().unwrap();
         let mut ctx = ctx(&p);
-        let web = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = web.local_addr().unwrap().port();
+        // A task's copy gets a port some way above this one, so there has to be room for it.
+        let (web, port) = std::iter::repeat_with(|| TcpListener::bind("127.0.0.1:0").unwrap())
+            .map(|web| {
+                let port = web.local_addr().unwrap().port();
+                (web, port)
+            })
+            .find(|(_, port)| *port < u16::MAX - 1000)
+            .unwrap();
         ctx.project = Arc::new(Project {
             services: vec![Service {
                 id: "web".into(),

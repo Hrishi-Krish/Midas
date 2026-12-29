@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use indexmap::IndexSet;
@@ -19,7 +19,6 @@ use crate::process::{self, Proc, hold};
 use crate::state::{Agent, Pending, Question};
 use crate::util::{
     field, fill, first, head, list, now, number, quoted, random_hex, realpath, strings, tail, text,
-    whole,
 };
 
 pub(super) const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
@@ -244,8 +243,30 @@ impl Runner {
         all.map(one).collect::<Vec<_>>().join("\n")
     }
 
-    /// What agents may read without asking, and what never. The user's own .env files may hold real passwords.
-    /// They are looked up now, so one that appears during a turn is refused from the next one on.
+    /// What a builder is told about the checks that follow its turn.
+    pub fn checks_after(&self, fid: &str, repo: &str) -> String {
+        let skipped = self.read(fid, |f| f.skips.iter().any(|x| x == "checks"));
+        let checks = self.ctx.project.repo(repo).map(|r| &r.checks);
+        let Some(checks) = checks.filter(|x| !skipped && !x.is_empty()) else {
+            return "The program runs no checks on this repo for this task, so run the project's own tests yourself.".into();
+        };
+        let one = |c: &crate::project::Check| {
+            let only = if c.when.is_empty() {
+                String::new()
+            } else {
+                format!(" (only if {} changed)", c.when)
+            };
+            format!("\n- {}: `{}`{only}", c.name, c.run)
+        };
+        format!(
+            "Of the tests, run only those for the files you touched, because the program runs these checks afterwards and sends back what fails. That also meets a standing rule to run them all. If such a rule names a check that is not in this list, run that one yourself.{}",
+            checks.iter().map(one).collect::<String>()
+        )
+    }
+
+    /// What agents may read without asking, and what never. The user's own .env files may hold real passwords,
+    /// and the task list holds the user's private notes.
+    /// The .env files are looked up now, so one that appears during a turn is refused from the next one on.
     pub(super) fn may_read(&self) -> (Vec<String>, Vec<String>) {
         let ctx = &self.ctx;
         let rule = |at: &std::path::Path, more: &str| format!("Read(/{}{more})", os::rule_path(at));
@@ -259,6 +280,7 @@ impl Runner {
         // The top one also before it exists.
         let mut never: IndexSet<String> = repos.iter().map(|x| rule(&x.join(".env"), "")).collect();
         never.insert(rule(&ctx.url_file, ""));
+        never.extend([ctx.state(), ctx.state_tmp()].map(|x| rule(&x, "")));
         // Not the data folder: the tasks' copies are there, and agents need their .env files.
         let starts = [std::slice::from_ref(&ctx.root), &repos].concat();
         let found = envs::env_files(&starts, &realpath(&ctx.data));
@@ -390,25 +412,25 @@ impl Runner {
             let mut c = self.lock();
             c.procs.insert(key.clone(), p.clone());
             c.live.insert(key.clone(), true);
+            c.heard.insert(key.clone(), now());
             c.fm(fid).agents[name].status = "working".into();
             c.halted_now(Some(fid)).is_err()
         };
         if stopped {
             p.kill();
         }
-        let heard = Arc::new(AtomicU64::new(whole(now()).unsigned_abs()));
         let silent = Arc::new(AtomicBool::new(false));
-        self.watchdog(&key, &p, &heard, &silent);
+        self.watchdog(&key, &p, &silent);
         self.lock().send(&key, msg);
         let mut outcome = Outcome::Error;
         let rest = follow(pipe, &mut raw, |d| {
-            heard.store(whole(now()).unsigned_abs(), Ordering::Relaxed);
             self.hear(&key, step, d, &p, &mut outcome);
         });
         p.wait();
         let mut c = self.lock();
         c.procs.remove(&key);
         c.live.remove(&key);
+        c.heard.remove(&key);
         if let Some(a) = c.fm(fid).agents.get_mut(name) {
             a.status = "idle".into();
             if matches!(outcome, Outcome::Error) && !rest.is_empty() {
@@ -430,22 +452,17 @@ impl Runner {
     }
 
     /// Ends an agent that has said nothing for 45 minutes, and notes in `silent` that it did.
-    fn watchdog(
-        self: &Arc<Self>,
-        key: &Key,
-        p: &Arc<Proc>,
-        heard: &Arc<AtomicU64>,
-        silent: &Arc<AtomicBool>,
-    ) {
-        let (me, key, p, heard) = (self.clone(), key.clone(), p.clone(), heard.clone());
-        let silent = silent.clone();
+    fn watchdog(self: &Arc<Self>, key: &Key, p: &Arc<Proc>, silent: &Arc<AtomicBool>) {
+        let (me, key, p, silent) = (self.clone(), key.clone(), p.clone(), silent.clone());
         std::thread::spawn(move || {
             while p.wait_for(Duration::from_secs(5)).is_none() {
-                if now() - heard.load(Ordering::Relaxed) as f64 > 45.0 * 60.0 {
-                    if let Some(a) = me.lock().fm(&key.0).agents.get_mut(&key.1) {
+                let mut c = me.lock();
+                if c.heard.get(&key).is_some_and(|at| now() - at > 45.0 * 60.0) {
+                    if let Some(a) = c.fm(&key.0).agents.get_mut(&key.1) {
                         a.error = Some("silent for 45 minutes".into());
                     }
                     silent.store(true, Ordering::Relaxed);
+                    drop(c); // ending it can take a while
                     p.kill();
                 }
             }
@@ -455,6 +472,9 @@ impl Runner {
     /// One line of an agent's output.
     fn hear(&self, key: &Key, step: &str, d: &Value, p: &Proc, outcome: &mut Outcome) {
         let mut c = self.lock();
+        if let Some(at) = c.heard.get_mut(key) {
+            *at = now();
+        }
         let (fid, name) = (&key.0, &key.1);
         match d["type"].as_str().unwrap_or("") {
             "system" if d["subtype"] == "init" => {

@@ -118,6 +118,8 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
     match url {
         "/state" => return Some(runner.view()),
         "/usage" => return Some(runner.usage_view()),
+        "/docs" => return Some(runner.docs()),
+        "/settings" => return Some(runner.ctx.settings_view()),
         "/health" => {
             let root = runner.ctx.root.to_string_lossy();
             return Some(json!(health::look(
@@ -169,7 +171,8 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
         ("changes", None) => Some(runner.changes(fid)),
         ("draft", None) => Some(runner.read(fid, |f| json!(f.git.draft))),
         ("doc", Some(name)) => {
-            Some(json!({"text": panel::document(&runner.read(fid, Clone::clone), name)}))
+            let f = runner.read(fid, Clone::clone);
+            Some(json!({"text": panel::document(&f, name), "docs": panel::documents(&f)}))
         }
         ("commit", Some(x)) => {
             let (repo, sha) = x

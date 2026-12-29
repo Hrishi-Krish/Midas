@@ -287,7 +287,8 @@ pub fn open(ctx: &Ctx, place: Place, name: &str) -> Res<Value> {
 /// What Claude Code itself says about a plugin: errors, then advice.
 pub fn check(ctx: &Ctx, place: Place, name: &str) -> Res<Value> {
     let at = find(ctx, place, name)?;
-    if Kind::of(&at) == Kind::Skill {
+    // in the demo there is no Claude Code to ask
+    if ctx.demo || Kind::of(&at) == Kind::Skill {
         return Ok(json!({"bad": look(&at, name).1, "advice": []}));
     }
     let mut c = std::process::Command::new(os::program(&ctx.tools.claude));
