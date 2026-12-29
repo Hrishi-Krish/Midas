@@ -556,6 +556,81 @@ fn limit_crash_and_missing_file_recover() {
     w.to(F, "built");
 }
 
+/// The reasons that one agent's log gives for runs that ended without a good result.
+fn ended(w: &World, agent: &str) -> Vec<String> {
+    let log = w.f().work().join(format!("logs/{agent}.jsonl"));
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|x| serde_json::from_str::<Value>(x).ok()) // the log has empty lines
+        .filter(|x| x["type"] == "autobuild")
+        .filter_map(|x| x["ended"].as_str().map(String::from))
+        .collect()
+}
+
+#[test]
+fn a_usage_limit_and_a_budget_are_written_in_the_log() {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("limit-brainstorm");
+    w.flag("budget-tester");
+    w.go("the report", |w| w.report().contains("NOT FINISHED"));
+    assert_eq!(ended(&w, "brainstorm"), ["limit"]);
+    assert_eq!(ended(&w, "tester"), ["budget"]);
+    assert!(
+        ended(&w, "planner").is_empty(),
+        "a run that went well has none"
+    );
+}
+
+#[test]
+fn pausing_a_task_is_written_in_the_log() {
+    let mut w = World::new();
+    w.held("planner");
+    assert_eq!(ended(&w, "planner"), ["paused"]);
+}
+
+#[test]
+fn stopping_is_written_in_the_log() {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("hang-planner");
+    w.go("the planner", |w| w.heard_from(F, "planner"));
+    w.end();
+    assert_eq!(ended(&w, "planner"), ["stopped"]);
+}
+
+#[test]
+fn agents_start_without_memory_and_with_the_rest_as_before() {
+    let mut w = World::new();
+    w.only(1);
+    w.to(F, "built");
+    let calls = w.calls();
+    let first = calls.iter().find(|x| x["name"] == "planner").unwrap();
+    let settings: Value = serde_json::from_str(first["settings"].as_str().unwrap()).unwrap();
+    assert_eq!(settings["autoMemoryEnabled"], false);
+    let denied = settings["permissions"]["deny"].to_string();
+    assert!(denied.contains(".env"), "{denied}");
+    let hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].to_string();
+    assert!(hook.contains("guard"), "{hook}");
+    assert_eq!(first["mode"], "auto");
+    assert_eq!(
+        first["budget"],
+        format!("{:.2}", w.ctx.cfg().agent_budget_usd)
+    );
+
+    let rules =
+        w.r.fill(
+            "rules",
+            F,
+            &[("out", "x.json".into()), ("fields", String::new())],
+        )
+        .unwrap();
+    for part in ["git show <ref>:<file>", "Write tool", "Save no memories"] {
+        assert!(rules.contains(part), "{part}");
+    }
+}
+
 #[test]
 fn failed_checks_and_failed_cases_go_back_to_builder() {
     let mut w = World::new();
@@ -611,6 +686,7 @@ fn skip_while_running() {
     w.go("the next task", |w| {
         w.st(F) == "skipped" && w.st("MV2-003") == "built"
     });
+    assert_eq!(ended(&w, "planner"), ["dropped"]);
 }
 
 #[test]

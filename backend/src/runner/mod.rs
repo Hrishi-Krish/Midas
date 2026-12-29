@@ -1015,6 +1015,11 @@ impl Core {
             && self.procs.get(key).is_some_and(|p| p.write(&said(text)))
     }
 
+    /// Whether an agent's process is still there.
+    pub fn working(&self) -> bool {
+        !self.procs.is_empty()
+    }
+
     fn stage(&mut self, fid: &str, text: &str) {
         let f = self.fm(fid);
         close_trail(f);

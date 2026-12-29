@@ -4,6 +4,7 @@ pub mod app;
 pub mod config;
 pub mod conflict;
 pub mod demo;
+pub mod ended;
 pub mod envs;
 pub mod guard;
 pub mod health;

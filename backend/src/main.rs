@@ -203,7 +203,7 @@ fn run(mut ctx: Ctx, token: Option<String>, idle: bool, open: bool) -> Result<()
     }
     r.shutdown();
     let end = Instant::now() + Duration::from_secs(30);
-    while !work.is_finished() && Instant::now() < end {
+    while (!work.is_finished() || r.lock().working()) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
     let (relaunch, resume) = {

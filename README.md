@@ -216,7 +216,7 @@ For Midas itself, in a project folder that holds the repo `Midas`, building and 
 
 Never `cp` straight onto a program that is running; copy it beside and `mv` it over. If these commands replaced the running Midas, it starts again once no agent works, keeps the open page working and carries on building. A new program that cannot run is not started: the old one goes on and says so.
 
-**Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
+**Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. For things that were not allowed it names the rule and an example; for runs that were cut off, the reason. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
 
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.

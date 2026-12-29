@@ -1,15 +1,17 @@
 //! Where the agents' tokens, time and commands went. Read from the logs they leave behind, so finished tasks count too.
 //! Claude reports running totals per session, so each run is the difference from the run before it in the same session.
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::ended::Ended;
+use crate::guard;
 use crate::project::Project;
 use crate::re;
 use crate::util::{count, field, head, list, local, now, number, round, text, truthy, whole};
@@ -32,6 +34,11 @@ pub const STEP: [(&str, &str); 16] = [
     ("review", "Review"),
     ("settle", "Settle conflicts"),
 ];
+/// For a cut-off run whose log does not say why it ended.
+const NO_REASON: (&str, &str) = (
+    "reason not recorded",
+    "Where no reason is recorded, the log is from an older version, or Midas was killed or the computer went off.",
+);
 /// Work that went backwards.
 const BACK: [&str; 5] = ["respec", "replan", "decide", "fix", "retest"];
 const ROLE: [(&str, &str); 10] = [
@@ -60,6 +67,17 @@ pub fn role(p: &Project, agent: &str) -> String {
         .find(|x| x.0 == kind)
         .map_or(agent, |x| x.1)
         .into()
+}
+
+/// What a tool was asked to do, on one short line.
+fn example(input: &Value) -> String {
+    let all = crate::util::first(input, &["command", "file_path", "notebook_path"]);
+    let one = join(all.split_whitespace(), " ");
+    let mut cut: String = one.chars().take(80).collect();
+    if cut.len() < one.len() {
+        cut.push('…');
+    }
+    cut
 }
 
 fn step_of(key: &str) -> String {
@@ -137,6 +155,12 @@ pub struct Row {
     pub part: bool,
     pub live: bool,
     pub back: bool,
+    /// For the findings only: the rule and an example of each blocked try.
+    #[serde(skip)]
+    pub hits: Vec<(&'static str, String)>,
+    /// For the findings only: why a run without a good result ended, if the log says.
+    #[serde(skip)]
+    pub ended: Option<Ended>,
 }
 
 /// What Claude reported for a session so far.
@@ -186,6 +210,11 @@ struct Run {
     fails: i64,
     blocked: i64,
     repeats: i64,
+    /// Tool uses that wait for their result: id to the example of what they asked.
+    asked: HashMap<String, String>,
+    /// The rule and the example of each blocked try.
+    hits: Vec<(&'static str, String)>,
+    ended: Option<Ended>,
     files: IndexMap<String, i64>,
     /// Files looked through with a search, which is the cheap way to read.
     searches: i64,
@@ -384,6 +413,13 @@ impl Log {
             if let Some(step) = d["step"].as_str() {
                 self.key = Some(step.into());
                 self.base = d.get("base").filter(|x| truthy(Some(x))).cloned();
+            } else if let Some(why) = d.get("ended")
+                // Without an `init` since the last step, that run never began: the last one is older.
+                && self.key.is_none()
+                && let Some(r) = self.runs.last_mut().filter(|r| !r.ok)
+            {
+                r.ended = Ended::deserialize(why).ok();
+                self.open = false;
             }
             return;
         }
@@ -441,6 +477,7 @@ impl Log {
                 );
                 for c in content.iter().filter(|c| c["type"] == "tool_use") {
                     r.tool(&field(c, "name"), &c["input"]);
+                    r.asked.insert(field(c, "id"), example(&c["input"]));
                     if c["name"] == "Bash"
                         && let Some(at) = time
                     {
@@ -453,15 +490,15 @@ impl Log {
             }
             "user" => {
                 for c in content.iter().filter(|c| c["type"] == "tool_result") {
-                    let done = r.running.shift_remove(&field(c, "tool_use_id"));
+                    let id = field(c, "tool_use_id");
+                    let asked = r.asked.remove(&id);
+                    let done = r.running.shift_remove(&id);
                     if let (Some((from, what)), Some(to)) = (done, time) {
                         r.spans.push((from, to, what));
                     }
-                }
-                for c in content
-                    .iter()
-                    .filter(|c| c["type"] == "tool_result" && truthy(c.get("is_error")))
-                {
+                    if !truthy(c.get("is_error")) {
+                        continue;
+                    }
                     let said = match &c["content"] {
                         Value::Array(all) => all
                             .iter()
@@ -470,12 +507,16 @@ impl Log {
                             .join(" "),
                         other => text(other),
                     };
-                    *(if said.contains("Blocked by autobuild") {
-                        &mut r.blocked
+                    if said.contains("Blocked by autobuild") {
+                        r.blocked += 1;
+                        r.hits.push((guard::rule(&said), asked.unwrap_or_default()));
                     } else {
-                        &mut r.fails
-                    }) += 1;
+                        r.fails += 1;
+                    }
                 }
+            }
+            "rate_limit_event" if d["rate_limit_info"]["status"] == "rejected" => {
+                r.ended = Some(Ended::Limit);
             }
             "result" => self.result(d),
             _ => {}
@@ -530,6 +571,12 @@ impl Log {
         r.ms = whole(number(d, "duration_ms"));
         r.part = false;
         r.ok = !truthy(d.get("is_error"));
+        let why = Ended::of(d);
+        if r.ok {
+            r.ended = None;
+        } else if !(why == Some(Ended::Error) && r.ended == Some(Ended::Limit)) {
+            r.ended = why;
+        }
         r.helpers = r.helpers.max(new.helpers - old.helpers);
         self.totals.insert(r.session.clone(), new);
         self.open = false;
@@ -578,6 +625,8 @@ impl Log {
                     part: !r.ok && r.ms == 0,
                     live: self.open && i == last,
                     back: BACK.contains(&r.step.as_str()),
+                    hits: r.hits.clone(),
+                    ended: r.ended,
                 }
             })
             .collect()
@@ -949,15 +998,35 @@ impl Usage {
         for (name, tasks) in &groups {
             let n: i64 = tasks.values().flatten().map(|x| x.blocked).sum();
             if n >= 2 {
+                let mut rules: IndexMap<&str, (i64, &str)> = IndexMap::new();
+                for (rule, asked) in tasks.values().flatten().flat_map(|x| &x.hits) {
+                    let e = rules.entry(rule).or_default();
+                    e.0 += 1;
+                    if e.1.is_empty() {
+                        e.1 = asked;
+                    }
+                }
+                rules.sort_by(|_, a, _, b| b.0.cmp(&a.0));
+                let parts = join(
+                    rules.iter().map(|(rule, (n, asked))| {
+                        if asked.is_empty() {
+                            format!("{n} × {rule}")
+                        } else {
+                            format!("{n} × {rule}, such as \"{asked}\"")
+                        }
+                    }),
+                    "; ",
+                );
                 add(
                     "inefficient",
                     format!(
                         "The {} tried {n} things that are not allowed",
                         name.to_lowercase()
                     ),
-                    "The program blocked them, so nothing happened, but each try cost a turn."
-                        .into(),
-                    "Say the rule more plainly in prompts/rules.md.",
+                    format!(
+                        "The program blocked them, so nothing happened, but each try cost a turn. {parts}."
+                    ),
+                    "Say the rule that was hit most more plainly in prompts/rules.md. If the example only reads, the guard is too strict: mend backend/src/guard.rs.",
                     0.02 * n as f64,
                     json!({"role": name}),
                 );
@@ -965,9 +1034,24 @@ impl Usage {
         }
         let cut: Vec<&&Row> = runs.iter().filter(|x| !x.ok && !x.live).collect();
         if !cut.is_empty() {
-            let places: BTreeSet<String> = cut
-                .iter()
-                .map(|x| format!("{} on {}", x.role.to_lowercase(), x.task))
+            let mut reasons: IndexMap<Option<Ended>, (i64, BTreeSet<String>)> = IndexMap::new();
+            for x in &cut {
+                let e = reasons.entry(x.ended).or_default();
+                e.0 += 1;
+                e.1.insert(format!("{} on {}", x.role.to_lowercase(), x.task));
+            }
+            reasons.sort_by(|_, a, _, b| b.0.cmp(&a.0));
+            let parts = join(
+                reasons.iter().map(|(why, (n, places))| {
+                    let why = why.map_or(NO_REASON.0, Ended::label);
+                    format!("{n} × {why} ({})", join(places, ", "))
+                }),
+                "; ",
+            );
+            // The reasons that the user ends a run for share their advice: give it once.
+            let advice: IndexSet<&str> = reasons
+                .keys()
+                .map(|why| why.map_or(NO_REASON.1, Ended::advice))
                 .collect();
             add(
                 "backwards",
@@ -976,8 +1060,8 @@ impl Usage {
                     cut.len(),
                     if cut.len() > 1 { "s were" } else { " was" }
                 ),
-                join(places, ", ") + ".",
-                "Stop building ends agents mid-sentence. Pause building lets them finish their turn first, so nothing is done twice.",
+                format!("{parts}."),
+                &join(advice, " "),
                 cut.iter().map(|x| x.cost).sum::<f64>() + 0.05,
                 json!({}),
             );

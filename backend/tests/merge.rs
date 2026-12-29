@@ -1298,10 +1298,56 @@ fn a_push_can_be_stopped_while_its_conflict_is_settled() {
     assert!(f.skip.is_none() && f.git.since.is_none() && f.status == "approved");
     assert_eq!((w.sent(), w.top(BACKEND)), (String::new(), top));
     w.no_desk();
+    assert_eq!(ended(&w), ["push_stopped"]);
+    // the Usage tab says so at once: the run no longer counts as running
+    w.r.count();
+    let view = w.r.usage_view();
+    let tips: Vec<&str> = view["tips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["detail"].as_str())
+        .collect();
+    assert!(
+        tips.iter()
+            .any(|x| x.contains("ended by Stop the push (conflict settler on MV2-900)")),
+        "{tips:?}"
+    );
+    assert!(
+        !tips.iter().any(|x| x.contains("reason not recorded")),
+        "{tips:?}"
+    );
     // and it can be pushed again
     w.settles(2, "2 and theirs\n");
     w.push(&[BACKEND]);
     assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    assert_eq!(
+        ended(&w),
+        ["push_stopped"],
+        "a run that went well adds none"
+    );
+}
+
+#[test]
+fn closing_midas_during_a_push_is_written_in_the_log() {
+    let w = conflicting();
+    w.push_and_leave();
+    w.r.shutdown();
+    until(&w.r, "the end", 15, || !w.f().git.busy);
+    assert_eq!(ended(&w), ["stopped"]);
+    assert!(!w.r.lock().working());
+}
+
+/// The reasons that the settler's log gives for runs that ended without a good result.
+fn ended(w: &World) -> Vec<String> {
+    let log = w.f().work().join("logs/settler.jsonl");
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|x| serde_json::from_str::<Value>(x).ok()) // the log has empty lines
+        .filter(|x| x["type"] == "autobuild")
+        .filter_map(|x| x["ended"].as_str().map(String::from))
+        .collect()
 }
 
 #[test]
