@@ -573,6 +573,34 @@ pub fn program_runs(s: &State) -> Vec<Row> {
         .collect()
 }
 
+/// The task's documents, as `file` and `name`: its page and the search both list these.
+pub fn docs(f: &Feature) -> Vec<Value> {
+    let work = f.work();
+    let mut docs: Vec<Value> = DOCS
+        .iter()
+        .filter(|(n, _)| work.join(n).metadata().is_ok_and(|m| m.len() > 60))
+        .map(|(n, t)| json!({"file": n, "name": t}))
+        .collect();
+    let mut lanes: Vec<String> = std::fs::read_dir(work.join("lanes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|x| {
+            x.file_name()
+                .to_str()?
+                .strip_suffix(".md")
+                .map(String::from)
+        })
+        .collect();
+    lanes.sort();
+    docs.extend(
+        lanes
+            .iter()
+            .map(|n| json!({"file": format!("lanes/{n}.md"), "name": format!("What {n} did")})),
+    );
+    docs
+}
+
 /// One task's screen: its path with time and tokens per step, crew, inputs, documents and history.
 pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
     let at = ORDER.iter().position(|x| *x == place(f));
@@ -607,29 +635,7 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
                 "fails": mine.iter().map(|x| x.fails).sum::<i64>(), "agents": mine.iter().map(|x| &x.agent).collect::<BTreeSet<_>>()})
         })
         .collect();
-    let work = f.work();
-    let mut docs: Vec<Value> = DOCS
-        .iter()
-        .filter(|(n, _)| work.join(n).metadata().is_ok_and(|m| m.len() > 60))
-        .map(|(n, t)| json!({"file": n, "name": t}))
-        .collect();
-    let mut lanes: Vec<String> = std::fs::read_dir(work.join("lanes"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|x| {
-            x.file_name()
-                .to_str()?
-                .strip_suffix(".md")
-                .map(String::from)
-        })
-        .collect();
-    lanes.sort();
-    docs.extend(
-        lanes
-            .iter()
-            .map(|n| json!({"file": format!("lanes/{n}.md"), "name": format!("What {n} did")})),
-    );
+    let docs = docs(f);
     let gate = f
         .waiting()
         .map(|g| merged(json!(g), json!({"sum": summary(&s.project, f, &g.step)})));
@@ -719,6 +725,36 @@ mod tests {
         assert_eq!(
             ["a.md", "../secret.md", "b.txt", "none.md"].map(|n| document(&f, n)),
             ["A", "Not found.", "Not found.", "Not found."].map(String::from)
+        );
+    }
+
+    #[test]
+    fn documents_are_listed_in_order_and_empty_ones_left_out() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("lanes")).unwrap();
+        let long = "x".repeat(61);
+        for (p, t) in [
+            ("brief.md", long.as_str()),
+            ("plan.md", "short"),
+            ("lanes/M-2.md", "two"),
+            ("lanes/M-1.md", "one"),
+        ] {
+            std::fs::write(d.path().join(p), t).unwrap();
+        }
+        let mut f = Feature::new("A", "t", "", "", &[]);
+        assert_eq!(
+            docs(&f),
+            Vec::<Value>::new(),
+            "a task without a folder has no documents"
+        );
+        f.work = Some(d.path().to_string_lossy().into());
+        assert_eq!(
+            docs(&f),
+            [
+                json!({"file": "brief.md", "name": "Brief"}),
+                json!({"file": "lanes/M-1.md", "name": "What M-1 did"}),
+                json!({"file": "lanes/M-2.md", "name": "What M-2 did"}),
+            ]
         );
     }
 }

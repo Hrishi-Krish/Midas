@@ -252,6 +252,53 @@ fn order_models_and_dependencies() {
 }
 
 #[test]
+fn documents_of_every_task_are_listed_for_the_search() {
+    let w = World::new();
+    let add = |id: &str, file: Option<&str>| {
+        let mut f = Feature::new(id, "T", "Must have", "", &[]);
+        if let Some(file) = file {
+            let dir = w.d.join(format!("docs-{id}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(file), "x".repeat(61)).unwrap();
+            f.work = Some(dir.to_string_lossy().into());
+        }
+        let mut c = w.r.lock();
+        c.s.order.push(id.into());
+        c.s.features.insert(id.into(), f);
+    };
+    add("MV2-001", Some("brief.md"));
+    add("MV2-002", Some("plan.md"));
+    add("MV2-003", Some("brief.md"));
+    add("MV2-010", None);
+    w.r.lock().fm("MV2-003").status = "deleted".into();
+    let all = w.r.docs();
+    let of = |id: &str| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == id)
+            .map(|x| x["docs"].clone())
+    };
+    assert_eq!(
+        of("MV2-001"),
+        Some(json!([{"file": "brief.md", "name": "Brief"}]))
+    );
+    assert_eq!(
+        of("MV2-002"),
+        Some(json!([{"file": "plan.md", "name": "Plan"}]))
+    );
+    assert_eq!(of("MV2-003"), None, "a deleted task is left out");
+    assert_eq!(of("MV2-010"), Some(json!([])), "no folder, no documents");
+    for id in ["MV2-001", "MV2-002", "MV2-010"] {
+        assert_eq!(
+            of(id),
+            Some(w.r.task(id)["docs"].clone()),
+            "the task's page lists the same"
+        );
+    }
+}
+
+#[test]
 fn explain_is_read_only_and_leaves_the_agent_alone() {
     let mut w = World::new();
     w.only(1);

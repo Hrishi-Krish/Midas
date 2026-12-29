@@ -112,6 +112,8 @@ An example with two repositories in one folder:
 
 ## On the page
 
+**Search**, at the top of every page (or ⌘K on macOS, Ctrl+K elsewhere; both work everywhere), finds any task, page or document and does the common things: start or pause building, add a task, open a task's branch in your code editor.
+
 **Dashboard**
 - The strip on top shows what needs you, how many tasks stand where, what was spent today, and your Claude usage. Click a figure to go there.
 - **Needs you** holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. While a task is being built it stands at the side. It takes the big place when something holds up work, when building is paused or off, and for 15 minutes after you pause a task.

@@ -109,9 +109,17 @@ main:focus,main:focus-visible{outline:none}
 [data-shell=mac],[data-shell=mac] body{background:transparent}[data-shell=mac] main{background:var(--bg)}[data-shell=mac] .side{background:color-mix(in srgb,var(--side) 60%,transparent);padding-top:50px}[data-shell=mac][data-full] .side{padding-top:14px}[data-shell=mac][data-theme=contrast] .side{background:var(--side)}
 @media(prefers-reduced-transparency:reduce){[data-shell=mac] .side{background:var(--side)}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
+/* search and commands */
+dialog.pal{padding:0;width:min(640px,94vw);margin-top:10vh;overflow:hidden}.palbox{display:flex;flex-direction:column;max-height:min(70vh,560px)}.palbox input{flex:none;width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;background:none;font-size:17px;padding:14px 18px;outline:0}
+#palist{overflow-y:auto;min-height:0;padding:6px;outline:0}#palist:empty{padding:0}#palist>div{display:flex;gap:10px;align-items:center;padding:7px 12px;border-radius:8px;cursor:default}#palist span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#palist .pt{flex:1 1 auto}#palist .pn{flex:0 1 auto;max-width:50%}#palist .pk{flex:none;width:74px;text-align:right}
+#palist [aria-selected=true]{background:var(--on);color:#fff}#palist [aria-selected=true] .mut{color:inherit}.palsay{padding:10px 18px}.palsay:empty{padding:0}.palfoot{flex:none;padding:7px 18px;border-top:1px solid var(--line)}
+kbd{font:600 11.5px ui-monospace,monospace;border:1px solid var(--line);border-radius:5px;padding:1px 5px;background:var(--sunk);color:var(--mut)}
+/* the buttons wrap before the page's title is squeezed away */
+@media(min-width:641px){.top>div:first-child{min-width:110px}.top .push{flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end}}
+@media(max-width:1180px){#seek kbd{display:none}}@media(max-width:940px){#seek span{display:none}}@media(max-width:640px){#palist .pk{display:none}}
 </style></head><body>
 <nav class="side" aria-label="Midas" data-tauri-drag-region="deep"><div class="brand"><img id="logo" alt=""><div><strong>Midas</strong><span class="mut" id="proj"></span></div></div><div class="tabs" role="tablist" aria-label="Sections" aria-orientation="vertical" id="tabs"></div><div class="foot"><button id="look" title="Appearance"></button></div></nav>
-<header class="top" data-tauri-drag-region="deep"><div><h1 id="title">Midas</h1><div class="stat" id="phase" role="status">Connecting…</div></div><div class="push"><span id="svc" class="row"></span><span id="ctl" class="row"></span></div></header>
+<header class="top" data-tauri-drag-region="deep"><div><h1 id="title">Midas</h1><div class="stat" id="phase" role="status">Connecting…</div></div><div class="push"><button id="seek" title="Search and commands" aria-label="Search" aria-keyshortcuts="Control+K Meta+K"></button><span id="svc" class="row"></span><span id="ctl" class="row"></span></div></header>
 <main id="main" tabindex="-1"><div id="held"></div><div id="banner"></div>
 <div id="p-dash" role="tabpanel" aria-labelledby="tab-dash"><div id="strip" class="strip"></div><div class="deck" id="deck"><section id="need" aria-label="Needs you"></section><section id="work"><div id="now"></div><div id="crewbox"><h2>The crew</h2><div id="legend" class="row"></div><div id="agents" class="crew" style="margin-top:10px"></div></div></section><section id="act"></section></div></div>
 <div id="p-tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden><div class="bar"><span class="seg"><button id="v-board">Board</button><button id="v-list">List</button></span><input type="search" id="find" placeholder="Find a task" aria-label="Find a task"><span id="tiers" class="chips" role="group" aria-label="Filter by priority"></span><span id="auto"></span><button class="p push" id="new">Add a task</button></div><div id="pick" class="card row" hidden></div><div id="tasks"></div></div>
@@ -528,6 +536,47 @@ function looks(){const at=document.activeElement?.id,pick=k=>el('div',{class:'se
 $('look').append(ic('look'),el('span',{},'Appearance'));$('look').onclick=looks
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change',dress);dress()
 document.addEventListener('keydown',e=>{if(e.key===','&&(e.metaKey||e.ctrlKey)){e.preventDefault();looks()}})
+
+// ---- Search and commands on Ctrl or Cmd+K. It uses the shared window, so a command runs only after that has closed. ----
+ICON.search='M10.500 4a6.500 6.500 0 1 0 0 13a6.500 6.500 0 0 0 0-13M15.500 15.500 20 20'
+let DOCS={}   // each task's documents, read when the box opens
+const EDITOR='vs code vscode editor cursor zed sublime'
+// kind and icon, the text, what it does; note is shown beside it, more is only searched, typed means only after typing
+function commands(s){const xs=[],add=(kind,icon,name,run,{note='',more='',heads=[name],typed}={})=>xs.push({key:[kind,name,note].join('|'),kind,icon,name,run,note,more,heads,typed})
+ const f=current==='task'&&s.features.find(x=>x.id===taskId),full=x=>`${x.id} ${x.title}`,latest=x=>S.features.find(y=>y.id===x.id)||x,open=(what,x)=>()=>post({action:'open',what,feature:x.id})
+ if(f){const more=full(f),go={ready:'Start now',paused:'Continue now',skipped:'Continue now',failed:'Try again'}[f.status]
+  if(go)add('This task','play',go,()=>start(latest(f)),{more})
+  if(f.branch){add('This task','link','Open the branch in your code editor',open('editor',f),{more:`${more} ${EDITOR}`});add('This task','link','Open the branch in a terminal',open('terminal',f),{more})}
+  for(const d of T&&T.id===f.id?T.docs:DOCS[f.id]||[])add('This task','doc',d.name,()=>read(f.id,d.file,d.name),{more})}
+ if(s.idle||s.paused)add('Do','play',s.idle?'Start building':'Resume building',()=>post({action:'resume'}));else add('Do','pause','Pause building',()=>post({action:'pause'},pausedMsg))
+ add('Do','plus','Add a task',addTask,{more:'new'});if(s.needs.length)add('Do','you','Go to what needs you',goNeed)
+ for(const[m,l]of[['board','Tasks as a board'],['list','Tasks as a list']])add('Do','tasks',l,()=>{tab('tasks');view(m)})
+ add('Do','look','Appearance',looks,{more:'theme dark light'})
+ for(const k of KEYS)add('Go to',k,TABS[k],()=>tab(k))
+ const rest=s.features.filter(x=>x.status!=='deleted')
+ for(const x of rest)add('Task','tasks',full(x),()=>openTask(x.id),{note:`${FEAT[x.status][1]}, ${x.tier}`,heads:[full(x),x.title]})
+ for(const x of rest)if(x!==f)for(const d of DOCS[x.id]||[])add('Document','doc',d.name,()=>read(x.id,d.file,d.name),{note:full(x)})
+ for(const x of rest)if(x!==f&&x.branch)add('Branch','link','Open in your code editor',open('editor',x),{note:full(x),more:EDITOR,typed:true})
+ return xs}
+// Every word has to occur. First what starts with the text, then where each word starts a word, then the rest. Among equals tasks come first, so that a number or title never marks a command; otherwise the order stays.
+function matches(all,q){if(!q)return all.filter(x=>!x.typed);const ws=q.split(/\s+/),starts=(t,w)=>{for(let i=t.indexOf(w);i>=0;i=t.indexOf(w,i+1))if(!i||!/[\p{L}\p{N}]/u.test(t[i-1]))return true;return false}
+ return all.map(x=>{const t=[x.name,x.more,x.kind==='Task'?'':x.note].join(' ').toLowerCase();return[x,!ws.every(w=>t.includes(w))?-1:x.heads.some(h=>h.toLowerCase().startsWith(q))?0:ws.every(w=>starts(t,w))?1:2]}).filter(x=>x[1]>=0).sort((a,b)=>a[1]-b[1]||(b[0].kind==='Task')-(a[0].kind==='Task')).map(x=>x[0])}
+function palette(){const d=$('dlg');if(d.open){if($('palin'))d.close();return}if(!S||$('tabs').inert)return
+ const s=S,from=document.activeElement?.id;let all=commands(s),shown=[],at=0,todo=null,mouse=null
+ const i=el('input',{id:'palin',type:'text',role:'combobox','aria-label':'Search and commands','aria-controls':'palist','aria-autocomplete':'list',autocomplete:'off',spellcheck:'false',placeholder:'Find a task, a page or something to do'}),ul=el('div',{id:'palist',role:'listbox','aria-label':'Results',tabindex:-1}),say=el('div',{class:'mut palsay',role:'status'})
+ const run=x=>{if(todo)return;todo=x.run;d.close()}
+ const mark=scroll=>{[...ul.children].forEach((e,k)=>e.setAttribute('aria-selected',String(k===at)));const e=ul.children[at];if(e){i.setAttribute('aria-activedescendant',e.id);if(scroll)e.scrollIntoView({block:'nearest'})}else i.removeAttribute('aria-activedescendant')}
+ const over=k=>e=>{const p=e.screenX+','+e.screenY,moved=mouse&&mouse!==p;mouse=p;if(moved&&at!==k){at=k;mark()}}
+ const fill=keep=>{const hits=matches(all,i.value.trim().toLowerCase()),old=keep&&shown[at]?.key,k=hits.findIndex(x=>x.key===old);shown=hits.slice(0,50);if(k>49)shown[49]=hits[k];at=k<0?0:Math.min(k,49)
+  ul.replaceChildren(...shown.map((x,k)=>el('div',{role:'option',id:'pal-'+k,onclick:()=>run(x),onmousemove:over(k)},ic(x.icon),el('span',{class:'pt'},x.name),x.note&&el('span',{class:'mut pn'},x.note),el('span',{class:'mut pk'},x.kind))))
+  const more=hits.length-shown.length;say.textContent=!shown.length?'Nothing found. Try a task number or a word from its title.':more?`${more.toLocaleString()} more. Type to narrow it down.`:'';i.setAttribute('aria-expanded',String(shown.length>0));if(!keep)ul.scrollTop=0;mark(true)}
+ const keys=e=>{if(e.isComposing||e.keyCode===229)return;const by={ArrowDown:1,ArrowUp:-1}[e.key];if(by){e.preventDefault();if(shown.length){at=(at+by+shown.length)%shown.length;mark(true)}}else if(e.key==='Enter'){e.preventDefault();if(!e.repeat&&shown[at])run(shown[at])}}
+ const end=()=>{if(d.open)return;d.removeEventListener('close',end);if(document.activeElement===document.body)(from&&$(from)||$('main')).focus({preventScroll:true});todo?.()}
+ i.oninput=()=>fill();d.addEventListener('close',end)
+ popup(0,el('div',{class:'palbox',onkeydown:keys},i,ul,say,el('div',{class:'mut palfoot'},'↑ ↓ to choose, Enter to go, Esc to close')));d.className='pal';fill();i.focus()
+ get('/docs').then(x=>{DOCS=Object.fromEntries(x.map(t=>[t.id,t.docs]));if(i.isConnected&&d.open){all=commands(s);fill(true)}}).catch(()=>{})}
+$('seek').append(ic('search'),el('span',{},'Search'),el('kbd',{},/Mac/.test(navigator.platform)?'⌘K':'Ctrl K'));$('seek').onclick=palette
+document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&!e.altKey&&e.key?.toLowerCase()==='k'){e.preventDefault();if(!e.repeat)palette()}})
 
 // ---- Frame ----
 const TABS={dash:'Dashboard',tasks:'Tasks',usage:'Usage',services:'Services',events:'Events',help:'Help'},KEYS=Object.keys(TABS)

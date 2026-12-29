@@ -93,6 +93,10 @@ fn starts_answers_and_keeps_its_token_from_the_agents() {
         get(port, "/health", "secret-token"),
         get(port, "/health", "wrong"),
     ];
+    let docs = [
+        get(port, "/docs", "secret-token"),
+        get(port, "/docs", "wrong"),
+    ];
     let check = Command::new(env!("CARGO_BIN_EXE_midas"))
         .args(["check", "--project"])
         .arg(d.join("Mimir"))
@@ -116,6 +120,8 @@ fn starts_answers_and_keeps_its_token_from_the_agents() {
         health[0]
     );
     assert!(health[1].starts_with("HTTP/1.1 403"), "{}", health[1]);
+    assert!(docs[0].starts_with("HTTP/1.1 200"), "{}", docs[0]);
+    assert!(docs[1].starts_with("HTTP/1.1 403"), "{}", docs[1]);
     let said = String::from_utf8_lossy(&check.stdout);
     assert!(said.contains("git: git version"), "{said}");
 }
