@@ -35,6 +35,7 @@ use crate::re;
 use crate::state::{
     Feature, Question, State, Stop, Trail, Unsaved, event_task, keep_newest, stage_step,
 };
+use crate::times;
 use crate::usage::{Found, Task, Usage};
 use crate::util::{self, clock, now, truthy};
 use crate::workspace::Workspace;
@@ -261,6 +262,10 @@ impl Runner {
         let (mut since, mut counted) = (None, false);
         let mut c = self.lock();
         loop {
+            // Before the stop below, so that the wait is also booked when the task ends during it.
+            if let (Some(since), Some(fid)) = (since, fid) {
+                c.hold_up(fid, since);
+            }
             c.halted_now(fid)?;
             let open = c.s.unsaved.is_none()
                 && (!ai || c.s.paused.is_none() && now() >= c.s.limit.until());
@@ -272,17 +277,12 @@ impl Runner {
                     c = self.lock();
                     continue;
                 }
-                if let (Some(since), Some(e)) = (since, fid.and_then(|x| c.fm(x).trail.last_mut()))
-                {
-                    let start = f64::max(since, e.at).max(e.held_to.unwrap_or(0.0));
-                    e.held = Some(e.held.unwrap_or(0.0) + (now() - start).max(0.0));
-                    e.held_to = Some(now());
-                }
                 return Ok(());
             }
             counted = false; // more may have been spent while it waited
             since.get_or_insert_with(now);
-            c = self.nap(c, Duration::from_secs(5));
+            // Short, so that the step's time on the page stands still.
+            c = self.nap(c, Duration::from_secs(1));
         }
     }
 
@@ -554,7 +554,7 @@ impl Runner {
             .collect();
         json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
             "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
-            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
+            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "eta": cur.filter(|f| f.id != "QUEUE").and_then(|f| times::eta(f, &c.s)).map(util::whole), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
     }
 
     /// What the page needs to know about the project.
@@ -755,6 +755,18 @@ impl Core {
         Ok(())
     }
 
+    /// Time held up since `from` is not the step's own. Agents that wait at the same time count once, through `held_to`.
+    fn hold_up(&mut self, fid: &str, from: f64) {
+        let Some(e) = self.fm(fid).trail.last_mut().filter(|e| e.end.is_none()) else {
+            return;
+        };
+        let (start, end) = (from.max(e.at).max(e.held_to.unwrap_or(0.0)), now());
+        if end > start {
+            e.held = Some(e.held.unwrap_or(0.0) + end - start);
+            e.held_to = Some(end);
+        }
+    }
+
     /// What was going on when the program ended cannot go on: say so, and let the user try again.
     fn recover(&mut self) {
         for f in self.s.features.values_mut() {
@@ -850,7 +862,7 @@ impl Core {
     }
 
     fn write(&self) -> std::io::Result<()> {
-        let tmp = self.ctx.data.join("state.tmp");
+        let tmp = self.ctx.state_tmp();
         std::fs::write(&tmp, serde_json::to_vec_pretty(&self.s)?)?;
         std::fs::rename(&tmp, self.ctx.state())
     }

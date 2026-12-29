@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::project::Project;
 use crate::re;
 use crate::skills::{Kind, Place};
-use crate::util::parse_clock;
+use crate::util::{now, parse_clock};
 
 pub type Texts = IndexMap<String, String>;
 
@@ -266,6 +266,9 @@ pub struct Feature {
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub now: bool,
+    /// The user's own notes. Unlike `note`, they must never be given to an agent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memo: String,
     /// Midas added it by itself, out of its "findings" or its "ideas".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<String>,
@@ -447,6 +450,13 @@ pub struct Trail {
     pub bad: Option<Vec<String>>,
 }
 
+impl Trail {
+    /// Seconds the stage took so far, without the time it was held up.
+    pub fn spent(&self) -> f64 {
+        (self.end.unwrap_or_else(now) - self.at - self.held.unwrap_or(0.0)).max(0.0)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ask {
     pub id: String,
@@ -594,7 +604,7 @@ impl Feature {
             slug: slugify(id, title),
             status: "ready".into(),
             seen: "ready".into(),
-            since: Some(crate::util::now()),
+            since: Some(now()),
             stops: stops.to_vec(),
             stage: String::new(),
             depends_on: vec![],
@@ -630,6 +640,7 @@ impl Feature {
             was: None,
             before: None,
             now: false,
+            memo: String::new(),
             made: None,
             land: None,
             other: Map::new(),

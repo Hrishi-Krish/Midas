@@ -539,15 +539,13 @@ fn only_the_services_that_run_are_started_again() {
             port,
             ..Service::default()
         };
+        // Not `-m http.server`: before it listens it looks up the host's name, which
+        // takes longer than the test waits on a computer whose DNS does not answer that.
+        let listen = format!(
+            "exec python3 -c 'import socketserver as s; s.TCPServer.allow_reuse_address = True; s.TCPServer((\"127.0.0.1\", {port}), s.BaseRequestHandler).serve_forever()'"
+        );
         Arc::make_mut(&mut ctx.project).services = vec![
-            service(
-                "web",
-                // Not `http.server`: it looks up the host's name before it listens, which can take longer than this test waits.
-                format!(
-                    "exec python3 -c 'import socketserver as s; s.TCPServer.allow_reuse_address = True; s.TCPServer((\"127.0.0.1\", {port}), s.BaseRequestHandler).serve_forever()'"
-                ),
-                Some(port),
-            ),
+            service("web", listen, Some(port)),
             service("idle", "exec sleep 30".into(), None),
         ];
     });
