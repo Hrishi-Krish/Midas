@@ -103,16 +103,16 @@ fn opens_the_browser_signed_in() {
     let w = World::new();
     let (a, b) = (task("A", w.d.path()), task("B", w.d.path()));
     up(&w.d.path().join("A"));
-    for (before, place) in ["dev", "try"].into_iter().enumerate() {
+    for (opened, place) in (1..).zip(["dev", "try"]) {
         assert_eq!(
             sign_in(&w.ctx, Some(&a), Some(&b), place, "l@example.com").unwrap(),
             None
         );
-        // The browser is started, not waited for. The next one must not overtake it.
-        let end = Instant::now() + Duration::from_secs(20);
-        while w.lines("opened").len() <= before {
-            assert!(Instant::now() < end, "nothing was opened for {place}");
-            std::thread::sleep(Duration::from_millis(10));
+        // The browser is started, not waited for: without this the second can write before the first.
+        let end = Instant::now() + Duration::from_secs(20); // a busy computer may take a while
+        while w.lines("opened").len() < opened {
+            assert!(Instant::now() < end, "no browser was opened for {place}");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     assert_eq!(

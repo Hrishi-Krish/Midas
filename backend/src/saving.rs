@@ -1,6 +1,8 @@
-//! Committing and pushing a task from the page. A commit stays on this computer until the user pushes it. Before a push, the latest of the branch the work is meant for is merged into the task's own branch. Nothing here merges the other way, forces or opens a merge request.
+//! The git steps of a task: committing and pushing. A commit stays on this computer until it is pushed. Before a push, the latest of the branch the work is meant for is merged into the task's own branch.
+//! Only for *Review and merge for me* is the task's branch also merged into that branch. Nothing here forces or opens a merge request.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -8,12 +10,13 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::conflict::Conflict;
 use crate::envs::{keep_out, web_url};
 use crate::process::{EnvError, Out, Res, capture};
 use crate::project::{Server, host};
 use crate::re;
 use crate::state::{Env, Feature, Tally, Texts};
-use crate::util::{capital, encode, head as first, tail};
+use crate::util::{capital, encode, head as first, realpath, tail};
 
 /// Characters of one file's changes that the page shows.
 const SHOWN: usize = 60_000;
@@ -30,6 +33,17 @@ fn run(
     input: Option<&str>,
     limit: u64,
 ) -> Res<Out> {
+    run_in(&env.repo(repo), args, extra, input, limit)
+}
+
+/// [`run`] in any folder of a repo.
+pub(crate) fn run_in(
+    dir: &Path,
+    args: &[&str],
+    extra: Extra,
+    input: Option<&str>,
+    limit: u64,
+) -> Res<Out> {
     let mut c = Command::new("git");
     c.args([
         "--no-optional-locks",
@@ -38,7 +52,7 @@ fn run(
         "core.quotepath=off",
         "-C",
     ])
-    .arg(env.repo(repo))
+    .arg(dir)
     .args(args);
     c.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
@@ -319,6 +333,41 @@ fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
         .collect()
 }
 
+/// What is different between two folders. Works in a repo of its own, so neither folder is touched.
+pub fn between(was: &Path, now: &Path) -> Res<Vec<Row>> {
+    let tmp = tempfile::tempdir()?;
+    let go = |at: &Path, index: &str, args: &[&str]| -> Res<String> {
+        let mut c = Command::new("git");
+        c.args(["-c", "core.quotepath=off", "-c", "core.autocrlf=false"])
+            .args(args)
+            .current_dir(at)
+            .env("GIT_DIR", tmp.path().join("repo"))
+            .env("GIT_WORK_TREE", at)
+            .env("GIT_INDEX_FILE", tmp.path().join(index));
+        let r = capture(c, None, false, Duration::from_secs(60))?;
+        if r.ok {
+            Ok(r.out)
+        } else {
+            Err(EnvError(r.err))
+        }
+    };
+    go(tmp.path(), "x", &["init", "-q"])?;
+    let tree = |at: &Path, index: &str| -> Res<String> {
+        go(at, index, &["add", "--all", "--force", "."])?;
+        Ok(go(at, index, &["write-tree"])?.trim().into())
+    };
+    let (a, b) = (tree(was, "a")?, tree(now, "b")?);
+    let diff = |more: &[&str]| {
+        let how = ["diff", "--no-renames", "--no-ext-diff", "--no-color"];
+        go(now, "b", &[&how, more, &[a.as_str(), b.as_str()]].concat())
+    };
+    Ok(split(
+        &diff(&["--name-status", "-z"])?,
+        &diff(&["--numstat", "-z"])?,
+        &diff(&[])?,
+    ))
+}
+
 #[derive(Debug)]
 pub struct Pending {
     pub files: Vec<Row>,
@@ -412,7 +461,7 @@ fn message(env: &Env, repo: &str, sha: &str) -> Res<String> {
         .into())
 }
 
-fn on_branch(env: &Env, repo: &str) -> Res<()> {
+pub(crate) fn on_branch(env: &Env, repo: &str) -> Res<()> {
     if git(env, repo, &["branch", "--show-current"])?.trim() == env.branch {
         return Ok(());
     }
@@ -518,9 +567,20 @@ fn newest(env: &Env, repo: &str) -> Res<String> {
         .into())
 }
 
+/// What came of merging the latest target branch into the task's branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pulled {
+    /// Everything was in it already.
+    Same,
+    /// The merge commit.
+    Merged(String),
+    /// Both changed the same places. Nothing was done.
+    Conflict(Conflict),
+}
+
 /// Merge the latest of the branch this work is meant for into the task's branch, which the user saw at `sha`.
-/// Returns the merge commit, or None if everything was in it already. If it cannot be merged, the files stay as they were.
-pub fn pull(env: &mut Env, repo: &str, sha: &str) -> Res<Option<String>> {
+/// If it cannot be merged, the files stay as they were.
+pub fn pull(env: &mut Env, repo: &str, sha: &str) -> Res<Pulled> {
     on_branch(env, repo)?;
     let new = newest(env, repo)?;
     if head(env, repo)? != sha {
@@ -528,44 +588,49 @@ pub fn pull(env: &mut Env, repo: &str, sha: &str) -> Res<Option<String>> {
             "Something was committed in the meantime, so nothing was pushed. Look again before you push.".into(),
         ));
     }
-    let merged = if is_in(env, repo, &new, "HEAD")? {
-        None
-    } else {
-        merge(env, repo, &new)?;
-        Some(head(env, repo)?)
-    };
-    let ours = is_in(env, repo, &env.start(repo), &new)?;
+    if is_in(env, repo, &new, "HEAD")? {
+        took_in(env, repo, &new, None)?;
+        return Ok(Pulled::Same);
+    }
+    if let Some(conflict) = merge(env, repo, &new)? {
+        return Ok(Pulled::Conflict(conflict));
+    }
+    let merged = head(env, repo)?;
+    took_in(env, repo, &new, Some(&merged))?;
+    Ok(Pulled::Merged(merged))
+}
+
+/// Remember that the task's branch holds `new` of the target branch, through the commit `merged` if it was not there yet.
+pub fn took_in(env: &mut Env, repo: &str, new: &str, merged: Option<&str>) -> Res<()> {
+    let ours = is_in(env, repo, &env.start(repo), new)?;
     let start = env.start.get_or_insert_with(|| env.bases.clone());
     // From here on, what came in with the merge does not count as the task's own changes.
     // A task that is built on another one keeps its start, which is not in that branch yet.
     if ours {
-        start.insert(repo.into(), new);
+        start.insert(repo.into(), new.into());
     }
-    if let Some(sha) = &merged {
-        env.bases.insert(repo.into(), sha.clone());
+    if let Some(sha) = merged {
+        env.bases.insert(repo.into(), sha.into());
     }
-    Ok(merged)
+    Ok(())
 }
 
-fn merge(env: &Env, repo: &str, new: &str) -> Res<()> {
+/// Returns the conflict if there is one. Then, and after an error, the files are as they were.
+fn merge(env: &Env, repo: &str, new: &str) -> Res<Option<Conflict>> {
     let name = aim(env, repo);
     let text = format!("Merge branch '{name}' into {}", env.branch);
-    let args = ["merge", "-q", "--no-ff", "-m", &text, new];
+    // --ff: a branch without commits of its own only moves forward, so merging it into the target adds nothing
+    let args = ["merge", "-q", "--ff", "-m", &text, new];
     let r = run(env, repo, &args, &[], None, 300)?;
     if r.ok {
-        return Ok(());
+        return Ok(None);
     }
-    let both = git(env, repo, &["diff", "--name-only", "--diff-filter=U"])?;
-    let all: Vec<&str> = both.lines().collect();
-    let mut both = all
-        .iter()
-        .take(NAMED)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if all.len() > NAMED {
-        let _ = write!(both, " and {} more", all.len() - NAMED);
-    }
+    let both = git(env, repo, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
+    let files: Vec<String> = both
+        .split('\0')
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect();
     if run(
         env,
         repo,
@@ -578,13 +643,23 @@ fn merge(env: &Env, repo: &str, new: &str) -> Res<()> {
     {
         git(env, repo, &["merge", "--abort"])?;
     }
-    let why = if !both.is_empty() {
-        format!(
-            "The latest {name} and this task changed the same places in {both}. Merge {} into {} in the task's folder, for example from the Terminal button, settle these files and commit. Then push again.",
+    if !files.is_empty() {
+        let mut both = files[..files.len().min(NAMED)].join(", ");
+        if files.len() > NAMED {
+            let _ = write!(both, " and {} more", files.len() - NAMED);
+        }
+        let why = format!(
+            "The latest {name} and this task changed the same places in {both}. Merge {} into {} in the task's folder, for example from the Terminal button, settle these files and commit. Then push again.\nNothing was pushed, and the task's files are as they were.",
             env.target(repo),
             env.branch
-        )
-    } else if r.err.contains("would be overwritten") {
+        );
+        return Ok(Some(Conflict {
+            new: new.into(),
+            files,
+            why,
+        }));
+    }
+    let why = if r.err.contains("would be overwritten") {
         format!(
             "The latest {name} also changes files that are not committed here. Commit them first, then push again.\n{}",
             tail(r.err.trim(), 600)
@@ -635,6 +710,201 @@ pub fn push(env: &Env, repo: &str, sha: &str, server: &str) -> Res<Option<String
             .last()
             .map(|m| m.as_str().into()),
     )
+}
+
+/// How merging a task's branch into the branch it is meant for went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Landed {
+    /// The commit on that branch that holds the work.
+    In(String),
+    /// That branch has something the task's branch lacks. Nothing was done.
+    Moved,
+    /// Why it was not accepted. Nothing was done.
+    Refused(String),
+}
+
+/// What a commit's files are, whatever its history.
+pub fn tree(env: &Env, repo: &str, sha: &str) -> Res<String> {
+    let of = format!("{sha}^{{tree}}");
+    Ok(git(env, repo, &["rev-parse", "--verify", &of])?
+        .trim()
+        .into())
+}
+
+/// Whether the branch this work is meant for comes from a server.
+pub fn remote(env: &Env, repo: &str) -> bool {
+    env.target(repo).starts_with("origin/")
+}
+
+/// The newest commit of the branch this work is meant for, if it holds `sha`.
+pub fn landed(env: &Env, repo: &str, sha: &str) -> Res<Option<String>> {
+    let new = newest(env, repo)?;
+    Ok(is_in(env, repo, sha, &new)?.then_some(new))
+}
+
+/// Where a local branch points, if there is one.
+fn local(env: &Env, repo: &str, name: &str) -> Res<Option<String>> {
+    let at = format!("refs/heads/{name}^{{commit}}");
+    let args = ["rev-parse", "-q", "--verify", &at];
+    let r = run(env, repo, &args, &[], None, 60)?;
+    Ok(r.ok.then(|| r.out.trim().into()))
+}
+
+/// The folder where a local branch is checked out, if it is.
+fn checked_out(env: &Env, repo: &str, name: &str) -> Res<Option<PathBuf>> {
+    let list = git(env, repo, &["worktree", "list", "--porcelain"])?;
+    let wanted = format!("branch refs/heads/{name}");
+    Ok(list
+        .split("\n\n")
+        .find(|block| block.lines().any(|x| x == wanted))
+        .and_then(|block| block.lines().find_map(|x| x.strip_prefix("worktree ")))
+        .map(|x| realpath(Path::new(x))))
+}
+
+/// Move the files and the branch checked out in `dir` forward to `to`, if nothing there is in the way.
+fn fast_forward(dir: &Path, to: &str) -> Res<Out> {
+    let args = [
+        "-c",
+        "merge.autostash=false",
+        "merge",
+        "-q",
+        "--ff-only",
+        to,
+    ];
+    run_in(dir, &args, &[], None, 300)
+}
+
+/// How many commits the local target branch has that the server lacks. 0 without a server or a local branch.
+pub fn ahead(env: &Env, repo: &str) -> Res<usize> {
+    let name = aim(env, repo);
+    if !remote(env, repo) || local(env, repo, name)?.is_none() {
+        return Ok(0);
+    }
+    let span = format!("{}..refs/heads/{name}", newest(env, repo)?);
+    let count = git(env, repo, &["rev-list", "--count", &span])?;
+    let count = count.trim();
+    count
+        .parse()
+        .map_err(|_| EnvError(format!("git counted the commits as \"{count}\".")))
+}
+
+/// Merge the task's branch at `sha` into the branch it is meant for, with a merge commit that has that branch first
+/// and exactly the files of `sha`. Only if `sha` already holds everything that branch has. Never forces.
+/// Without a server, the local branch is that branch, and the folder that has it checked out gets the files.
+pub fn land(env: &Env, repo: &str, sha: &str) -> Res<Landed> {
+    let new = newest(env, repo)?;
+    if is_in(env, repo, sha, &new)? {
+        return Ok(Landed::In(new));
+    }
+    if !is_in(env, repo, &new, sha)? {
+        return Ok(Landed::Moved);
+    }
+    let name = aim(env, repo);
+    let text = format!("Merge branch '{}' into {name}", env.branch);
+    let files = format!("{sha}^{{tree}}");
+    let args = ["commit-tree", &files, "-p", &new, "-p", sha, "-m", &text];
+    let commit = git(env, repo, &args)?.trim().to_string();
+    let to = format!("refs/heads/{name}");
+    if remote(env, repo) {
+        let spec = format!("{commit}:{to}");
+        let r = run(env, repo, &["push", "origin", &spec], &[], None, 300)?;
+        return Ok(if r.ok {
+            Landed::In(commit)
+        } else if re!(r"non-fast-forward|fetch first|cannot lock ref|incorrect old value")
+            .is_match(&r.err)
+        {
+            Landed::Moved
+        } else {
+            Landed::Refused(tail(r.err.trim(), 800).into())
+        });
+    }
+    let r = match checked_out(env, repo, name)? {
+        Some(dir) => fast_forward(&dir, &commit)?,
+        None => run(
+            env,
+            repo,
+            &["update-ref", &to, &commit, &new],
+            &[],
+            None,
+            60,
+        )?,
+    };
+    Ok(if r.ok {
+        Landed::In(commit)
+    } else if local(env, repo, name)?.is_some_and(|x| x != new) {
+        Landed::Moved
+    } else {
+        Landed::Refused(tail(r.err.trim(), 800).into())
+    })
+}
+
+/// What became of the user's local copy of the target branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Local {
+    /// The user's checkout is on the target branch and holds the commit.
+    pub files: bool,
+    /// A sentence about what was not updated, and why.
+    pub note: Option<String>,
+}
+
+/// Bring the local target branch forward to `to`. `own` is the user's checkout of the repo: its files change only
+/// if it is on that branch and nothing is in the way. A branch with commits of its own stays where it is.
+pub fn forward(env: &Env, repo: &str, own: &Path, to: &str) -> Res<Local> {
+    let name = aim(env, repo);
+    let Some(old) = local(env, repo, name)? else {
+        return Ok(Local {
+            files: false,
+            note: None,
+        });
+    };
+    let at = checked_out(env, repo, name)?;
+    let here = at.as_deref() == Some(realpath(own).as_path());
+    let mut holds = is_in(env, repo, to, &old)?;
+    let mut note = None;
+    if !holds {
+        if !is_in(env, repo, &old, to)? {
+            note = Some(format!(
+                "Your {name} in {repo} has commits of its own, so it was not updated."
+            ));
+        } else if here {
+            let r = fast_forward(own, to)?;
+            holds = r.ok;
+            if !r.ok {
+                let in_the_way = re!(r"would be overwritten|unmerged|not concluded|MERGE_HEAD");
+                note = Some(if in_the_way.is_match(&r.err) {
+                    format!(
+                        "Your checkout of {repo} has changes in the way, so it was not updated."
+                    )
+                } else {
+                    format!(
+                        "Your checkout of {repo} could not be updated. {}",
+                        tail(r.err.trim(), 600)
+                    )
+                });
+            }
+        } else if at.is_some() {
+            note = Some(format!(
+                "Your {name} in {repo} is checked out in another folder, so it was not updated."
+            ));
+        } else {
+            let branch = format!("refs/heads/{name}");
+            git(env, repo, &["update-ref", &branch, to, &old])?;
+            holds = true;
+        }
+    }
+    let files = here && holds;
+    let has = ["merge-base", "--is-ancestor", to, "HEAD"];
+    if note.is_none() && !files && !run_in(own, &has, &[], None, 60)?.ok {
+        let on = run_in(own, &["branch", "--show-current"], &[], None, 60)?.out;
+        let on = match on.trim() {
+            "" => format!("is not on {name}"),
+            x => format!("is on {x}"),
+        };
+        note = Some(format!(
+            "Your checkout of {repo} {on}, so its files were not updated."
+        ));
+    }
+    Ok(Local { files, note })
 }
 
 /// The changes as text for whoever drafts the message: every file by name, long ones cut.

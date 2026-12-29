@@ -89,6 +89,9 @@ pub struct Project {
     /// Run each time before a copy's services start.
     #[serde(skip_serializing_if = "bare")]
     pub before_services: Vec<String>,
+    /// Run in the task's folder after Midas has merged it, such as building and installing the project.
+    #[serde(skip_serializing_if = "bare")]
+    pub after_merge: Vec<String>,
     #[serde(skip_serializing_if = "bare")]
     pub services: Vec<Service>,
     /// The service whose address is opened. Without one, the last that has a port.
@@ -639,8 +642,11 @@ mod tests {
             (&*p.name, &*p.repos[0].id, &*p.base()),
             ("N", "QQ", "trunk")
         );
+        let p = try_it(r#"{"repos": [{"key": "a"}], "after_merge": ["make install"]}"#).unwrap();
+        assert_eq!(p.after_merge, ["make install"]);
         for (text, part) in [
             (r#"{"repo": []}"#, "unknown field"),
+            (r#"{"after_merged": []}"#, "unknown field"),
             (r#"{"repos": [{"key": "b"}]}"#, "not a git repository"),
             (
                 r#"{"repos": [{"key": "a", "id": "a1"}]}"#,

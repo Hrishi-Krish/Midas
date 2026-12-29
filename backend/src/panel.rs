@@ -11,11 +11,16 @@ use crate::state::{Feature, State};
 use crate::usage::{Row, Tokens};
 use crate::util::{count, field, first, head, list, merged, now, round, strings, whole};
 
-const ROLE: [(&str, &str, &str); 4] = [
+const ROLE: [(&str, &str, &str); 6] = [
     (
         "triage",
         "Queue planner",
         "Puts the features in a sensible build order",
+    ),
+    (
+        "ideas",
+        "Idea finder",
+        "Looks for the next things worth building, in auto mode",
     ),
     (
         "brainstorm",
@@ -31,6 +36,11 @@ const ROLE: [(&str, &str, &str); 4] = [
         "tester",
         "Tester",
         "Writes test_cases.md and tries the task on a local build",
+    ),
+    (
+        "reviewer",
+        "Reviewer",
+        "Reads all changes before they are merged",
     ),
 ];
 /// Steps without AI.
@@ -144,10 +154,7 @@ fn lanes_of(p: &Project, f: &Feature, r: usize) -> Vec<Lane> {
 
 fn describe(p: &Project, work: Option<&str>, name: &str, lanes: &[Lane]) -> (String, String) {
     let kind = name.split('-').next().unwrap_or(name);
-    if let Some(r) = ROLE
-        .iter()
-        .find(|r| r.0 == name || r.0 == "tester" && kind.starts_with("tester"))
-    {
+    if let Some(r) = ROLE.iter().find(|r| r.0 == name || r.0 == kind) {
         return (r.1.into(), r.2.into());
     }
     let side = p.of_agent(name).map_or("Project", |r| &r.name);
@@ -192,6 +199,8 @@ fn owner(key: &str, fixers: &IndexMap<&str, String>, tester: &str) -> Option<Str
         "spec" => Some("brainstorm".into()),
         "plan" | "decide" => Some("planner".into()),
         "triage" => Some("triage".into()),
+        "ideas" => Some("ideas".into()),
+        "review" => key.split_once('-').map(|x| format!("reviewer-{}", x.1)),
         _ => None,
     }
 }
@@ -235,7 +244,7 @@ pub fn agents(f: &Feature, s: &State, logs: &Logs) -> Vec<Value> {
         "build" | "checks" => fixers.values().any(|x| x == n),
         _ => false,
     };
-    let over = f.is(&["built", "approved", "merged", "already_done", "deleted"]);
+    let over = f.landing() || f.is(&["built", "approved", "merged", "already_done", "deleted"]);
     let mail = |n: &str| f.mail.get(n).map_or(0, Vec::len);
     let mut out = vec![];
     for (n, a) in &f.agents {
@@ -253,7 +262,7 @@ pub fn agents(f: &Feature, s: &State, logs: &Logs) -> Vec<Value> {
             )
         } else if a.status == "working" {
             ("working", String::new())
-        } else if over {
+        } else if over && !(f.landing() && pending.contains(n)) {
             ("finished", String::new())
         } else if pending.contains(n) {
             (
@@ -317,7 +326,7 @@ pub fn open(state: &str) -> bool {
 
 /// Where a task stands in ORDER.
 pub fn place(f: &Feature) -> &str {
-    if f.is(&["built", "approved", "merged"]) {
+    if f.landing() || f.is(&["built", "approved", "merged"]) {
         return "review";
     }
     if let Some(g) = f.waiting() {
@@ -480,6 +489,34 @@ pub fn needs(s: &State) -> Vec<Value> {
             );
         } else if f.status == "failed" {
             add("failed", true, Some(f), &f.note, f.since, json!({}));
+        } else if let Some((land, stop)) = f
+            .land
+            .as_ref()
+            .and_then(|l| Some((l, l.stop.as_ref()?)))
+            .filter(|_| f.status != "deleted")
+        {
+            // it stands for the review, save, push and merge entries
+            let must = land
+                .review
+                .as_ref()
+                .filter(|_| stop.step == "review")
+                .map(|x| x.must.clone())
+                .unwrap_or_default();
+            let links = f
+                .git
+                .sum
+                .as_ref()
+                .filter(|_| ["push", "merge"].contains(&stop.step.as_str()))
+                .map(|x| x.links.clone())
+                .unwrap_or_default();
+            add(
+                "land",
+                true,
+                Some(f),
+                &stop.text,
+                Some(stop.at),
+                json!({"step": stop.step, "must": must, "links": links}),
+            );
         } else if let Some(e) = f.git.error.values().next().filter(|_| approved) {
             add("push", true, Some(f), e, f.git.at, json!({}));
         } else if let Some(n) = sum.filter(|n| !f.git.busy && (n.left > 0 || n.local > 0)) {
@@ -590,7 +627,7 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
                 "checks" => (&["fix"], &["checks", "fix"]),
                 "test" => (&["test", "retest"], &["test"]),
                 "setup" => (&[], &["setup"]),
-                _ => (&[], &["review"]),
+                _ => (&["review", "settle"], &["review", "land"]),
             };
             let mine: Vec<&&Row> = runs.iter().filter(|x| kinds.contains(&x.step.as_str())).collect();
             let time: f64 = f.trail.iter().filter(|t| own.contains(&t.step.as_str())).map(|t| t.end.unwrap_or_else(now) - t.at - t.held.unwrap_or(0.0)).sum();
@@ -642,7 +679,12 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
         .filter(|(_, a)| a.session.is_some())
         .map(|(n, _)| json!({"name": n, "title": title(&s.project, n), "memory": memory(runs, n)}))
         .collect();
-    json!({"id": f.id, "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": docs, "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
+    let mut land = json!(f.land);
+    if let Some(x) = land.as_object_mut() {
+        x.remove("print");
+        x.remove("program");
+    }
+    json!({"id": f.id, "land": land, "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": docs, "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
         "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
         "events": s.events.iter().filter(|e| e.get(18..).is_some_and(|x| x.starts_with(&f.id))).collect::<Vec<_>>(), "tips": []})
 }
