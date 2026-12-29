@@ -55,6 +55,8 @@ fn main() {
     let sid = after("--resume").or_else(|| after("--session-id")).unwrap();
     emit(json!({"type": "system", "subtype": "init", "session_id": sid}));
     let msg = heard();
+    // every call in full, so a test can tell what an agent was never told
+    note(sc.join("told.log"), json!({"args": args[1..], "msg": msg}));
     if has("--tools") {
         // a question from the user: read-only, and never the original conversation
         note(sc.join("asks.log"), json!({"args": args[1..], "msg": msg}));

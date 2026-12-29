@@ -196,7 +196,8 @@ impl Runner {
         all.map(one).collect::<Vec<_>>().join("\n")
     }
 
-    /// What agents may read without asking, and what never. The user's own .env files may hold real passwords.
+    /// What agents may read without asking, and what never. The user's own .env files may hold real passwords,
+    /// and the task list holds the user's private notes.
     pub(super) fn may_read(&self) -> (Vec<String>, Vec<String>) {
         let ctx = &self.ctx;
         let rule = |at: &std::path::Path, more: &str| format!("Read(/{}{more})", os::rule_path(at));
@@ -207,6 +208,7 @@ impl Runner {
             .map(|r| rule(&ctx.repo(r).join(".env"), ""))
             .collect();
         never.push(rule(&ctx.url_file, ""));
+        never.extend([ctx.state(), ctx.state_tmp()].map(|x| rule(&x, "")));
         let allowed = [rule(&ctx.root, "/**"), rule(&ctx.project.dir, "/**")];
         (allowed.into(), never)
     }

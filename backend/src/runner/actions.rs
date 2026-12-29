@@ -16,6 +16,8 @@ use crate::util::{capital, field, head, now, strings, tail, truthy, which};
 type Job = Box<dyn FnOnce() -> Res<(bool, String)> + Send>;
 
 const NOT_NOW: &str = "That is not possible right now.";
+/// The longest notes a task keeps, in characters. The box on the page stops at the same number.
+const MEMO_MAX: usize = 20_000;
 
 impl Runner {
     pub fn action(self: &Arc<Self>, d: &Value) -> Result<Refused, String> {
@@ -123,6 +125,16 @@ impl Runner {
             ("undo", Some(f)) => return Ok(c.undo(f, &field(d, "repo"), &field(d, "sha"))),
             ("push", Some(f)) => return Ok(self.push(c, f, &d["shas"])),
             ("draft", Some(f)) => return Ok(self.draft(c, f, &d["repos"])),
+            ("memo", Some(f)) => {
+                // as typed, so not the trimmed `text`
+                let Some(memo) = d["text"].as_str() else {
+                    return Ok(Some(NOT_NOW.into()));
+                };
+                if memo.chars().count() > MEMO_MAX {
+                    return Ok(Some("Your notes can be at most 20,000 characters.".into()));
+                }
+                c.fm(f).memo = memo.into();
+            }
             ("alerts", _) => c.s.alerts = truthy(d.get("on")),
             ("auto", _) => c.s.auto = truthy(d.get("on")),
             ("revise", Some(f)) if !text.is_empty() => {

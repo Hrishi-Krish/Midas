@@ -119,7 +119,7 @@ main:focus,main:focus-visible{outline:none}
 <div id="p-services" role="tabpanel" aria-labelledby="tab-services" hidden><div id="where"></div><div id="health"></div><div id="services"></div><div class="card"><div class="row"><h3>Logs</h3><span class="seg" id="logpick"></span><span class="mut push">Newest at the bottom</span></div><pre id="log" tabindex="0" aria-label="Service log"></pre></div><p class="mut">Closing this window leaves the program running. <button id="quit">Close Midas completely</button></p></div>
 <div id="p-events" role="tabpanel" aria-labelledby="tab-events" hidden><div id="events" class="card"></div></div>
 <div id="p-help" role="tabpanel" aria-labelledby="tab-help" hidden><div id="help"></div></div>
-<div id="p-task" hidden><div id="t-head"></div><div id="t-ask"></div><div class="task"><div><h2>Steps</h2><div id="t-hint"></div><ol class="way" id="t-way"></ol></div><div><div id="t-git"></div><div id="t-talk" class="card"></div><div id="t-side"></div></div><div><h2>Agents</h2><div id="t-agents" class="crew"></div><div id="t-more"></div></div></div></div>
+<div id="p-task" hidden><div id="t-head"></div><div id="t-ask"></div><div class="task"><div><h2>Steps</h2><div id="t-hint"></div><ol class="way" id="t-way"></ol></div><div><div id="t-git"></div><div id="t-talk" class="card"></div><div id="t-side"></div></div><div><h2>Agents</h2><div id="t-agents" class="crew"></div><div id="t-memo"></div><div id="t-more"></div></div></div></div>
 </main><dialog id="dlg"></dialog><div id="toast" role="status"></div>
 <script>
 const $=i=>document.getElementById(i),token=location.hash.slice(1)
@@ -339,7 +339,7 @@ const IDS=Object.keys(STEP),SAY={done:'Done',now:'Working on it now',you:'Waitin
 const path=(states)=>el('ol',{class:'path'},IDS.map((k,i)=>el('li',{class:'s-'+states[k],'aria-current':['now','you'].includes(states[k])?'step':null},el('div',{},el('span',{class:'hex'},states[k]==='done'?ic('check'):states[k]==='you'?'!':String(i+1))),STEP[k][0])))
 const branchLine=f=>el('p',{},'Branch: ',f.branch?el('code',{style:'font-size:14px;font-weight:600;color:var(--teal)'},f.branch):el('span',{class:'mut'},'made when it starts'))
 // Nothing typed for one task may show up under another.
-const emptyTask=()=>{T=null;for(const k in seen)if(k.startsWith('t-'))delete seen[k];for(const k of['t-git','t-hint','t-head','t-ask','t-way','t-side','t-agents','t-more','t-talk'])$(k).replaceChildren()}
+const emptyTask=()=>{keepMemos();T=null;for(const k in seen)if(k.startsWith('t-'))delete seen[k];for(const k of['t-git','t-hint','t-head','t-ask','t-way','t-side','t-agents','t-memo','t-more','t-talk'])$(k).replaceChildren()}
 let toTalk=false
 function openTask(id,talk){if($('dlg').open)$('dlg').close();if(taskId!==id)emptyTask();taskId=id;toTalk=!!talk;show('task');$('main').scrollTop=0}
 // The user did a step without the agents. Says what else that covers and what happens next, and starts nothing.
@@ -378,8 +378,31 @@ function task(s){const f=s.features.find(x=>x.id===taskId),t=T;if(!f||!t||t.id!=
  draw('t-git',[t.git,st,f.branch],()=>t.git?gitCard(f,t.git):[])
  talk(f,t,st,live)
  crew('t-agents',t.agents,'No agent has worked on this yet.')
+ memo(f,t)
  draw('t-more',[t.decisions,t.asked,t.events.length],()=>[t.decisions.length>0&&el('details',{class:'card',id:'tdec'},el('summary',{},`${many(t.decisions.length,'choice')} the agents made`),el('ul',{},t.decisions.map(d=>el('li',{},named(d))))),t.asked.length>0&&el('details',{class:'card',id:'task-q'},el('summary',{},`${many(t.asked.length,'question')} asked`),t.asked.map(q=>el('p',{},el('strong',{},q.question),' ',q.answer?`${q.state==='auto'?'No reply, so it went with':'You said'}: ${q.answer}`:'No answer yet.'))),
   t.events.length>0&&el('details',{class:'card',id:'thist'},el('summary',{},'History'),t.events.slice().reverse().map(e=>el('p',{class:'mut'},e.slice(5,16)+' '+cap(named(e.slice(18).replace(/^\S+?:? /,''))))))])}
+
+// ---- The user's own notes on a task. Agents never get them. ----
+// By task: text not saved yet (null if none), the last text saved, and whether the next answer may be older than that save.
+const MEMO={},memoOf=id=>MEMO[id]??={text:null,kept:'',late:false,timer:0,busy:false,n:0,say:''}
+const sayMemo=id=>{if($('memo')?.dataset.task===id)$('memosay').textContent=MEMO[id].say}
+// One save at a time, so that an older one cannot overtake. When the page is left there is no time to wait.
+async function keepMemo(id,leaving){const m=memoOf(id);clearTimeout(m.timer);m.timer=0;if(m.text===null||m.busy&&!leaving)return
+ const text=m.text,n=++m.n,body=JSON.stringify({action:'memo',feature:id,text});let why;m.busy=true
+ try{const r=await fetch('/api',{method:'POST',keepalive:!!leaving&&new Blob([body]).size<6e4,headers:{'X-Token':token},body}),d=await r.json();why=r.status===403?'This window has an old key. Copy your text, then close the window and open Midas again.':d.error||(r.ok?'':'Midas did not accept it.')}catch{why='Not connected.'}
+ if(n!==m.n)return
+ m.busy=false;if(!why){m.kept=text;m.late=true;if(m.text===text)m.text=null}
+ m.say=why?'Not saved. '+why:m.text===null?'Saved':'';sayMemo(id)
+ if(m.text!==null&&m.text!==text&&!m.timer)keepMemo(id)}
+const keepMemos=leaving=>{for(const id in MEMO)keepMemo(id,leaving)}
+addEventListener('pagehide',()=>keepMemos(true));document.addEventListener('visibilitychange',()=>document.hidden&&keepMemos(true))
+// Runs at every refresh. A box with the focus or with unsaved text is left alone.
+function memo(f,t){const id=f.id,m=memoOf(id),now=m.late?m.kept:t.memo||'';m.late=false;let box=$('memo')
+ if(box?.dataset.task!==id){if(m.text===null)m.say=''
+  box=el('textarea',{id:'memo','data-task':id,rows:4,maxlength:20000,'aria-label':'Your notes','aria-describedby':'memofor',placeholder:'What to check, who asked for it, a link…',onblur:()=>keepMemo(id),oninput:e=>{m.text=e.target.value;m.say=m.text.length>=20000?'The box is full: 20,000 characters.':'';sayMemo(id);clearTimeout(m.timer);m.timer=setTimeout(()=>keepMemo(id),700)}});box.value=m.text??now
+  $('t-memo').replaceChildren(el('div',{class:'card'},el('div',{class:'row'},el('h3',{},'Your notes'),el('span',{class:'mut',id:'memofor'},'Agents are not given these.'),el('span',{class:'mut push',id:'memosay',role:'status'})),box));sayMemo(id)
+ }else if(m.text===null&&document.activeElement!==box&&box.value!==now)box.value=now
+ if(m.text!==null&&!m.timer&&!m.busy)keepMemo(id)}
 
 // Two things in one box: ask why or how something was done, or send work back.
 let talkMode='ask',talkTo='reader';const told={}

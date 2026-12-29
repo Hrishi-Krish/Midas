@@ -678,7 +678,7 @@ impl Core {
             f.seen.clone_from(&f.status); // when each feature last changed status, for the board's order
             f.since = Some(now());
         }
-        let (file, tmp) = (self.ctx.state(), self.ctx.data.join("state.tmp"));
+        let (file, tmp) = (self.ctx.state(), self.ctx.state_tmp());
         let written = serde_json::to_vec_pretty(&self.s)
             .map_err(std::io::Error::from)
             .and_then(|raw| std::fs::write(&tmp, raw))

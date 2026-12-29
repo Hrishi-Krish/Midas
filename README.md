@@ -126,6 +126,8 @@ An example with two repositories in one folder:
 
 **A task's own page** (click any task) shows its steps with time, tokens and cost. Between steps you can add input and choose *Wait here for my OK*. You can skip the checks or the test, and do a finished step again. *Mark as done* is for steps you did yourself: unfinished steps before it are marked too, nothing starts by itself, and the agents go on from the next step when you continue the task. They are told what you did if you write it down. If nothing is left, the task is ready for your review, and its results say *done by you*. *Undo* takes it back until something has run since. Pause a running task first. Its documents, changed files, agents and history are there too.
 
+**Your notes**, on the same page, are for you alone and are saved while you type. Midas never puts them in a prompt or in a file made for agents, and agents are denied reading the file that holds them (`state.json`). That is not a locked safe: a program that an agent runs has the same rights on this computer as you, so keep passwords out of it.
+
 **Tasks**, as a board (the default) or a list
 - The coloured **priority tags** filter both views; pick one or several. Moving a task while filtered places it next to the tasks you can see.
 - **Backlog** runs in its own order when the queue is empty. Untick *Carry on with the backlog* to build only what you queue.

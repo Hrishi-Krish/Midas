@@ -122,6 +122,9 @@ pub struct Feature {
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub now: bool,
+    /// The user's own notes. Unlike `note`, they must never be given to an agent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memo: String,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -362,6 +365,7 @@ impl Feature {
             was: None,
             before: None,
             now: false,
+            memo: String::new(),
             other: Map::new(),
         }
     }
