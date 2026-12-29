@@ -275,7 +275,7 @@ impl Runner {
                 )
             } else if full {
                 format!(
-                    "done: reached the limit of {} feature(s) for this run (max_features_per_run). Tasks you queue still run",
+                    "done: reached the limit of {} feature(s) for this run. Change it in Settings. Tasks you queue still run",
                     cap.unwrap_or(0)
                 )
             } else if !auto {
@@ -411,7 +411,12 @@ impl Runner {
         let ctx = &self.ctx;
         let cur = self.lock().active().cloned();
         let dev = json!({"services": services::status(ctx, cur.as_ref()), "branches": services::branches(ctx, cur.as_ref()), "active": cur.as_ref().map(|f| &f.id), "folder": ctx.place(cur.as_ref())});
-        let (found, cfg) = (self.found(), ctx.cfg());
+        let found = self.found();
+        // copied, so that the settings are free again before the main lock is taken (see `Ctx::cfg`)
+        let (tiers, max_features) = {
+            let cfg = ctx.cfg();
+            (cfg.tiers.clone(), cfg.max_features_per_run)
+        };
         let c = self.lock();
         let dev = util::merged(json!({"busy": c.dev.busy, "last": c.dev.last}), dev);
         let fs: Vec<Value> = c
@@ -428,10 +433,9 @@ impl Runner {
                 .values()
                 .find(|f| f.status == "building")
                 .or_else(|| c.s.triage.as_ref().filter(|t| t.steps.is_empty()));
-        let cap = cfg
-            .max_features_per_run
+        let cap = max_features
             .filter(|n| *n > 0 && c.built_now + usize::from(cur.is_some_and(|f| !f.queued)) >= *n);
-        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "tiers": cfg.tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
+        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "tiers": tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
             "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 7, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts,
             "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about()})
     }

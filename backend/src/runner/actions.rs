@@ -124,6 +124,11 @@ impl Runner {
             ("push", Some(f)) => return Ok(self.push(c, f, &d["shas"])),
             ("draft", Some(f)) => return Ok(self.draft(c, f, &d["repos"])),
             ("alerts", _) => c.s.alerts = truthy(d.get("on")),
+            ("settings", _) => match self.ctx.change(&d["values"]) {
+                Err(why) => return Ok(Some(why)),
+                Ok(names) if names.is_empty() => {}
+                Ok(names) => c.event(&format!("Settings changed by you: {}", names.join(", "))),
+            },
             ("auto", _) => c.s.auto = truthy(d.get("on")),
             ("revise", Some(f)) if !text.is_empty() => {
                 if c.f(f).git.busy {
