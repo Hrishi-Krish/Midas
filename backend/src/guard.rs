@@ -12,7 +12,7 @@ use crate::util::{field, first, realpath};
 // Why something is blocked. `check` says these and `rule` recognises them, also in old logs.
 const OUTSIDE: &str = "is outside this feature's folders";
 const PROTECTED: &str = "is a protected file.";
-const GIT: &str = "git state changes are done by the runner only.";
+const STATE: &str = "git state changes are done by the runner only.";
 const ADMIN: &str = "system, service and database administration is done by the runner only.";
 const SERVICES: &str = "the user's own running services are off limits.";
 
@@ -24,7 +24,7 @@ pub fn rule(said: &str) -> &'static str {
     [
         (OUTSIDE, "edits outside the task's folders"),
         (PROTECTED, "edits to protected files"),
-        (GIT, "git commands that change something"),
+        (STATE, "git commands that change something"),
         (ADMIN, "administration commands"),
         (SERVICES, "the user's own services"),
     ]
@@ -32,6 +32,17 @@ pub fn rule(said: &str) -> &'static str {
     .find(|x| why.contains(x.0))
     .map_or("another rule", |x| x.1)
 }
+
+// The command patterns. Every word here must also be in `prompts/rules.md`; a test compares them.
+const GIT: &str = r"\bgit\b[^|;&\n]*\s(add|commit|push|stash|checkout|switch|reset|rebase|merge|pull|cherry-pick|restore|clean|worktree|branch\s+-\w*[dDmM])\b";
+const SYSTEM: &str = r"(^|[;&|(\s])(sudo|pkill|killall|dropdb|createdb|shutdown|reboot)\s";
+const DATABASE: &str = r"(?i)\b(drop|create)\s+database\b";
+const FLUSH: &str = r"(?i)\bflushall\b";
+
+/// Ends the messages for commands that their text alone gets blocked.
+const TEXT_ALONE: &str = "The text of a command alone is enough to be blocked, even if it only \
+    reads or quotes such words. Read and search text with the Read and Grep tools, and write it with \
+    the Write tool. Do not try to run the command another way.";
 
 /// Why this is not allowed, or None.
 pub fn check(d: &Value, writable: &OsStr, off_limits: &str) -> Option<String> {
@@ -62,17 +73,13 @@ pub fn check(d: &Value, writable: &OsStr, off_limits: &str) -> Option<String> {
         // command could hide inside it.
         let rest = re!(r#"\bgit(?:[ \t]+-C[ \t]+(?:"[^"'$`\\\n;&|()<>]*"|'[^"'$`\\\n;&|()<>]*'|[^\s"'$`\\;&|()<>]+))*[ \t]+(?:worktree[ \t]+list|stash[ \t]+(?:list|show)|merge-base)([\s;&|()<>"'`]|$)"#)
             .replace_all(&c, "$1");
-        if re!(r"\bgit\b[^|;&\n]*\s(add|commit|push|stash|checkout|switch|reset|rebase|merge|pull|cherry-pick|restore|clean|worktree|branch\s+-\w*[dDmM])\b").is_match(&rest) {
-            return Some(format!("{GIT} Leave changes uncommitted."));
+        if re!(GIT).is_match(&rest) {
+            return Some(format!("{STATE} Leave changes uncommitted. {TEXT_ALONE}"));
         }
-        if re!(r"(^|[;&|(\s])(sudo|pkill|killall|dropdb|createdb|shutdown|reboot)\s").is_match(&c)
-            || re!(r"(?i)\b(drop|create)\s+database\b").is_match(&c)
-        {
-            return Some(ADMIN.into());
+        if re!(SYSTEM).is_match(&c) || re!(DATABASE).is_match(&c) {
+            return Some(format!("{ADMIN} {TEXT_ALONE}"));
         }
-        if off_limits.lines().any(|x| !x.is_empty() && c.contains(x))
-            || re!(r"(?i)\bflushall\b").is_match(&c)
-        {
+        if off_limits.lines().any(|x| !x.is_empty() && c.contains(x)) || re!(FLUSH).is_match(&c) {
             return Some(SERVICES.into());
         }
     }
@@ -103,13 +110,75 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn bash(c: &str) -> bool {
+    fn why(c: &str) -> Option<String> {
         check(
             &json!({"tool_name": "Bash", "tool_input": {"command": c}}),
             OsStr::new("/w"),
             "mimir.sh\nstack.py",
         )
-        .is_some()
+    }
+
+    fn bash(c: &str) -> bool {
+        why(c).is_some()
+    }
+
+    #[test]
+    fn harmless_texts_stay_blocked() {
+        for c in [
+            "grep -rn 'git commit' backend",
+            "grep -rnE 'pkill |sudo ' backend",
+            "grep -rn 'create database' .",
+            "cat > plan.md <<'E'\nThe user runs git push later.\nE",
+        ] {
+            assert!(bash(c), "{c}");
+        }
+        // The rules recommend these instead.
+        for c in [
+            "git diff --merge-base origin/dev",
+            "grep -rn commit backend",
+        ] {
+            assert!(!bash(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn the_messages_say_what_to_use() {
+        for c in ["git stash", "sudo ls", "psql -c 'drop database x'"] {
+            let text = why(c).unwrap();
+            for part in ["text of a command alone", "Read", "Grep", "Write"] {
+                assert!(text.contains(part), "{c}: {part} is not in {text}");
+            }
+        }
+    }
+
+    /// The alternatives in the last group of a pattern.
+    fn words(pattern: &str) -> impl Iterator<Item = &str> {
+        let (_, last) = pattern.rsplit_once('(').unwrap();
+        last.split_once(')').unwrap().0.split('|')
+    }
+
+    #[test]
+    fn the_rules_name_every_blocked_word() {
+        let rules = include_str!("../prompts/rules.md");
+        let git = words(GIT).flat_map(|w| {
+            if w.starts_with("branch") {
+                vec!["branch -d", "branch -D", "branch -m"]
+            } else {
+                vec![w]
+            }
+        });
+        let blocked = git
+            .map(|w| (w.to_string(), format!("git {w} x")))
+            .chain(words(SYSTEM).map(|w| (w.to_string(), format!("{w} x"))))
+            .chain(words(DATABASE).map(|w| (format!("{w} database"), format!("{w} database x"))))
+            .chain([("flushall".to_string(), "flushall x".to_string())]);
+        for (word, command) in blocked {
+            assert!(
+                rules.contains(&format!("`{word}`")),
+                "`{word}` is not in prompts/rules.md"
+            );
+            assert!(bash(&command), "{command}");
+        }
     }
 
     #[test]

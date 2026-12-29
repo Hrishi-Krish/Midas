@@ -73,12 +73,21 @@ pub const PYTHON: &str = if WINDOWS { "python" } else { "python3" };
 pub const HERE: &str = if WINDOWS { ".\\" } else { "./" };
 
 /// How Claude's permission rules write an absolute path: `/a/b`, and `/c/a/b` for `C:\a\b`.
+/// What a rule would read as a pattern is escaped, so that it means the name itself.
 pub fn rule_path(path: &Path) -> String {
     let text = slashes(&path.to_string_lossy());
-    match text.split_once(":/") {
+    let text = match text.split_once(":/") {
         Some((drive, rest)) if WINDOWS => format!("/{}/{rest}", drive.to_lowercase()),
         _ => text,
+    };
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '[' | ']' | '*' | '?' | '!') {
+            out.push('\\');
+        }
+        out.push(c);
     }
+    out
 }
 
 /// A path's text with forward slashes, so that one pattern fits every system.
@@ -703,6 +712,16 @@ mod tests {
             "the number was given out again"
         );
         assert!(started(0).is_none());
+    }
+
+    #[test]
+    fn a_rule_means_the_names_it_is_given() {
+        let rule = |x: &str| rule_path(Path::new(x));
+        assert_eq!(rule("/a/app/[id]/.env.local"), r"/a/app/\[id\]/.env.local");
+        assert_eq!(rule("/a/*?!"), r"/a/\*\?\!");
+        assert_eq!(rule("/a b/(c)/.env"), "/a b/(c)/.env");
+        #[cfg(unix)]
+        assert_eq!(rule(r"/a\b"), r"/a\\b");
     }
 
     #[test]

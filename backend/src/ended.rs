@@ -22,6 +22,11 @@ pub enum Ended {
     Error,
 }
 
+/// Whether Claude ended because the usage is used up.
+pub fn limit_said(text: &str) -> bool {
+    re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached").is_match(text)
+}
+
 impl Ended {
     /// What Claude's `result` line says: only `Budget`, `Limit`, `Auth` or `Error`. None: it went well.
     pub fn of(result: &Value) -> Option<Ended> {
@@ -32,15 +37,13 @@ impl Ended {
             return None;
         }
         let said = first(result, &["result", "errors"]);
-        Some(
-            if re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached").is_match(&said) {
-                Ended::Limit
-            } else if re!(r"(?i)log ?in|authenticat|oauth").is_match(&said) {
-                Ended::Auth
-            } else {
-                Ended::Error
-            },
-        )
+        Some(if limit_said(&said) {
+            Ended::Limit
+        } else if re!(r"(?i)log ?in|authenticat|oauth").is_match(&said) {
+            Ended::Auth
+        } else {
+            Ended::Error
+        })
     }
 
     /// The reason in words.
