@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::project::Project;
 use crate::re;
 use crate::state::{Feature, State};
+use crate::times;
 use crate::usage::{Row, Tokens};
 use crate::util::{count, field, first, head, list, merged, now, round, strings, whole};
 
@@ -56,7 +57,8 @@ const DOCS: [(&str, &str); 5] = [
     ("test_cases.md", "Test cases"),
     ("research.md", "Research"),
 ];
-const ORDER: [&str; 7] = [
+/// The path of a task, as the page draws it.
+pub const ORDER: [&str; 7] = [
     "setup",
     "brainstorm",
     "plan",
@@ -606,7 +608,7 @@ pub fn program_runs(s: &State) -> Vec<Row> {
             step: t.step.clone(),
             model: String::new(),
             at: Some(t.at),
-            ms: whole(1000.0 * (t.end.unwrap_or_else(now) - t.at - t.held.unwrap_or(0.0)).max(0.0)),
+            ms: whole(1000.0 * t.spent()),
             wait: 0,
             cost: 0.0,
             ok: true,
@@ -634,17 +636,17 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
         .iter()
         .enumerate()
         .map(|(i, k)| {
-            let (kinds, own): (&[&str], &[&str]) = match *k {
-                "brainstorm" => (&["spec", "respec"], &["brainstorm"]),
-                "plan" => (&["plan", "replan", "decide"], &["plan"]),
-                "build" => (&["build"], &["build", "baseline"]),
-                "checks" => (&["fix"], &["checks", "fix"]),
-                "test" => (&["test", "retest"], &["test"]),
-                "setup" => (&[], &["setup"]),
-                _ => (&["review", "settle"], &["review", "land"]),
+            let kinds: &[&str] = match *k {
+                "brainstorm" => &["spec", "respec"],
+                "plan" => &["plan", "replan", "decide"],
+                "build" => &["build"],
+                "checks" => &["fix"],
+                "test" => &["test", "retest"],
+                "setup" => &[],
+                _ => &["review", "settle"],
             };
             let mine: Vec<&&Row> = runs.iter().filter(|x| kinds.contains(&x.step.as_str())).collect();
-            let time: f64 = f.trail.iter().filter(|t| own.contains(&t.step.as_str())).map(|t| t.end.unwrap_or_else(now) - t.at - t.held.unwrap_or(0.0)).sum();
+            let time = times::spent(f, k, 0.0);
             let mut state = if at.is_some_and(|a| i < a) || f.is(&["approved", "merged"]) { "done" } else if at == Some(i) { "now" } else { "next" };
             if state == "now" && f.waiting().is_some() {
                 state = "you";
@@ -675,7 +677,12 @@ pub fn detail(f: &Feature, s: &State, logs: &Logs, runs: &[&Row]) -> Value {
         x.remove("print");
         x.remove("program");
     }
-    json!({"id": f.id, "land": land, "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": documents(f), "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
+    let usual = times::usual(f, s).map(|u| {
+        u.into_iter()
+            .map(|(step, secs)| (step, whole(1000.0 * secs)))
+            .collect::<IndexMap<_, _>>()
+    });
+    json!({"id": f.id, "land": land, "usual": usual, "eta": times::eta(f, s).map(whole), "steps": steps, "agents": agents(f, s, logs), "inputs": f.inputs, "gate": gate, "docs": documents(f), "runs": runs, "about": about(f), "asks": f.asks, "askable": askable,
         "decisions": f.decisions, "feedback": f.feedback, "next_round": f.next_round, "memo": f.memo, "asked": s.questions.iter().filter(|q| q.feature == f.id).collect::<Vec<_>>(),
         "events": f.events, "tips": []})
 }
