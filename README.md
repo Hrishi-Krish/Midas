@@ -46,7 +46,7 @@ It opens Midas on a small made-up project, with tasks in every state. Scripted a
 
 - `midas demo` goes back to the demo, with what you did in it. `midas demo --fresh` deletes it and starts over; close the running demo first. `midas demo --no-window` only prints the page's address.
 - It is kept in a folder of its own: `demo` in Midas's data folder, beside `projects` (see [Where things are](#where-things-are)). `MIDAS_DEMO` names another one.
-- A push goes to a copy of each repository inside that folder, never anywhere else.
+- A push goes to a copy of each repository inside that folder, never anywhere else. Settings and personal skills that you change in the demo stay in it too.
 
 ## When something does not work
 
@@ -94,6 +94,7 @@ An example with two repositories in one folder:
 | `repos` | `key` is the folder (`path` if it differs, `"."` for the project itself), `id` the capital letters of its agents, `copy` what git ignores and a copy needs |
 | `checks` | `run` in the repo's folder. `pick` is a pattern for the lines worth showing, `when` runs it only if that file changed, `first` runs it before the others |
 | `prepare`, `remove`, `before_services` | commands for a new copy, before an unused copy is removed, and before its services start |
+| `after_merge` | commands that run after *Review and merge for me* has merged a task, such as building and installing the project |
 | `env` | variables for a task's copy. Your own checkout never gets them |
 | `services` | what *Services*, *Try it* and the test step start. `ready` is the address that answers once it is up |
 | `open` | the service whose page is opened; without it, the last one with a port |
@@ -121,53 +122,127 @@ An example with two repositories in one folder:
 | The project's checks; failures go back to the builder (2 rounds) | program, no AI cost |
 | `test_cases.md`, then testing on a local build | Sonnet, $2 cap |
 | Report, then the next task | program |
+| [Review and merge](#review-and-merge-for-me), only for a task where you ask for it | Opus reviews ($3 cap), then program |
 
 ## On the page
 
-**Dashboard**
-- The strip on top shows what needs you, how many tasks stand where, what was spent today, and your Claude usage. Click a figure to go there.
-- **Needs you** holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. While a task is being built it stands at the side. It takes the big place when something holds up work, when building is paused or off, and for 15 minutes after you pause a task.
-- The number on the tab is everything that needs you: gold when work is held up, teal when it can wait. Desktop alerts come only when work is held up and can be switched off there.
+The **sidebar** leads to every page and shows the crew and the task that is being built, with a button to pause. It can be narrowed to icons. On a phone it is a bar at the bottom.
+
+**Home**
+- The stage on top shows King Midas and his crew at work: who is busy, who rests, and the finished tasks as bars of gold. Click a figure to go there. Below it are the cards that wait for you, and beside them what comes next, today's spending, your Claude usage and the latest events.
+- The cards lie in a pile. *Later* puts one at the back; a swipe to the right takes the gold button, one to the left is *Later*.
+- *Set a limit* beside *Spent today* pauses building when today has cost that much. Agents that are working finish their turn first, so the day can end over it. Going on after that lifts the limit until midnight; the next day it applies again. It is per project and also in *Settings*. Questions you ask, commit drafts, skills written with Claude and conflicts settled for a push count towards the day but are not stopped, and the project's own AI calls during testing are not counted.
+- **Needs you**, the pile, holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. What holds up work comes first.
+- The number on the tab is everything that needs you: gold when work is held up. Desktop alerts come only when work is held up and can be switched off in *Settings*.
 - **The crew**: one small figure per agent. Open eyes and moving: working. Closed eyes: on standby. A raised "!": it needs you. Every agent takes messages; one that is resting reads yours at its next turn.
-- **Approving a brainstorm**: the summary says what will be built, the features and screens, and everything new or changed. *Approve* starts the plan. *Send back with my reply* returns it with your changes or question, and it comes to you again. No reply is never taken as a yes: after 30 minutes the task is set aside and other work goes on, until three summaries wait (`max_waiting_approvals`, add it to `config.json` to change it).
-- **Questions**: click an option or type a reply. After 30 minutes the recommendation is used, or the task is set aside if going ahead would be unsafe.
+- **Approving a brainstorm**: the summary says what will be built, the features and screens, and everything new or changed. *Approve* starts the plan. *Send back with my reply* returns it with your changes or question, and it comes to you again. No reply is never taken as a yes: after 30 minutes the task is set aside and other work goes on, until three summaries wait (*Summaries that may wait for you* under Settings). Time while the computer sleeps does not count.
+- **Questions**: click an option or type a reply. After 30 minutes the recommendation is used, or the task is set aside if going ahead would be unsafe. Time while the computer sleeps does not count.
 
 **Ask or change**, on a task's page:
-- *Ask for an explanation* answers questions about what was built and why. Nothing can be changed by it, and building goes on meanwhile. The **reader** looks it up in the documents and code and is the cheapest (Sonnet, at most $1 a question). An agent **itself** remembers its reasons but re-reads everything it did first, so it costs much more (at most $4). A copy of it answers; the original is not disturbed. Limits: `ask_budget_usd` and `ask_agent_budget_usd` in `config.json`.
+- *Ask for an explanation* answers questions about what was built and why. Nothing can be changed by it, and building goes on meanwhile. The **reader** looks it up in the documents and code and is the cheapest (Sonnet, at most $1 a question). An agent **itself** remembers its reasons but re-reads everything it did first, so it costs much more (at most $4). A copy of it answers; the original is not disturbed. Settings changes both limits: *Dollars per question to the reader* and *to an agent itself*.
 - *Request a change* sends the task back for another round. If the planner finds that no code has to change, the task returns to your review with its answer.
 
 **A task's own page** (click any task) shows its steps with time, tokens and cost. Between steps you can add input and choose *Wait here for my OK*. You can skip the checks or the test, and do a finished step again. *Mark as done* is for steps you did yourself: unfinished steps before it are marked too, nothing starts by itself, and the agents go on from the next step when you continue the task. They are told what you did if you write it down. If nothing is left, the task is ready for your review, and its results say *done by you*. *Undo* takes it back until something has run since. Pause a running task first. Its documents, changed files, agents and history are there too.
 
-**Tasks**, as a board (the default) or a list
-- The coloured **priority tags** filter both views; pick one or several. Moving a task while filtered places it next to the tasks you can see.
+**Tasks**, as a board (the default), a list, or a map of what waits for what
+- A column of the board can be folded away.
+- The **priority tags** filter every view; pick one or several. Moving a task while filtered places it next to the tasks you can see.
 - **Backlog** runs in its own order when the queue is empty. Untick *Carry on with the backlog* to build only what you queue.
 - **Queue** holds your picks. They are built first, in the order shown. Tick tasks in the list and press *Add to queue*, or drag cards on the board.
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
 - **User approved** means finished. The card shows the next step: *Commit*, *Push*, then *Mark merged*. Only the last one moves it to Merged, and tasks that wait for it can start then.
 - **Switch to this branch** runs your own services from that task's folder, Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
 - **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project.
+- **New items in your requirements list**: items you write there after the first run are shown above the tasks. *Add to the end of the backlog* makes them tasks. Existing tasks are not changed, and deleted ones are not offered again.
+- **Edit** on a task's page changes its priority and what it waits for until the task is finished, and its title and text until agents have read them. Tasks that would wait for each other are refused. The requirements file is not changed.
+- **Duplicate** opens the *Add a task* window filled in from that task.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
 - *Try it* starts a finished build on ports of its own, so it does not disturb yours.
 
 **Saving the work**, on a task's page under *Save the work*
 - **Commit**: *Review and commit* shows every changed file with its changes. Untick what should stay out. Each repo gets its own message; *Draft with AI* writes them from the ticked changes with a small model (`draft_model`, at most `draft_budget_usd`, $0.25, per draft; usually well under a cent). What you see is exactly what is committed. If files change while the window is open, it asks you to look again.
 - A commit stays on this computer. *Undo* takes back the last one made in Midas as long as it is not pushed; the changes and the message are kept. Tasks that are built, approved, paused or failed can be committed; not while agents work on them.
-- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. First the latest of the branch the work is meant for (such as `dev`) is fetched and merged into the task's branch, so that conflicts show up here and not on the server. If they conflict, nothing is pushed, the files stay as they were, and the card names the files to settle. The checks are not run again after the merge. A push goes to the task's own branch, never forces, and opens no merge or pull request.
-- **Merge** happens on your git server. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged.
+- **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. First the latest of the branch the work is meant for (such as `dev`) is fetched and merged into the task's branch, so that conflicts show up here and not on the server. If both changed the same places, [an agent settles it](#merge-conflicts). After a merge without conflicts the checks are not run again. *Push* sends the task's own branch, never forces, and opens no merge or pull request.
+- **Merge** happens on your git server, unless you use *Review and merge for me*. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged. When all of a task's commits are in this computer's copy of the target branch, the card says *Looks merged* and puts *Mark merged* first; that copy is only as new as the last fetch, and squash or rebase merges are not recognised.
 - `.env` files, keys, `CLAUDE.md`, `AGENTS.md`, `.gitignore`, `.claude/` and `graphify-out/` are always left out.
 - Commits you make in an editor or a terminal show up here too.
+
+### Merge conflicts
+
+When the latest dev and a task changed the same places, a push and *Review and merge for me* settle it by themselves:
+
+1. An agent (Opus, at most `settle_budget_usd`, $5, per conflict; set it in `config.json`) merges the two sides in a folder of its own. The task's files stay as they are meanwhile.
+2. Midas commits the merge and runs the project's checks, unless you skipped them for this task. If something fails, or marks of the conflict are left, the agent hears it and tries again, three times in all.
+3. If it still does not work, or only you can decide between the two sides, the task's branch goes back to where it was, nothing is pushed, and the card says why.
+
+A push does this also while building is paused, as you asked for it. The task's page shows what the agent is doing and for how long, and *Stop the push* ends it. After a failure you can tell the agent how to settle it when you try again. If you ask for *Review and merge for me* during a push, it starts when the push is done. The merge commit names the files that were settled, and the history says how. A conflict in a file that agents may not edit, such as `CLAUDE.md` or `.gitignore`, is left for you.
+
+### Review and merge for me
+
+You can ask Midas to do everything after "built" for you, one task at a time. On a task that is not built yet, tick *Review and merge for me* on its page. On a built or approved task, press the button of the same name, on its page or in *Needs you*, and confirm. It is never on by itself, also not for tasks that the backlog picks.
+
+"dev" below means the branch the task started from (`base`). **It pushes to that branch.**
+
+1. **Before it starts:** failed checks or test cases, or testing that was cut short, stop it. So do commits on your own local dev that the server does not have. Checks or a test that you skipped or marked as done do not.
+2. **Review:** a new agent (Opus, at most `review_budget_usd`, $3, per review; set it in `config.json`) reads the brief, plan, test results and all changes. It changes nothing. It lists what must be fixed, and smaller remarks that do not hold anything up.
+3. **Commit:** exactly the files that were reviewed, with a drafted message.
+4. **Update:** the latest dev is merged into the task's branch, in every repo. [Conflicts](#merge-conflicts) are settled by an agent, and the result is reviewed again. If something came in, the project's checks run again.
+5. **Merge:** the task's branch is pushed, then merged into dev with a merge commit, which is pushed. Nothing is ever forced. The task moves to *Merged*.
+6. **Your dev:** your local dev is moved forward. A checkout that is on another branch, or has changes in the way, is left as it is, and you are told.
+7. **After the merge:** the project's `after_merge` commands run. Then those of your own services that were running from an updated checkout are restarted.
+
+It takes its turn like any other work, so *Pause*, *Stop building*, the usage limit and the daily spending limit apply, and after a restart it goes on where it was. *Turn off* stops it until the merge begins.
+
+**What stops it:** a finding that must be fixed (*Send back to be fixed* starts a change round, after which it is reviewed again), files that change during the review, a conflict with dev that the agent could not settle, failing checks, a server that refuses the push to dev (the task's branch is pushed, so merge it there and press *Mark merged*), dev moving twice while it merges, or a command or service that fails after the merge. *Needs you* says which, and *Try again* does only what is missing.
+
+**`after_merge`** holds the commands that build or install your project. They run in the task's folder, which then holds what dev holds, and without the variables under `env`. Each may take up to 30 minutes. A command that leaves something running must send its output elsewhere (`> log 2>&1 &`), or Midas keeps waiting for it. A changed `after_merge` counts after the next start of Midas, and a Midas older than this field refuses a project file that has it.
+
+For Midas itself, in a project folder that holds the repo `Midas`, building and installing it looks like this. Adjust `$HOME/.local/bin` to where your program is:
+
+```json
+"after_merge": [
+  "cargo build --release --locked --manifest-path Midas/backend/Cargo.toml --bin midas",
+  "cp Midas/backend/target/release/midas \"$HOME/.local/bin/midas.new\"",
+  "mv \"$HOME/.local/bin/midas.new\" \"$HOME/.local/bin/midas\""
+]
+```
+
+Never `cp` straight onto a program that is running; copy it beside and `mv` it over. If these commands replaced the running Midas, it starts again once no agent works, keeps the open page working and carries on building. A new program that cannot run is not started: the old one goes on and says so.
 
 **Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
 
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
 - *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
+- *Test accounts* lists the project's accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 
 *Pause building* lets running agents finish their turn. *Stop building* ends them at once; they continue from the same point later.
 
-**Appearance**, at the bottom of the sidebar (or ⌘, on macOS, Ctrl+, elsewhere), has five themes, each light and dark: Midas, Graphite, Verdigris, Aubergine and High contrast. It follows the system's light or dark setting unless you pick one, and has a compact spacing. The choice is kept in the window, not in the project.
+**Skills** lists the skills and plugins of this project (`.claude/skills`) and your personal ones (`~/.claude/skills`), and says what is wrong with them.
+- Click one to read it beside the list. *Open and edit* lets you edit its files, add or delete files, check it, copy it to the other place, or delete it. Text you did not save stays while the page is open. A file that changed on disk meanwhile is not overwritten.
+- **New**: *Start from a template* makes a small one to fill in, free. *Write it with Claude* writes it from your description; *Change with Claude* does the same for one you have. Claude works on a copy, can only read and write files, and runs nothing. You see every change, can ask for more, and press *Apply* or *Discard*. Nothing is used before you apply it. Each request costs at most `skill_budget_usd` ($3, Opus; add it to `config.json` to change it).
+- The project's skills and plugins reach Midas's agents from their next turn on, except MCP servers in plugins, which the agents do not start. Personal ones are for your own Claude Code sessions.
+- Hooks, scripts and servers in them run programs on your computer. Read them before you apply a draft.
+- They are files in your own checkout, and Midas never commits `.claude/`: commit them yourself to share them.
+- Plugins installed from a marketplace are not listed, because an update would overwrite your changes. Of anything you delete or replace, a copy is kept in `removed-skills/` in Midas's folder for the project.
 
-**Help** lists the project's test accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
+**History** lists what happened, newest first.
+
+**Settings** (⌘, on macOS, Ctrl+, elsewhere)
+- *Appearance* has seven themes, each light and dark: Midas, Lapis, Graphite, Verdigris, Aubergine, Garnet and High contrast. It follows the system's light or dark setting unless you pick one. *Calm* stops the movement, which is also off when your system asks for less motion. There is a compact spacing. The choice is kept in the window, not in the project.
+- *Budgets and limits* changes budgets, limits, the time to answer a question, the rounds of fixing, the free disk space to keep and the usage level at which Midas waits. *Save* writes all changes to `config.json` or, if one value is wrong, none of them. They are used from the next step on, without a restart; an agent that is running keeps its budget. Other projects that are running use them from their next start. Folders, models, priorities and the budgets that are not listed there are changed in `config.json` itself and apply at the next start.
+- The daily spending limit, desktop alerts, auto mode and the list of keys are there too.
+
+**Keys**: ⌘K or Ctrl+K finds a task, page or command. `?` lists the others, such as `J` and `K` for the next and previous card, `A` for its gold button, `L` for *Later*, `N` for a new task and `P` to pause. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
+
+### Auto mode
+
+*Settings* holds what Midas may do while you are away. Auto mode is off until you turn it on.
+
+- **Decisions:** the brainstorm needs no OK, and a question gets the answer the agent recommends. A question that is unsafe to guess sets its task aside for you, and waits you set yourself on a task stay.
+- **When the queue is empty** it takes the backlog, then makes one task of the new findings under *Worth improving* on the Usage page, then has an agent think of up to five new tasks. Each has its own switch.
+- **Limits:** it adds no more tasks once 10 of its own are not merged or deleted yet (you can change the number). The usage limit, the daily spending limit, the budgets and the stop after three failures in a row work as always.
+- It never approves, commits, pushes or merges a result, except for a task where you chose *Review and merge for me*. It never makes that choice itself.
 
 ## Built with
 
@@ -182,12 +257,13 @@ An example with two repositories in one folder:
 | `backend/src/main.rs`, `app.rs` | the `midas` command; the window |
 | `backend/src/project.rs` | what a project is: its file, or what is found out about it |
 | `backend/src/os.rs` | everything that differs between macOS, Linux and Windows |
-| `backend/src/runner/` | the loop, the tasks and what you can do with them |
+| `backend/src/runner/` | the loop, the tasks and what you can do with them; `land.rs` is *Review and merge for me* |
 | `backend/src/server.rs` | the web server between the page and the runner |
 | `backend/src/envs.rs`, `workspace.rs` | a task's folder, branch, checks and test services |
 | `backend/src/state.rs` | what is kept in `state.json`, also from earlier versions |
 | `backend/src/panel.rs`, `usage.rs` | what the page shows; costs and findings |
-| `backend/src/saving.rs` | commit, undo and push |
+| `backend/src/saving.rs` | commit, undo, push and merge |
+| `backend/src/skills.rs`, `runner/craft.rs` | skills and plugins; the drafts Claude writes |
 | `backend/src/services.rs`, `accounts.rs` | your own services; test accounts |
 | `backend/src/health.rs` | what `midas check` and *What Midas needs* look at |
 | `backend/src/guard.rs` | blocks what agents must not do |
@@ -204,16 +280,17 @@ Each project has a folder of its own for Midas: `~/Library/Application Support/M
 - `REPORT.md`: what was built, what was decided without you, what needs you.
 - `features/<ID>/`: the code, on its own `feat/...` branch. Your own checkouts are not touched. Do not move this folder: git remembers where each copy is.
 - `work/`: documents, test cases and agent logs, unless the project has a `work_item` command.
-- `config.json`, in Midas's own folder: models, reply time, budgets, tiers. Without that file the built-in settings are used. Changes apply at the next start.
+- `config.json`, in Midas's own folder: folders, models, priorities, and what Settings on the page changes. Without that file the built-in settings are used, and saving on the page creates it. Changes made in the file apply at the next start.
 
 Only one Midas can run per project. Several projects can run at the same time; the second gets another port.
 
 ## Good to know
 
-- Agents leave their work uncommitted; you commit it. A task that needs an unmerged one waits for you to merge it. Set `local_commits` to `true` to let the program commit on its own branches and build on top of them. It never pushes by itself.
-- Your `.env` files are not copied, and agents may not read them. Give a copy what it needs with `env` or `prepare`.
+- Agents leave their work uncommitted; you commit it. A task that needs an unmerged one waits for you to merge it. Set `local_commits` to `true` to let the program commit on its own branches and build on top of them. It pushes only when you ask: with *Push*, or with *Review and merge for me* on a task.
+- Your `.env` files are not copied, and agents may not read them. That covers `.env` and every `.env.*` in your checkout, in any folder, such as `.env.local` or `apps/web/.env`. Only `.env.example` can be read. A file you add while an agent is working is covered from its next turn. Programs that an agent runs, such as your tests, can still open these files. Give a copy what it needs with `env` or `prepare`.
 - When Claude usage reaches 90% of a limit, it waits for the reset and then carries on.
-- Building pauses when less than `min_free_disk_gb` is free.
+- Building pauses when less is free than *Free disk space to keep* under Settings.
+- If the task list cannot be saved (disk full, folder read-only), building waits and a card says what to do. It goes on by itself once saving works. Keep Midas open until then.
 - The $2 testing cap covers a task in total, including later change rounds.
-- `max_features_per_run` limits what the program picks from the backlog. Tasks you queue or start yourself are not counted.
+- *Tasks from the backlog per run* under Settings limits what the program picks from the backlog. Tasks you queue or start yourself are not counted.
 - Test the program itself, free: `cargo test --manifest-path backend/Cargo.toml`

@@ -2,6 +2,7 @@
 pub mod accounts;
 pub mod app;
 pub mod config;
+pub mod conflict;
 pub mod demo;
 pub mod envs;
 pub mod guard;
@@ -14,6 +15,7 @@ pub mod runner;
 pub mod saving;
 pub mod server;
 pub mod services;
+pub mod skills;
 pub mod state;
 pub mod usage;
 pub mod util;

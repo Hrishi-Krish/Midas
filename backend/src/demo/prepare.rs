@@ -16,7 +16,7 @@ use crate::envs::{Failures, Files, Services};
 use crate::process::Res;
 use crate::runner::{Core, Runner};
 use crate::saving;
-use crate::state::{Env, Trail};
+use crate::state::{Env, Trail, event_task};
 use crate::util::{local, now};
 use crate::workspace::{Real, Workspace};
 
@@ -174,6 +174,7 @@ fn states(demo: &Path, r: &Arc<Runner>) -> Result<(usize, &'static str), String>
         let mut c = r.lock();
         let end = now() - BUILT[0].1 - 3600.0;
         events_back(&mut c.s.events, end - 60.0, end);
+        own_events(&mut c);
         c.save();
     }
     for (fid, ago) in BUILT {
@@ -394,6 +395,19 @@ fn date_back(c: &mut Core, fid: &str, mark: usize, ago: f64) {
     let mark = mark.min(c.s.events.len());
     if let Some(new) = c.s.events.get_mut(mark..) {
         events_back(new, start, end);
+    }
+    own_events(c);
+}
+
+/// Each task keeps its own part of the events, so the new times go there too.
+fn own_events(c: &mut Core) {
+    let all = &c.s.events;
+    for (id, f) in &mut c.s.features {
+        let own = |line: &&String| {
+            line.split_once("  ")
+                .is_some_and(|(_, text)| event_task(text) == id)
+        };
+        f.events = all.iter().filter(own).cloned().collect();
     }
 }
 

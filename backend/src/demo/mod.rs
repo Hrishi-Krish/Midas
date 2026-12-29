@@ -47,13 +47,22 @@ pub fn of(cfg: &Config) -> Option<PathBuf> {
     folder(&realpath(&expand(cfg.project.as_deref()?)))
 }
 
-/// Built-in settings for the demo. The user's config.json plays no part.
+/// The demo's settings: built in, or as its page changed them. The user's config.json plays no part.
 pub fn settings(demo: &Path) -> Result<Config, String> {
-    let mut cfg: Config =
-        serde_json::from_str(SETTINGS).map_err(|e| format!("The built-in settings: {e}"))?;
+    let file = demo.join("data/config.json");
+    let mut cfg: Config = match fs::read_to_string(&file) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", file.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut cfg: Config = serde_json::from_str(SETTINGS)
+                .map_err(|e| format!("The built-in settings: {e}"))?;
+            cfg.min_free_disk_gb = 0.0;
+            cfg
+        }
+        Err(e) => return Err(wrong(&file)(e)),
+    };
     let inside = |x: &str| Some(demo.join(x).to_string_lossy().into_owned());
     (cfg.project, cfg.data, cfg.profile) = (inside("project"), inside("data"), None);
-    (cfg.ui_port, cfg.min_free_disk_gb) = (UI_PORT, 0.0);
+    cfg.ui_port = UI_PORT;
     Ok(cfg)
 }
 
@@ -348,6 +357,25 @@ mod tests {
             let ctx = Ctx::load(&real, Some(&at.display().to_string())).unwrap();
             assert!(ctx.demo, "{}", at.display());
         }
+    }
+
+    #[test]
+    fn settings_and_skills_of_the_page_stay_in_the_demo() {
+        let d = tempfile::tempdir().unwrap();
+        let (demo, real) = made(d.path());
+        fs::write(real.join("config.json"), "{ mine").unwrap();
+        let project = demo.join("project").display().to_string();
+        let ctx = Ctx::load(&real, Some(&project)).unwrap();
+        assert!(ctx.personal.starts_with(&demo), "{:?}", ctx.personal);
+
+        ctx.change(&serde_json::json!({"fix_rounds": 4})).unwrap();
+
+        let mine = fs::read_to_string(real.join("config.json")).unwrap();
+        assert_eq!(mine, "{ mine");
+        let again = Ctx::load(&real, Some(&project)).unwrap();
+        assert_eq!(again.cfg().fix_rounds, 4);
+        assert!(again.cfg().min_free_disk_gb.abs() < f64::EPSILON);
+        assert_eq!(again.data, demo.join("data"));
     }
 
     #[test]

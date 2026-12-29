@@ -317,6 +317,146 @@ fn tester(mem: &Memory, work: &Path) -> Result<Turn, String> {
     })
 }
 
+/// The review before a merge finds nothing.
+fn reviewer(work: &Path) -> Turn {
+    Turn {
+        acts: vec![
+            said("Reading the brief, then every change."),
+            read_file(&work.join("brief.md")),
+            did("Bash", "Look at all the changes"),
+            said("Comparing the changes with the plan."),
+        ],
+        seconds: 15.0,
+        cost: 0.5,
+        result: Some((
+            PathBuf::new(),
+            done(
+                "The changes do what the brief asks for.",
+                json!({"must": [], "remarks": []}),
+            ),
+        )),
+        ..Turn::default()
+    }
+}
+
+/// What both sides of a conflict say, one after the other. Lines that they share at the start or the end stay single.
+fn joined(ours: &[&str], theirs: &[&str]) -> String {
+    let same = |x: &(&&str, &&str)| x.0 == x.1;
+    let top = ours.iter().zip(theirs).take_while(same).count();
+    let (first, ours) = ours.split_at(top);
+    let theirs = theirs.split_at(top).1;
+    let end = ours
+        .iter()
+        .rev()
+        .zip(theirs.iter().rev())
+        .take_while(same)
+        .count();
+    let (ours, last) = ours.split_at(ours.len() - end);
+    let theirs = theirs.split_at(theirs.len() - end).0;
+    [first, ours, theirs, last].concat().concat()
+}
+
+/// A file with git's marks of a conflict (in the style `diff3`), settled by keeping what both sides added.
+fn without_marks(text: &str) -> String {
+    enum In {
+        Both,
+        Ours,
+        Before,
+        Theirs,
+    }
+    let mut out = String::with_capacity(text.len());
+    let (mut ours, mut theirs) = (vec![], vec![]);
+    let mut part = In::Both;
+    for line in text.split_inclusive('\n') {
+        part = match part {
+            In::Both if line.starts_with("<<<<<<<") => In::Ours,
+            In::Both => {
+                out.push_str(line);
+                In::Both
+            }
+            In::Ours if line.starts_with("|||||||") => In::Before,
+            In::Ours | In::Before if line.starts_with("=======") => In::Theirs,
+            In::Ours => {
+                ours.push(line);
+                In::Ours
+            }
+            In::Before => In::Before,
+            In::Theirs if line.starts_with(">>>>>>>") => {
+                out.push_str(&joined(&ours, &theirs));
+                ours.clear();
+                theirs.clear();
+                In::Both
+            }
+            In::Theirs => {
+                theirs.push(line);
+                In::Theirs
+            }
+        };
+    }
+    out
+}
+
+/// Settles a conflict with the target branch, in the folder made for it. The message lists the files.
+fn settler(msg: &str, ws: &Path) -> Result<Turn, String> {
+    let mut acts = vec![said("Reading what each side wanted.")];
+    for m in re!(r"(?m)^- `(.+?)`$").captures_iter(msg) {
+        let file = realpath(&ws.join(&m[1]));
+        if !file.starts_with(ws) {
+            continue;
+        }
+        // one that a side deleted, or that is no text, stays as git left it
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            put(&file, &without_marks(&text))?;
+            acts.push(json!({"type": "tool_use", "name": "Edit", "input": {"file_path": file}}));
+        }
+    }
+    Ok(Turn {
+        acts,
+        seconds: 8.0,
+        cost: 0.7,
+        text: "Both sides had added something in the same place. Both additions are there now."
+            .into(),
+        ..Turn::default()
+    })
+}
+
+/// Writes a small skill or plugin in the current folder, or changes the one that is there.
+fn writer(msg: &str, ws: &Path) -> Result<Turn, String> {
+    let name = ws.file_name().and_then(|x| x.to_str()).unwrap_or("skill");
+    let manifest = ws.join(".claude-plugin/plugin.json");
+    let plugin = manifest.is_file() || msg.starts_with("You write a plugin");
+    if plugin && !manifest.exists() {
+        let about = json!({"name": name, "version": "0.1.0", "description": "A made-up plugin of the demo."});
+        save(&manifest, &about)?;
+    }
+    let file = if plugin {
+        ws.join("skills").join(name).join("SKILL.md")
+    } else {
+        ws.join("SKILL.md")
+    };
+    let text = std::fs::read_to_string(&file).map_or_else(
+        |_| {
+            format!(
+                "---\nname: {name}\ndescription: \"A made-up skill of the demo. Use it to see how a skill looks.\"\n---\n\n1. Read what is there.\n2. Change only what was asked for.\n"
+            )
+        },
+        |old| format!("{old}\nChanged again after your request.\n"),
+    );
+    put(&file, &text)?;
+    Ok(Turn {
+        acts: vec![
+            said("Looking at what the project has already."),
+            json!({"type": "tool_use", "name": "Write", "input": {"file_path": file}}),
+        ],
+        seconds: 8.0,
+        cost: 0.2,
+        text: format!(
+            "I wrote a small example in `{name}`. In the demo it is always the same, whatever you ask for."
+        ),
+        ..Turn::default()
+    })
+}
+
 /// A title as it may stand in code: nothing that ends a string, a comment or an element.
 fn for_code(title: &str) -> String {
     let mut out: String = title
@@ -588,7 +728,7 @@ fn result_file(msg: &str, demo: &Path) -> Option<PathBuf> {
 }
 
 /// Reads the message, changes what the step changes and says what to report.
-/// `tools` is the value of `--tools`, which only questions and commit messages have.
+/// `tools` is the value of `--tools`, which only questions, commit messages and the writer of skills have.
 fn answer(
     msg: &str,
     tools: Option<&str>,
@@ -598,8 +738,13 @@ fn answer(
 ) -> Result<Turn, String> {
     match tools {
         Some("") => return Ok(commit_messages(msg)),
+        Some(x) if x.contains("Write") => return writer(msg, at.ws),
         Some(_) => return Ok(explain(msg, mem)),
         None => {}
+    }
+    // the folder in which Midas merges, beside the task's own
+    if at.ws.extension().is_some_and(|x| x == "merge") {
+        return settler(msg, at.ws);
     }
     if mem.out.is_none()
         && let Some(out) = result_file(msg, at.demo)
@@ -623,6 +768,17 @@ fn answer(
         "brainstorm" => brainstorm(msg, mem, work)?,
         "planner" => planner(msg, mem, now, work)?,
         x if x.starts_with("tester") => tester(mem, work)?,
+        x if x.starts_with("reviewer-") => reviewer(work),
+        "ideas" => Turn {
+            acts: vec![said("Looking for what could be better.")],
+            seconds: 5.0,
+            cost: 0.2,
+            result: Some((
+                PathBuf::new(),
+                done("Nothing to add in the demo.", json!({"ideas": []})),
+            )),
+            ..Turn::default()
+        },
         x if x.starts_with("API-") || x.starts_with("WEB-") => builder(msg, mem, now, x, at)?,
         _ => Turn {
             result: Some((
@@ -1034,6 +1190,67 @@ mod tests {
         ] {
             let (turn, _) = set.ask(name, "LRN-003", "Search");
             assert!(turn.seconds / turn.acts.len() as f64 <= 5.0, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_reviewer_and_the_idea_finder_answer_with_their_lists() {
+        let set = Set::new();
+        let (review, _) = set.ask("reviewer-1", "LRN-003", "Search");
+        assert_eq!(
+            (&result(&review)["must"], &result(&review)["remarks"]),
+            (&json!([]), &json!([]))
+        );
+        let (ideas, _) = set.ask("ideas", "QUEUE", "Order the build queue");
+        assert_eq!(result(&ideas)["ideas"], json!([]));
+    }
+
+    #[test]
+    fn a_conflict_is_settled_with_what_both_sides_added() {
+        let set = Set::new();
+        let ws = set.demo.join("data/features/one.merge");
+        let text = "<main>\n<<<<<<< HEAD\n  <h1>\n  a\n</main>\n||||||| 123\n<h1>\n=======\n  <h1>\n  b\n</main>\n>>>>>>> 456\nend\n";
+        put(&ws.join("src/Home.tsx"), text).unwrap();
+        let at = Place {
+            demo: &set.demo,
+            ws: &ws,
+        };
+        let msg = "Git could not merge these files by itself:\n- `src/Home.tsx`\n- `gone.txt`\n";
+        let mut mem = Memory::default();
+        let turn = answer(msg, None, &mut mem, &Now::default(), &at).unwrap();
+        assert!(turn.text.contains("Both additions"), "{}", turn.text);
+        assert_eq!(
+            fs::read_to_string(ws.join("src/Home.tsx")).unwrap(),
+            "<main>\n  <h1>\n  a\n  b\n</main>\nend\n"
+        );
+        assert!(!ws.join("gone.txt").exists());
+    }
+
+    #[test]
+    fn the_writer_makes_a_skill_or_a_plugin_and_changes_it_when_asked_again() {
+        let set = Set::new();
+        for (kind, file) in [
+            ("skill", "SKILL.md"),
+            ("plugin", "skills/my-plugin/SKILL.md"),
+        ] {
+            let ws = set.demo.join(format!("data/skills/now/my-{kind}"));
+            fs::create_dir_all(&ws).unwrap();
+            let at = Place {
+                demo: &set.demo,
+                ws: &ws,
+            };
+            let tools = Some("Read,Write,Edit,Glob,Grep");
+            let mut mem = Memory::default();
+            for msg in [
+                format!("You write a {kind} for Claude Code"),
+                "Shorter.".into(),
+            ] {
+                answer(&msg, tools, &mut mem, &Now::default(), &at).unwrap();
+            }
+            let text = fs::read_to_string(ws.join(file)).unwrap();
+            assert!(text.contains(&format!("name: my-{kind}")), "{text}");
+            assert!(text.contains("Changed again"), "{text}");
+            assert_eq!(ws.join(".claude-plugin").is_dir(), kind == "plugin");
         }
     }
 

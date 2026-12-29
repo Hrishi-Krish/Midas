@@ -206,16 +206,19 @@ fn run(mut ctx: Ctx, token: Option<String>, idle: bool, open: bool) -> Result<()
     while !work.is_finished() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let relaunch = {
+    let (relaunch, resume) = {
         let mut c = r.lock();
         c.save();
         c.report();
-        c.relaunch
+        (c.relaunch, c.resume)
     };
     if relaunch {
+        let idle: &[&str] = if resume { &[] } else { &["--idle"] };
         let done = os::replace(
             Command::new(&ctx.program)
-                .args(["run", "--idle", "--no-open", "--project"])
+                .arg("run")
+                .args(idle)
+                .args(["--no-open", "--project"])
                 .arg(&ctx.root)
                 .env(TOKEN, &r.token)
                 .env("MIDAS_HOME", &ctx.home),

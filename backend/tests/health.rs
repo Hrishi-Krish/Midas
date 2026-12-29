@@ -267,7 +267,7 @@ fn less_free_disk_than_needed_shows_both_figures() {
         &[
             "Fix",
             "GB free, 1000000 GB needed.",
-            "lower `min_free_disk_gb`",
+            "lower \"Free disk space to keep\" in Settings",
         ],
     );
 }
