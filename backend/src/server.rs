@@ -43,6 +43,9 @@ fn allowed(runner: &Runner, req: &Request, port: u16) -> bool {
         && same(get("X-Token"), &runner.token)
 }
 
+/// What a refused request is told. The page shows it when a button is pressed with an old key.
+const REFUSED: &str = "This window is out of date. Close it and open Midas again.";
+
 fn answer(runner: &Arc<Runner>, mut req: Request, port: u16) {
     let url = req.url().to_string();
     let ok = allowed(runner, &req, port);
@@ -55,7 +58,7 @@ fn answer(runner: &Arc<Runner>, mut req: Request, port: u16) {
             Some(v) => (200, v.to_string(), "application/json"),
             None => (
                 403,
-                r#"{"error":"Open the link printed in the terminal."}"#.into(),
+                json!({"error": REFUSED}).to_string(),
                 "application/json",
             ),
         },
@@ -71,7 +74,11 @@ fn answer(runner: &Arc<Runner>, mut req: Request, port: u16) {
                 Err(e) => (400, json!({"error": e}).to_string(), "application/json"),
             }
         }
-        _ => (403, "{}".into(), "application/json"),
+        _ => (
+            403,
+            json!({"error": REFUSED}).to_string(),
+            "application/json",
+        ),
     };
     let mut out = Response::from_string(body).with_status_code(code);
     for (k, v) in [

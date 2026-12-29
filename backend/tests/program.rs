@@ -93,6 +93,17 @@ fn starts_answers_and_keeps_its_token_from_the_agents() {
         get(port, "/health", "secret-token"),
         get(port, "/health", "wrong"),
     ];
+    let send = |path: &str, token: &str, body: &str| {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(s, "POST {path} HTTP/1.1\r\nHost: localhost:{port}\r\nX-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let refused = [
+        get(port, "/state", "wrong"),
+        send("/api", "wrong", r#"{"action":"pause"}"#),
+    ];
     let check = Command::new(env!("CARGO_BIN_EXE_midas"))
         .args(["check", "--project"])
         .arg(d.join("Mimir"))
@@ -116,6 +127,15 @@ fn starts_answers_and_keeps_its_token_from_the_agents() {
         health[0]
     );
     assert!(health[1].starts_with("HTTP/1.1 403"), "{}", health[1]);
+    for r in &refused {
+        assert!(
+            r.starts_with("HTTP/1.1 403")
+                && r.contains(
+                    r#"{"error":"This window is out of date. Close it and open Midas again."}"#
+                ),
+            "{r}"
+        );
+    }
     let said = String::from_utf8_lossy(&check.stdout);
     assert!(said.contains("git: git version"), "{said}");
 }
