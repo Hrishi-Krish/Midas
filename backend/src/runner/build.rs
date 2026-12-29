@@ -162,7 +162,7 @@ impl Runner {
     }
 
     /// Wait after a step until the user approves it. True: go on. False: they asked for changes, and `change` has made them.
-    /// There is no automatic yes. After `reply_minutes` the task is set aside, so other work can go on until they are back.
+    /// There is no automatic yes, except to the brainstorm in auto mode. After `reply_minutes` the task is set aside, so other work can go on until they are back.
     fn checkpoint(
         &self,
         fid: &str,
@@ -181,6 +181,12 @@ impl Runner {
                 if !f.stops.iter().any(|s| s == step) {
                     return Ok(true);
                 }
+                if step == "brainstorm" && c.s.auto_mode.decides() {
+                    c.fm(fid).passed.push(key);
+                    c.event(&format!("{fid}: auto mode went on after the {step}"));
+                    return Ok(true);
+                }
+                let f = c.fm(fid);
                 let n = f
                     .passed
                     .iter()
@@ -215,13 +221,18 @@ impl Runner {
                 break (answer, g.text, g.n);
             }
             self.gate(Some(fid))?;
-            if now() > g.since + self.ctx.cfg().reply_minutes * 60.0 {
+            let mut c = self.lock();
+            if c.go_ahead(fid) {
+                continue; // auto mode was turned on meanwhile, however long it has waited
+            }
+            // read again: the copy above is from before a possible sleep
+            let Some(since) = c.f(fid).waiting().map(|g| g.since) else {
+                continue; // answered meanwhile
+            };
+            if now() > since + self.ctx.cfg().reply_minutes * 60.0 {
                 return Err(Halt::Parked);
             }
-            let c = self.lock();
-            if c.f(fid).waiting().is_some() {
-                drop(self.nap(c, Duration::from_secs(5)));
-            }
+            drop(self.nap(c, Duration::from_secs(5)));
         };
         let ok = answer != "change";
         if !ok {
@@ -235,16 +246,16 @@ impl Runner {
         Ok(ok)
     }
 
-    fn stage(&self, fid: &str, text: &str) {
+    pub(super) fn stage(&self, fid: &str, text: &str) {
         self.lock().stage(fid, text);
     }
 
-    fn env(&self, fid: &str) -> Go<Env> {
+    pub(super) fn env(&self, fid: &str) -> Go<Env> {
         self.read(fid, |f| f.env.clone())
             .ok_or_else(|| Halt::Failed("the task has no workspace".into()))
     }
 
-    fn untouched(&self, fid: &str) -> Go<()> {
+    pub(super) fn untouched(&self, fid: &str) -> Go<()> {
         Ok(self.ws.assert_untouched(&self.env(fid)?)?)
     }
 
@@ -258,6 +269,7 @@ impl Runner {
             self.gate(Some(fid))?;
         }
         self.stage(fid, "setting up its branch and dependencies");
+        self.savable(fid)?;
         let (slug, work) = self.read(fid, |f| (f.slug.clone(), f.work.clone()));
         let out = work.map_or_else(|| self.ws.new_work_item(&slug), Ok)?;
         let work = out.trim().lines().last().unwrap_or("").to_string();
@@ -500,6 +512,7 @@ impl Runner {
             return Ok(());
         }
         self.stage(fid, "checking the untouched code first, for comparison");
+        self.savable(fid)?;
         let already = self.ws.checks(&env, &|| self.cancelled(fid))?;
         self.gate(Some(fid))?;
         let mut c = self.lock();
@@ -582,6 +595,7 @@ impl Runner {
         let mut n = 0;
         loop {
             self.stage(fid, "running lint, tests and builds (no AI)");
+            self.savable(fid)?;
             let now = self.ws.checks(&env, &|| self.cancelled(fid))?;
             let bad = {
                 let mut c = self.lock();
@@ -675,6 +689,7 @@ impl Runner {
         let mut n = 0;
         loop {
             self.stage(fid, "testing locally (Sonnet)");
+            self.savable(fid)?;
             self.ws.ready(&env)?;
             let stack = match self.ws.stack(&env, TEST) {
                 Ok(s) => s,

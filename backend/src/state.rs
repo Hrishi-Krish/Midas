@@ -1,6 +1,7 @@
 //! What Midas remembers between runs: state.json. Fields this version does not know are kept.
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -9,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::project::Project;
 use crate::re;
+use crate::skills::{Kind, Place};
 use crate::util::{now, parse_clock};
 
 pub type Texts = IndexMap<String, String>;
@@ -26,6 +28,8 @@ pub struct State {
     /// Carry on with the backlog when the queue is empty.
     #[serde(default = "yes")]
     pub auto: bool,
+    #[serde(default)]
+    pub auto_mode: AutoMode,
     #[serde(default = "yes")]
     pub alerts: bool,
     /// The task the user's own services run from.
@@ -33,15 +37,146 @@ pub struct State {
     pub active: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage: Option<Feature>,
+    /// The skill or plugin that Claude wrote and the user has not applied yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub craft: Option<Craft>,
     /// The project these tasks belong to. Not kept here; its own file says what it is.
     #[serde(skip)]
     pub project: Arc<Project>,
+    /// There while this file cannot be written.
+    #[serde(skip)]
+    pub unsaved: Option<Unsaved>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
 
 fn yes() -> bool {
     true
+}
+
+/// Why the last save failed. Only in memory: it is about this run, not about the tasks.
+#[derive(Clone, Debug)]
+pub struct Unsaved {
+    pub file: PathBuf,
+    /// A full sentence, or the system's own words.
+    pub reason: String,
+    /// What the user can do about it.
+    pub fix: &'static str,
+    /// When saving was last tried.
+    pub tried: Instant,
+}
+
+impl Unsaved {
+    pub fn new(file: PathBuf, e: &std::io::Error) -> Unsaved {
+        use std::io::ErrorKind as Kind;
+        let (reason, fix) = match e.kind() {
+            Kind::StorageFull | Kind::QuotaExceeded => {
+                ("The disk is full.".into(), "Free some space on this disk.")
+            }
+            Kind::PermissionDenied | Kind::ReadOnlyFilesystem => (
+                "The folder is read-only, or your user may not write in it.".into(),
+                "Make the folder writable for your user.",
+            ),
+            Kind::NotFound => (
+                "The folder is gone.".into(),
+                "Put the folder back, or connect its disk again.",
+            ),
+            _ => (e.to_string(), "Check the folder and its disk."),
+        };
+        Unsaved {
+            file,
+            reason,
+            fix,
+            tried: Instant::now(),
+        }
+    }
+}
+
+/// A draft of a skill or plugin.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Craft {
+    pub place: Place,
+    pub kind: Kind,
+    pub name: String,
+    pub new: bool,
+    /// working, done or failed
+    pub state: String,
+    pub wishes: Vec<Wish>,
+    #[serde(default)]
+    pub session: Option<String>,
+    /// What the session cost so far.
+    #[serde(default)]
+    pub total: f64,
+}
+
+/// What the user asked for, and Claude's answer.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wish {
+    pub text: String,
+    pub reply: String,
+    pub error: String,
+    pub cost: f64,
+    pub at: f64,
+}
+
+impl Craft {
+    pub fn new(place: Place, kind: Kind, name: String, new: bool) -> Craft {
+        Craft {
+            place,
+            kind,
+            name,
+            new,
+            state: String::new(),
+            wishes: vec![],
+            session: None,
+            total: 0.0,
+        }
+    }
+    pub fn working(&self) -> bool {
+        self.state == "working"
+    }
+}
+
+/// What Midas does by itself while the user is away. The backlog has a switch of its own, `State::auto`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a switch of its own on the settings page"
+)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoMode {
+    /// The main switch. The others count only while it is on.
+    pub on: bool,
+    /// Go on after the brainstorm without an OK, and take the recommended answer to questions.
+    pub decide: bool,
+    /// Make a task of what the usage page finds worth improving.
+    pub findings: bool,
+    /// Think of new tasks when nothing else is left.
+    pub ideas: bool,
+    /// How many tasks of its own may be there before the user has dealt with them.
+    pub most: usize,
+    /// The findings that have had their task.
+    pub raised: Vec<String>,
+}
+
+impl Default for AutoMode {
+    fn default() -> Self {
+        AutoMode {
+            on: false,
+            decide: true,
+            findings: true,
+            ideas: true,
+            most: 10,
+            raised: vec![],
+        }
+    }
+}
+
+impl AutoMode {
+    pub fn decides(&self) -> bool {
+        self.on && self.decide
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -52,6 +187,12 @@ pub struct Limit {
     pub until: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_until: Option<f64>,
+    /// Dollars a day may cost before building pauses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<f64>,
+    /// The day on which the daily limit last paused building.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_hit: Option<String>,
 }
 
 impl Limit {
@@ -97,6 +238,9 @@ pub struct Feature {
     pub mail: IndexMap<String, Vec<String>>,
     pub skips: Vec<String>,
     pub trail: Vec<Trail>,
+    /// What happened to it, oldest first, as in the project's own list.
+    #[serde(default)]
+    pub events: Vec<String>,
     pub asks: Vec<Ask>,
     pub git: Git,
     /// Steps the user did, by "round-step".
@@ -122,6 +266,12 @@ pub struct Feature {
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub now: bool,
+    /// Midas added it by itself, out of its "findings" or its "ideas".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<String>,
+    /// Review and merge for me: the choice, and how far it has come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<Land>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -135,6 +285,78 @@ fn text_or_nothing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D:
 /// Tells "not there" from null.
 fn there<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
+}
+
+/// The user's choice to have a built task reviewed and merged, and what has been done of it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Land {
+    /// The user's choice.
+    pub on: bool,
+    /// The loop has it, or will.
+    pub going: bool,
+    /// "", start, review, commit, update, checks, push, merge, local, after or restart.
+    pub step: String,
+    /// Number of the present or last review: step `review-{n}`, agent `reviewer-{n}`.
+    pub n: usize,
+    /// Repo to the tree that was reviewed. It moves along with a merge from the target branch.
+    pub print: Texts,
+    /// Repo to the files in which an agent settled a conflict with the target branch.
+    pub settled: Texts,
+    /// None until the reviewer has answered.
+    pub review: Option<Review>,
+    /// The target branch came in, and the checks have not passed since.
+    pub check: bool,
+    /// Repo to the commit on the target branch that holds the work.
+    pub merged: Texts,
+    /// Commands after the merge that finished.
+    pub ran: usize,
+    /// The stamp of the Midas program before the first of those commands.
+    pub program: String,
+    /// The user's services to start again: those that ran when this got there.
+    pub services: Vec<String>,
+    /// Sentences about what happened after the merge.
+    pub notes: Vec<String>,
+    /// Why it stopped.
+    pub stop: Option<Stop>,
+}
+
+impl Land {
+    /// Forget all progress. The choice and the number of the last review stay.
+    pub fn again(&mut self) {
+        *self = Land {
+            on: self.on,
+            n: self.n,
+            ..Land::default()
+        };
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Review {
+    pub summary: String,
+    /// What must be fixed before a merge.
+    pub must: Vec<Point>,
+    pub remarks: Vec<Point>,
+    pub cost: f64,
+    pub at: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Point {
+    /// Such as `repo/src/x.rs:12`, or "".
+    pub at: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stop {
+    pub step: String,
+    pub text: String,
+    pub at: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -263,6 +485,41 @@ pub struct Git {
     pub draft: Option<Draft>,
     pub sum: Option<Tally>,
     pub at: Option<f64>,
+    /// What a push is doing beyond pushing, such as settling a conflict.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doing: String,
+    /// Since when a conflict is being settled. None: none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<f64>,
+    /// The last thing the agent that settles it said or did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last: String,
+    /// A conflict could not be settled the last time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clash: bool,
+    /// What the user told the agent about it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub advice: String,
+    /// A merge that is not checked yet, and where the branch goes back to if the program ends now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<Move>,
+}
+
+impl Git {
+    /// Nothing is being settled any more.
+    pub fn settled(&mut self) {
+        self.doing.clear();
+        self.last.clear();
+        (self.since, self.back) = (None, None);
+    }
+}
+
+/// A task's branch in `repo` that goes from one commit to another.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Move {
+    pub repo: String,
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -280,6 +537,9 @@ pub struct Tally {
     pub pushed: usize,
     #[serde(default)]
     pub links: Texts,
+    /// The target branches that hold all of the task's commits. Empty: it does not look merged.
+    #[serde(default)]
+    pub landed: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -324,6 +584,13 @@ pub struct Question {
     pub state: String,
 }
 
+impl Question {
+    /// Whether the agent may go on with its own recommendation if nobody answers.
+    pub fn can_guess(&self) -> bool {
+        self.on_timeout != "skip" && !self.recommended.is_empty()
+    }
+}
+
 impl Feature {
     pub fn new(id: &str, title: &str, tier: &str, line: &str, stops: &[String]) -> Feature {
         Feature {
@@ -358,6 +625,7 @@ impl Feature {
             mail: IndexMap::new(),
             skips: vec![],
             trail: vec![],
+            events: vec![],
             asks: vec![],
             git: Git::default(),
             marked: IndexMap::new(),
@@ -369,8 +637,14 @@ impl Feature {
             was: None,
             before: None,
             now: false,
+            made: None,
+            land: None,
             other: Map::new(),
         }
+    }
+    /// Whether the loop is reviewing and merging it, or will.
+    pub fn landing(&self) -> bool {
+        self.land.as_ref().is_some_and(|x| x.going) && self.status != "deleted"
     }
     pub fn is(&self, statuses: &[&str]) -> bool {
         statuses.contains(&self.status.as_str())
@@ -378,6 +652,13 @@ impl Feature {
     /// The wait that has no answer yet.
     pub fn waiting(&self) -> Option<&Gate> {
         self.gate.as_ref().filter(|g| g.answer.is_none())
+    }
+    /// The branches an approved task looks merged into. Empty while it is being pushed.
+    pub fn landed(&self) -> &[String] {
+        match &self.git.sum {
+            Some(n) if self.status == "approved" && !self.git.busy => &n.landed,
+            _ => &[],
+        }
     }
     pub fn here(&self) -> bool {
         self.env.as_ref().is_some_and(Env::exists)
@@ -421,10 +702,13 @@ impl State {
             baseline: IndexMap::new(),
             limit: Limit::default(),
             auto: true,
+            auto_mode: AutoMode::default(),
             alerts: true,
             active: None,
             triage: None,
+            craft: None,
             project: Arc::default(),
+            unsaved: None,
             other: Map::new(),
         }
     }
@@ -448,9 +732,20 @@ pub fn slugify(id: &str, title: &str) -> String {
         .to_string()
 }
 
+/// The task an event is about: the text up to the first colon or space. Not always a task.
+pub fn event_task(text: &str) -> &str {
+    text.split([':', ' ']).next().unwrap_or("")
+}
+
+/// Lists of events keep their newest 200.
+pub fn keep_newest(events: &mut Vec<String>) {
+    let extra = events.len().saturating_sub(200);
+    events.drain(..extra);
+}
+
 /// Which step a stage belongs to.
 pub fn stage_step(text: &str) -> &'static str {
-    let steps: [(&regex::Regex, &str); 10] = [
+    let steps: [(&regex::Regex, &str); 13] = [
         (re!(r"^setting up"), "setup"),
         (re!(r"^waiting for your OK"), "you"),
         (re!(r"^(re)?(working the )?brainstorm"), "brainstorm"),
@@ -461,6 +756,14 @@ pub fn stage_step(text: &str) -> &'static str {
         (re!(r"^running lint"), "checks"),
         (re!(r"^fixing"), "fix"),
         (re!(r"^ordering"), "triage"),
+        (re!(r"^thinking of"), "ideas"),
+        (re!(r"^reviewing the changes"), "review"),
+        (
+            re!(
+                r"^(getting ready to review|committing the changes|bringing in the latest|settling the conflict|pushing its branch|merging into|updating your own|running the project's commands|restarting your services)"
+            ),
+            "land",
+        ),
     ];
     steps
         .iter()
@@ -498,6 +801,17 @@ fn bring_up_to_date(s: &mut Value, cfg: &Config) {
                 upgrade(f, extra, &events);
             }
             fill_in(f, extra);
+            // Not in `extra`: an older file's history comes from the project's list.
+            if !f.contains_key("events") {
+                let id = f.get("id").and_then(Value::as_str);
+                let mut own: Vec<String> = events
+                    .iter()
+                    .filter(|e| e.get(18..).is_some_and(|x| Some(event_task(x)) == id))
+                    .cloned()
+                    .collect();
+                keep_newest(&mut own);
+                f.insert("events".into(), json!(own));
+            }
             if let Some(env) = f.get_mut("env").and_then(Value::as_object_mut)
                 && !env.contains_key("start")
             {
@@ -594,6 +908,93 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_save_is_told_in_plain_words() {
+        use std::io::{Error, ErrorKind as Kind};
+        let told = |e: Error| {
+            let u = Unsaved::new("state.json".into(), &e);
+            (u.reason, u.fix)
+        };
+        for (kinds, reason, fix) in [
+            (
+                &[Kind::StorageFull, Kind::QuotaExceeded][..],
+                "The disk is full.",
+                "Free some space on this disk.",
+            ),
+            (
+                &[Kind::PermissionDenied, Kind::ReadOnlyFilesystem][..],
+                "The folder is read-only, or your user may not write in it.",
+                "Make the folder writable for your user.",
+            ),
+            (
+                &[Kind::NotFound][..],
+                "The folder is gone.",
+                "Put the folder back, or connect its disk again.",
+            ),
+        ] {
+            for &kind in kinds {
+                assert_eq!(told(kind.into()), (reason.into(), fix), "{kind:?}");
+            }
+        }
+        assert_eq!(
+            told(Error::other("odd")),
+            ("odd".into(), "Check the folder and its disk.")
+        );
+    }
+
+    #[test]
+    fn a_failed_save_is_not_written_to_the_file() {
+        let mut s = State::empty();
+        let e = std::io::Error::other("odd");
+        s.unsaved = Some(Unsaved::new("state.json".into(), &e));
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v.get("unsaved"), None, "{v}");
+    }
+
+    #[test]
+    fn events_belong_to_tasks() {
+        for (text, task) in [
+            ("SHOP-1: text", "SHOP-1"),
+            ("SHOP-12 Title: built", "SHOP-12"),
+            ("Paused: SHOP-1 is stuck", "Paused"),
+            ("", ""),
+        ] {
+            assert_eq!(event_task(text), task, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_limit_without_the_daily_fields_loads_and_stays_without_them() {
+        let limit: Limit = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_string(&limit).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_task_from_before_has_no_choice_to_merge_and_none_is_written() {
+        let f = Feature::new("A-1", "t", "Must have", "line", &[]);
+        let text = serde_json::to_string(&f).unwrap();
+        assert!(!text.contains("\"land\""), "{text}");
+        let back: Feature = serde_json::from_str(&text).unwrap();
+        assert!(back.land.is_none() && !back.landing());
+    }
+
+    #[test]
+    fn progress_with_fields_missing_loads_and_can_be_forgotten() {
+        let mut land: Land =
+            serde_json::from_str(r#"{"on": true, "going": true, "n": 2, "check": true}"#).unwrap();
+        assert!(land.review.is_none() && land.merged.is_empty());
+        let mut f = Feature::new("A-1", "t", "Must have", "line", &[]);
+        f.land = Some(land.clone());
+        assert!(f.landing());
+        f.status = "deleted".into();
+        assert!(!f.landing());
+        land.again();
+        assert_eq!(
+            (land.on, land.going, land.n, land.check),
+            (true, false, 2, false)
+        );
+    }
+
+    #[test]
     fn stages_belong_to_steps() {
         for (text, step) in [
             ("brainstorm (Opus)", "brainstorm"),
@@ -604,6 +1005,20 @@ mod tests {
             ("adding your input: BE-1", "build"),
             ("built. Ready for your review.", "other"),
             ("waiting for your OK after the plan", "you"),
+            ("getting ready to review and merge", "land"),
+            ("reviewing the changes (Opus)", "review"),
+            ("committing the changes", "land"),
+            ("bringing in the latest dev", "land"),
+            ("settling the conflict with the latest dev (Opus)", "land"),
+            (
+                "running lint, tests and builds again, with the latest dev (no AI)",
+                "checks",
+            ),
+            ("pushing its branch", "land"),
+            ("merging into dev and main", "land"),
+            ("updating your own dev", "land"),
+            ("running the project's commands after the merge", "land"),
+            ("restarting your services", "land"),
         ] {
             assert_eq!(stage_step(text), step, "{text}");
         }

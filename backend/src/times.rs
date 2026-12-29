@@ -16,10 +16,11 @@ fn work() -> &'static [&'static str] {
 
 /// Seconds a task spent on a step in stages that began after `since` (0.0: all of them).
 pub fn spent(f: &Feature, step: &str, since: f64) -> f64 {
-    // building includes a look at the untouched code, and the checks include their fixes
+    // building includes a look at the untouched code, the checks include their fixes, and the review the merge
     let also = match step {
         "build" => "baseline",
         "checks" => "fix",
+        "review" => "land",
         _ => step,
     };
     f.trail
@@ -56,7 +57,8 @@ pub fn usual(f: &Feature, s: &State) -> Option<IndexMap<&'static str, f64>> {
 
 /// Seconds of work left on the task being built.
 pub fn eta(f: &Feature, s: &State) -> Option<f64> {
-    if f.status != "building" || s.paused.is_some() || s.limit.until() > now() {
+    let held = s.paused.is_some() || s.unsaved.is_some() || s.limit.until() > now();
+    if f.status != "building" || held {
         return None;
     }
     let usual = usual(f, s)?;
@@ -89,7 +91,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::state::{From, Gate, Mark, Trail};
+    use crate::state::{From, Gate, Mark, Trail, Unsaved};
 
     fn stage(step: &str, at: f64, end: Option<f64>) -> Trail {
         Trail {
@@ -222,14 +224,20 @@ mod tests {
                 ("build", 20.0),
                 ("checks", 30.0),
                 ("fix", 40.0),
+                ("review", 50.0),
+                ("land", 60.0),
             ],
         );
         f.trail[1].held = Some(12.0);
-        let got = ["build", "checks", "plan"].map(|x| spent(&f, x, 0.0));
-        assert!(
-            (got[0] - 13.0).abs() < 1e-6 && (got[1] - 70.0).abs() < 1e-6 && got[2] < 1e-6,
-            "{got:?}"
-        );
+        for (step, secs) in [
+            ("build", 13.0),
+            ("checks", 70.0),
+            ("review", 110.0),
+            ("plan", 0.0),
+        ] {
+            let got = spent(&f, step, 0.0);
+            assert!((got - secs).abs() < 1e-6, "{step}: {got}");
+        }
     }
 
     #[test]
@@ -298,6 +306,10 @@ mod tests {
         s.paused = None;
         s.limit.until = Some(now() + 60.0);
         assert_eq!(eta(&f, &s), None, "at the usage limit");
+        s.limit.until = None;
+        let e = std::io::Error::other("odd");
+        s.unsaved = Some(Unsaved::new("state.json".into(), &e));
+        assert_eq!(eta(&f, &s), None, "the task list cannot be saved");
         let mut off = f.clone();
         off.status = "paused".into();
         assert_eq!(eta(&off, &history(&ALL)), None, "not building");
