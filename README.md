@@ -147,6 +147,8 @@ An example with two repositories in one folder:
 
 **Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
 
+**Events** lists the last 200 things that happened. Search them by words, task number or task title, filter them by kind, and *Download* saves what you see as a text file.
+
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
 - *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
