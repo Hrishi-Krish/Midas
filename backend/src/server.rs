@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::runner::Runner;
-use crate::util::field;
+use crate::skills::{self, Place};
+use crate::util::{decode, field};
 use crate::{accounts, health, panel, re, services};
 
 /// Starts answering in the background. Returns the page's address.
@@ -43,6 +44,9 @@ fn allowed(runner: &Runner, req: &Request, port: u16) -> bool {
         && same(get("X-Token"), &runner.token)
 }
 
+/// What a refused request is told. The page shows it when a button is pressed with an old key.
+const REFUSED: &str = "This window is out of date. Close it and open Midas again.";
+
 fn answer(runner: &Arc<Runner>, mut req: Request, port: u16) {
     let url = req.url().to_string();
     let ok = allowed(runner, &req, port);
@@ -55,7 +59,7 @@ fn answer(runner: &Arc<Runner>, mut req: Request, port: u16) {
             Some(v) => (200, v.to_string(), "application/json"),
             None => (
                 403,
-                r#"{"error":"Open the link printed in the terminal."}"#.into(),
+                json!({"error": REFUSED}).to_string(),
                 "application/json",
             ),
         },
@@ -71,7 +75,11 @@ fn answer(runner: &Arc<Runner>, mut req: Request, port: u16) {
                 Err(e) => (400, json!({"error": e}).to_string(), "application/json"),
             }
         }
-        _ => (403, "{}".into(), "application/json"),
+        _ => (
+            403,
+            json!({"error": REFUSED}).to_string(),
+            "application/json",
+        ),
     };
     let mut out = Response::from_string(body).with_status_code(code);
     for (k, v) in [
@@ -99,6 +107,9 @@ fn act(runner: &Arc<Runner>, d: &Value) -> Result<Option<String>, String> {
         )
         .map_err(|e| e.0);
     }
+    if field(d, "action").starts_with("skill-") {
+        return Ok(runner.skill_action(d));
+    }
     runner.action(d)
 }
 
@@ -107,6 +118,7 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
     match url {
         "/state" => return Some(runner.view()),
         "/usage" => return Some(runner.usage_view()),
+        "/settings" => return Some(runner.ctx.settings_view()),
         "/health" => {
             let root = runner.ctx.root.to_string_lossy();
             return Some(json!(health::look(
@@ -123,7 +135,23 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
                 trying.as_ref(),
             ));
         }
+        "/skills" => {
+            return Some(json!({"places": [
+                skills::view(&runner.ctx, Place::Project),
+                skills::view(&runner.ctx, Place::Personal),
+            ], "budget": runner.ctx.cfg().skill_budget_usd, "kept": skills::kept(&runner.ctx)}));
+        }
+        "/skill-draft" => return Some(runner.craft()),
         _ => {}
+    }
+    if let Some(m) = re!(r"^/skill(-check)?/(project|personal)/([^/]+)$").captures(url) {
+        let (place, name) = (Place::parse(&m[2]).ok()?, decode(&m[3]));
+        let done = if m.get(1).is_some() {
+            skills::check(&runner.ctx, place, &name)
+        } else {
+            skills::open(&runner.ctx, place, &name)
+        };
+        return Some(done.unwrap_or_else(|e| json!({"error": e.0})));
     }
     if let Some(m) = re!(r"^/log/(\w+)$")
         .captures(url)
@@ -142,7 +170,8 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
         ("changes", None) => Some(runner.changes(fid)),
         ("draft", None) => Some(runner.read(fid, |f| json!(f.git.draft))),
         ("doc", Some(name)) => {
-            Some(json!({"text": panel::document(&runner.read(fid, Clone::clone), name)}))
+            let f = runner.read(fid, Clone::clone);
+            Some(json!({"text": panel::document(&f, name), "docs": panel::documents(&f)}))
         }
         ("commit", Some(x)) => {
             let (repo, sha) = x
