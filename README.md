@@ -164,6 +164,7 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - **Edit** on a task's page changes its priority and what it waits for until the task is finished, and its title and text until agents have read them. Tasks that would wait for each other are refused. The requirements file is not changed.
 - **Duplicate** opens the *Add a task* window filled in from that task.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
+- The message after approving, marking as merged and deleting offers **Undo**. A deleted task that was in the queue goes back to its place there, also with *Restore*. A task deleted while it was being built comes back On hold.
 - *Try it* starts a finished build on ports of its own, so it does not disturb yours.
 
 **Saving the work**, on a task's page under *Save the work*

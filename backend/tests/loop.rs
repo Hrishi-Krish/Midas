@@ -191,6 +191,13 @@ impl World {
         self.r.lock().s.auto = false;
         self.go("the empty queue", |w| w.phase("queue is empty"));
     }
+    /// The tasks are read in, and the loop is not running.
+    fn planned() -> World {
+        let mut w = World::new();
+        w.quiet();
+        w.again(true);
+        w
+    }
     /// MV2-002, put on hold while this agent works.
     fn held(&mut self, agent: &str) {
         self.quiet();
@@ -1387,6 +1394,122 @@ fn delete_and_hold_while_running() {
     w.to(F, "deleted");
     w.ok("restore", json!({}));
     assert_eq!(w.st(F), "paused");
+}
+
+/// Status, place in the queue and the order.
+fn placed(w: &World, fid: &str) -> (String, bool, Vec<String>) {
+    let c = w.r.lock();
+    let f = c.f(fid);
+    (f.status.clone(), f.queued, c.s.order.clone())
+}
+
+#[test]
+fn restore_puts_a_task_back_where_it_was() {
+    let w = World::planned();
+    let ids = ["MV2-010", "MV2-011", "MV2-003"];
+    for id in ids {
+        assert_eq!(w.on("queue", id, json!({})), None);
+    }
+    for (id, queued) in [("MV2-011", true), (F, false)] {
+        let before = placed(&w, id);
+        assert_eq!((before.0.as_str(), before.1), ("ready", queued), "{id}");
+        assert_eq!(w.on("delete", id, json!({})), None);
+        assert_eq!(w.st(id), "deleted");
+        assert_eq!(w.on("restore", id, json!({})), None);
+        assert_eq!(placed(&w, id), before, "{id}");
+    }
+}
+
+#[test]
+fn several_tasks_come_back_together_though_some_already_did() {
+    let w = World::planned();
+    let ids = ["MV2-010", F, "MV2-003"];
+    assert_eq!(w.on("queue", ids[0], json!({})), None);
+    assert_eq!(w.on("queue", ids[2], json!({})), None);
+    let all = |w: &World| ids.map(|id| placed(w, id));
+    let before = all(&w);
+    let many = |kind: &str| act(&w.r, json!({"action": kind, "features": ids}));
+    assert_eq!(many("delete"), None);
+    assert_eq!(w.on("restore", ids[0], json!({})), None);
+    assert_eq!(many("restore"), None);
+    assert_eq!(all(&w), before);
+}
+
+#[test]
+fn a_deleted_task_remembers_the_queue_over_a_restart() {
+    let mut w = World::planned();
+    w.ok("queue", json!({}));
+    w.ok("delete", json!({}));
+    w.again(true);
+    w.ok("restore", json!({}));
+    assert!(w.f().queued);
+}
+
+#[test]
+fn a_state_from_before_the_queue_was_remembered_still_loads() {
+    let mut w = World::planned();
+    w.ok("queue", json!({}));
+    w.ok("delete", json!({}));
+    w.end();
+    let file = w.ctx.state();
+    let mut s: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let f = s["features"][F].as_object_mut().unwrap();
+    assert!(f.remove("was_queued").is_some());
+    fs::write(&file, s.to_string()).unwrap();
+    w.again(true);
+    w.ok("restore", json!({}));
+    assert_eq!((w.st(F), w.f().queued), ("ready".into(), false));
+}
+
+#[test]
+fn restore_while_agents_are_stopping_holds_the_task() {
+    let w = World::planned();
+    w.edit(|f| f.status = "building".into());
+    w.r.lock().current = Some(F.into());
+    w.ok("delete", json!({}));
+    assert_eq!(
+        (w.st(F), w.f().skip),
+        ("building".into(), Some("delete".into()))
+    );
+    w.ok("restore", json!({}));
+    assert_eq!(
+        (w.st(F), w.f().skip),
+        ("building".into(), Some("hold".into()))
+    );
+}
+
+#[test]
+fn restore_at_once_after_deleting_a_running_task() {
+    let mut w = World::new();
+    w.flag("hang-planner");
+    w.quiet();
+    w.ok("start", json!({}));
+    w.go("the planner", |w| w.heard_from(F, "planner"));
+    w.ok("delete", json!({}));
+    w.ok("restore", json!({}));
+    w.done("paused");
+}
+
+#[test]
+fn undo_takes_back_only_the_step_it_was_shown_for() {
+    let w = World::planned();
+    let undo = |of: &str| w.act("reopen", json!({"undo": of}));
+    let waits = || {
+        let c = w.r.lock();
+        c.unmet(c.f("MV2-001"))
+    };
+    w.edit(|f| f.status = "built".into());
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    let late = Some(format!("{F} has moved on since, so nothing was undone."));
+    assert_eq!((undo("approved"), w.st(F)), (late.clone(), "merged".into()));
+    assert_eq!((undo("merged"), w.st(F)), (None, "approved".into()));
+    assert_eq!(waits(), [F]);
+    assert_eq!((undo("approved"), w.st(F)), (None, "built".into()));
+    assert_eq!((undo("approved"), w.st(F)), (late, "built".into()));
+    w.edit(|f| f.status = "in_progress".into());
+    w.ok("approve", json!({}));
+    assert_eq!((undo("approved"), w.st(F)), (None, "in_progress".into()));
 }
 
 #[test]

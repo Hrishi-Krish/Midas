@@ -640,6 +640,24 @@ fn after_the_merge_began_it_cannot_be_turned_off_and_a_restart_runs_the_commands
 }
 
 #[test]
+fn undoing_a_delete_after_the_merge_leaves_it_merged_and_goes_on() {
+    let mut w = World::with(|ctx| {
+        Arc::make_mut(&mut ctx.project).after_merge =
+            vec!["test -f '{root}/go' || exec sleep 60".into()];
+    });
+    w.start();
+    w.on();
+    until(&w.r, "the command", 20, || {
+        w.land().step == "after" && !w.ctx.checks_running().is_empty()
+    });
+    w.flag("Mimir/go");
+    assert_eq!(w.act(json!({"action": "delete"})), None);
+    assert_eq!(w.act(json!({"action": "restore"})), None);
+    w.merged();
+    assert_eq!(w.counts(), (1, 1));
+}
+
+#[test]
 fn it_can_be_turned_off_and_held_before_it_merges() {
     let mut w = World::new();
     // building is off, so it waits its turn

@@ -457,6 +457,7 @@ impl Runner {
         }
         if f.skip.take().as_deref() == Some("delete") {
             f.was = Some(std::mem::replace(&mut f.status, "deleted".into())); // asked for just as it finished
+            f.was_queued = std::mem::take(&mut f.queued);
         }
         if f.next_round && (f.is(&["built", "failed"]) || landing && f.status == "approved") {
             c.start_round(fid);

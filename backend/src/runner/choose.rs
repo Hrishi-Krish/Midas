@@ -155,12 +155,15 @@ impl Core {
         let f = self.fm(fid);
         let merged = f.status == "merged";
         let (status, text) = match f.skip.take().as_deref() {
+            // its delete was undone while the work after the merge was stopping
+            Some("hold") if merged => ("merged", "restored by you. It goes on after its merge"),
             Some("hold") => ("paused", "paused by you. It continues from the same point"),
             Some("delete") => ("deleted", "deleted by you"),
             _ => ("skipped", "skipped"),
         };
         let was = if merged { "merged" } else { "paused" };
         (f.queued, f.status, f.was) = (false, status.into(), Some(was.into()));
+        f.was_queued = false; // a stopped task comes back on hold, or merged
         self.event(&format!("{fid}: {text}"));
     }
 
@@ -288,7 +291,8 @@ impl Core {
             }
             "delete" if st != "deleted" => {
                 let f = self.fm(fid);
-                (f.was, f.status, f.queued) = (Some(st), "deleted".into(), false);
+                f.was_queued = std::mem::take(&mut f.queued);
+                (f.was, f.status) = (Some(st), "deleted".into());
             }
             "approve" => {
                 if !["built", "in_progress"].contains(&st.as_str()) {
@@ -328,6 +332,10 @@ impl Core {
                     let ws = self.ws.clone();
                     std::thread::spawn(move || ws.slim(&env));
                 }
+            }
+            // the Undo of a message: only the step it was shown for
+            "reopen" if !field(d, "undo").is_empty() && field(d, "undo") != st => {
+                return no(format!("{fid} has moved on since, so nothing was undone."));
             }
             "reopen" if ["approved", "merged"].contains(&st.as_str()) => {
                 if self.f(fid).landing() {
@@ -375,9 +383,14 @@ impl Core {
                     .inputs
                     .retain(|x| x.id != id || !x.to.is_empty());
             }
+            // its agents are still stopping: hold it instead. It may have finished meanwhile.
+            "restore" if self.f(fid).skip.as_deref() == Some("delete") => {
+                self.fm(fid).skip = Some("hold".into());
+            }
             "restore" if st == "deleted" => {
                 let f = self.fm(fid);
                 f.status = f.was.clone().unwrap_or_else(|| "ready".into());
+                f.queued = std::mem::take(&mut f.was_queued);
             }
             _ => {}
         }
