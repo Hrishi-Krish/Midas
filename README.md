@@ -283,6 +283,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 | `backend/prompts/` | the agents' instructions |
 | `backend/tests/` | the tests, with a stand-in for Claude |
 | `projects/` | project files kept outside their projects |
+| `.claude/` | how to work on Midas itself with Claude: skills for each part, three helper agents, and hooks. `CLAUDE.md` says when to use which |
 
 ## Where things are
 
