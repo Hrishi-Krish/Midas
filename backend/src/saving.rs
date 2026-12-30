@@ -6,16 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::conflict::Conflict;
 use crate::envs::{keep_out, web_url};
 use crate::process::{EnvError, Out, Res, capture};
+use crate::project::{Server, host};
 use crate::re;
 use crate::state::{Env, Feature, Tally, Texts};
-use crate::util::{encode, head as first, realpath, tail};
+use crate::util::{capital, encode, head as first, realpath, tail};
 
 /// Characters of one file's changes that the page shows.
 const SHOWN: usize = 60_000;
@@ -186,11 +187,13 @@ pub struct Repo {
     pub out: Vec<String>,
     pub commits: Vec<Commit>,
     pub undo: Option<String>,
-    /// Where to go on GitLab.
+    /// Where to go on the git server.
     pub link: String,
     pub error: String,
     /// The branch this work is meant for, without its server.
     pub target: String,
+    /// The newest of the task's commits is in this computer's copy of that branch.
+    pub landed: bool,
 }
 pub type Status = IndexMap<String, Repo>;
 
@@ -212,6 +215,10 @@ pub fn status(f: &Feature) -> Res<Status> {
             Some(x) if !x.is_empty() => x.clone(),
             _ => new_request(env, repo)?,
         };
+        let landed = match cs.first() {
+            Some(tip) => is_in(env, repo, &tip.sha, &aim_ref(env, repo))?,
+            None => false,
+        };
         out.insert(
             repo.into(),
             Repo {
@@ -222,6 +229,7 @@ pub fn status(f: &Feature) -> Res<Status> {
                 link,
                 error: f.git.error.get(repo).cloned().unwrap_or_default(),
                 target: aim(env, repo).into(),
+                landed,
             },
         );
     }
@@ -236,10 +244,24 @@ pub fn tally(st: &Status) -> Tally {
             .filter(|c| c.pushed == pushed)
             .count()
     };
+    let (left, local) = (st.values().map(|r| r.left.len()).sum(), count(false));
+    let own = || st.values().filter(|r| !r.commits.is_empty());
+    let landed = if left == 0 && local == 0 && own().all(|r| r.landed) {
+        // empty as well if no repo has commits
+        own()
+            .map(|r| r.target.as_str())
+            .collect::<IndexSet<_>>()
+            .into_iter()
+            .map(String::from)
+            .collect()
+    } else {
+        Vec::new()
+    };
     Tally {
-        left: st.values().map(|r| r.left.len()).sum(),
-        local: count(false),
+        left,
+        local,
         pushed: count(true),
+        landed,
         links: st
             .iter()
             .filter(|(_, r)| !r.link.is_empty())
@@ -254,6 +276,17 @@ fn aim<'a>(env: &'a Env, repo: &str) -> &'a str {
     target.strip_prefix("origin/").unwrap_or(target)
 }
 
+/// The full name of that branch as this computer has it, so that it is never read as the task's own.
+fn aim_ref(env: &Env, repo: &str) -> String {
+    let target = env.target(repo);
+    let kind = if aim(env, repo) == target {
+        "heads" // a branch that is only on this computer
+    } else {
+        "remotes"
+    };
+    format!("refs/{kind}/{target}")
+}
+
 /// The git server's own page for asking to merge the task's branch.
 fn new_request(env: &Env, repo: &str) -> Res<String> {
     let web = web_url(&env.repo(repo))?;
@@ -262,11 +295,11 @@ fn new_request(env: &Env, repo: &str) -> Res<String> {
         return Ok(web);
     }
     let (from, to) = (encode(&env.branch), encode(target));
-    let host = web.split('/').nth(2).unwrap_or("");
-    if host.contains("bitbucket") {
+    let server = Server::of(&web);
+    if server == Some(Server::Bitbucket) {
         return Ok(format!("{web}/pull-requests/new?source={from}&dest={to}"));
     }
-    if host.contains("github") || host.contains("gitea") || host.contains("codeberg") {
+    if matches!(server, Some(Server::GitHub | Server::Gitea)) || host(&web).contains("codeberg") {
         return Ok(format!("{web}/compare/{to}...{from}?expand=1"));
     }
     let q = [
@@ -287,10 +320,12 @@ pub struct Row {
     pub binary: bool,
     pub patch: String,
     pub cut: bool,
+    /// Which content and permissions the change goes from and to. The page uses it to know what was read.
+    pub mark: String,
 }
 
 /// Turn git's three listings into one row per file.
-fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
+fn split(raw: &str, numbers: &str, patch: &str) -> Vec<Row> {
     let count: HashMap<&str, (&str, &str)> = numbers
         .split('\0')
         .filter_map(|n| {
@@ -306,10 +341,15 @@ fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
         }
         parts.entry(name).or_default().push_str(line);
     }
-    let x: Vec<&str> = names.split('\0').collect();
+    let x: Vec<&str> = raw.split('\0').collect();
     x.chunks_exact(2)
-        .map(|p| {
-            let (st, name) = (p[0], p[1]);
+        .filter_map(|p| {
+            let name = p[1];
+            // ":<old mode> <new mode> <old content> <new content> <status>"
+            let mut about = p[0].trim_start_matches(':').split(' ');
+            let (was, is) = (about.next()?, about.next()?);
+            let (old, new) = (about.next()?, about.next()?);
+            let st = about.next()?;
             let (add, gone) = count.get(name).copied().unwrap_or(("0", "0"));
             let body = parts
                 .get(format!("diff --git a/{name} b/{name}").as_str())
@@ -319,7 +359,7 @@ fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
                 .and_then(|m| body.get(m.start()..))
                 .unwrap_or("");
             let shown = first(body, SHOWN);
-            Row {
+            Some(Row {
                 file: name.into(),
                 st: st.into(),
                 add: add.parse().unwrap_or(0),
@@ -327,7 +367,8 @@ fn split(names: &str, numbers: &str, patch: &str) -> Vec<Row> {
                 binary: add == "-",
                 patch: shown.into(),
                 cut: shown.len() < body.len(),
-            }
+                mark: format!("{was}.{is}.{}.{}", first(old, 12), first(new, 12)),
+            })
         })
         .collect()
 }
@@ -361,7 +402,7 @@ pub fn between(was: &Path, now: &Path) -> Res<Vec<Row>> {
         go(now, "b", &[&how, more, &[a.as_str(), b.as_str()]].concat())
     };
     Ok(split(
-        &diff(&["--name-status", "-z"])?,
+        &diff(&["--raw", "--no-abbrev", "-z"])?,
         &diff(&["--numstat", "-z"])?,
         &diff(&[])?,
     ))
@@ -422,7 +463,7 @@ pub fn pending(env: &Env, repo: &str, only: Option<&[String]>) -> Res<Pending> {
     };
     Ok(Pending {
         files: split(
-            &diff(&["--name-status", "-z"])?,
+            &diff(&["--raw", "--no-abbrev", "-z"])?,
             &diff(&["--numstat", "-z"])?,
             &diff(&[])?,
         ),
@@ -450,7 +491,7 @@ pub fn shown(env: &Env, repo: &str, sha: &str) -> Res<Value> {
         )
     };
     Ok(
-        json!({"files": split(&diff(&["--name-status", "-z"])?, &diff(&["--numstat", "-z"])?, &diff(&[])?), "message": message(env, repo, sha)?}),
+        json!({"files": split(&diff(&["--raw", "--no-abbrev", "-z"])?, &diff(&["--numstat", "-z"])?, &diff(&[])?), "message": message(env, repo, sha)?}),
     )
 }
 
@@ -515,7 +556,7 @@ pub fn commit(env: &mut Env, repo: &str, files: &[String], text: &str, seen: &st
 }
 
 /// Take back the last commit. Its changes stay in the files. Returns its message.
-pub fn undo(env: &mut Env, repo: &str, sha: &str, mine: &[String]) -> Res<String> {
+pub fn undo(env: &mut Env, repo: &str, sha: &str, mine: &[String], server: &str) -> Res<String> {
     on_branch(env, repo)?;
     let cs = commits(env, repo)?;
     let Some(last) = cs.first().filter(|c| c.sha == sha) else {
@@ -525,9 +566,9 @@ pub fn undo(env: &mut Env, repo: &str, sha: &str, mine: &[String]) -> Res<String
         return Err(EnvError("Only the last commit can be undone.".into()));
     }
     if last.pushed {
-        return Err(EnvError(
-            "This commit is already on GitLab, so it cannot be undone from here.".into(),
-        ));
+        return Err(EnvError(format!(
+            "This commit is already on {server}, so it cannot be undone from here."
+        )));
     }
     if !mine.iter().any(|x| x == sha) {
         return Err(EnvError(
@@ -674,8 +715,8 @@ fn merge(env: &Env, repo: &str, new: &str) -> Res<Option<Conflict>> {
     )))
 }
 
-/// Send the branch up to `sha` to GitLab. Never forces. Returns the merge request's address if there already is one.
-pub fn push(env: &Env, repo: &str, sha: &str) -> Res<Option<String>> {
+/// Send the branch up to `sha` to the git server. Never forces. Returns the merge request's address if there already is one.
+pub fn push(env: &Env, repo: &str, sha: &str, server: &str) -> Res<Option<String>> {
     let r = run(
         env,
         repo,
@@ -692,7 +733,10 @@ pub fn push(env: &Env, repo: &str, sha: &str) -> Res<Option<String>> {
         let why = tail(r.err.trim(), 800);
         return Err(EnvError(
             if re!(r"non-fast-forward|fetch first").is_match(&r.err) {
-                "GitLab has commits on this branch that are not here, so it did not accept the push. Nothing was overwritten. Bring them in first, for example from the Terminal button.".into()
+                format!(
+                    "{} has commits on this branch that are not here, so it did not accept the push. Nothing was overwritten. Bring them in first, for example from the Terminal button.",
+                    capital(server)
+                )
             } else if why.is_empty() {
                 "The push did not work.".into()
             } else {

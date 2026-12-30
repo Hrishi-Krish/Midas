@@ -383,6 +383,14 @@ fn a_task_paused_while_a_conflict_is_settled_goes_on_later() {
     assert_eq!(w.act(json!({"action": "hold"})), None);
     until(&w.r, "the pause", 30, || w.f().status == "paused");
     assert!(!w.d.join("ws.merge").exists());
+    let log = fs::read_to_string(w.f().work().join("logs/settler.jsonl")).unwrap();
+    let ended: Vec<String> = log
+        .lines()
+        .filter_map(|x| serde_json::from_str::<Value>(x).ok()) // the log has empty lines
+        .filter(|x| x["type"] == "autobuild")
+        .filter_map(|x| x["ended"].as_str().map(String::from))
+        .collect();
+    assert_eq!(ended, ["paused"]);
     assert_eq!(w.act(json!({"action": "queue"})), None);
     w.merged();
     assert_eq!(w.counts(), (1, 1));
@@ -539,12 +547,13 @@ fn only_the_services_that_run_are_started_again() {
             port,
             ..Service::default()
         };
+        // Not `-m http.server`: before it listens it looks up the host's name, which
+        // takes longer than the test waits on a computer whose DNS does not answer that.
+        let listen = format!(
+            "exec python3 -c 'import socketserver as s; s.TCPServer.allow_reuse_address = True; s.TCPServer((\"127.0.0.1\", {port}), s.BaseRequestHandler).serve_forever()'"
+        );
         Arc::make_mut(&mut ctx.project).services = vec![
-            service(
-                "web",
-                format!("exec python3 -m http.server {port} --bind 127.0.0.1"),
-                Some(port),
-            ),
+            service("web", listen, Some(port)),
             service("idle", "exec sleep 30".into(), None),
         ];
     });
@@ -626,6 +635,24 @@ fn after_the_merge_began_it_cannot_be_turned_off_and_a_restart_runs_the_commands
     says(w.off(), "The merge has begun");
     w.flag("Mimir/go");
     w.restart();
+    w.merged();
+    assert_eq!(w.counts(), (1, 1));
+}
+
+#[test]
+fn undoing_a_delete_after_the_merge_leaves_it_merged_and_goes_on() {
+    let mut w = World::with(|ctx| {
+        Arc::make_mut(&mut ctx.project).after_merge =
+            vec!["test -f '{root}/go' || exec sleep 60".into()];
+    });
+    w.start();
+    w.on();
+    until(&w.r, "the command", 20, || {
+        w.land().step == "after" && !w.ctx.checks_running().is_empty()
+    });
+    w.flag("Mimir/go");
+    assert_eq!(w.act(json!({"action": "delete"})), None);
+    assert_eq!(w.act(json!({"action": "restore"})), None);
     w.merged();
     assert_eq!(w.counts(), (1, 1));
 }

@@ -79,6 +79,8 @@ fn main() {
     let sid = after("--resume").or_else(|| after("--session-id")).unwrap();
     emit(json!({"type": "system", "subtype": "init", "session_id": sid}));
     let msg = heard();
+    // every call in full, so a test can tell what an agent was never told
+    note(sc.join("told.log"), json!({"args": args[1..], "msg": msg}));
     if after("--tools").is_some_and(|x| x.contains("Write")) {
         // writes a skill or plugin: the files in `craft`, into the folder it was started in
         note(sc.join("asks.log"), json!({"args": args[1..], "msg": msg}));
@@ -147,6 +149,7 @@ fn main() {
     note(
         sc.join("calls.log"),
         json!({"f": task, "name": name, "n": st["n"], "resume": has("--resume"), "model": after("--model"), "msg": tail,
+            "settings": after("--settings"), "mode": after("--permission-mode"), "budget": after("--max-budget-usd"),
             // the task's own words, which come early in a long message
             "line": msg.lines().find(|l| l.starts_with("**MV2-"))}),
     );

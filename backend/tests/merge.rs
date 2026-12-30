@@ -7,6 +7,7 @@
 mod common;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use common::{
 };
 use midas::config::Ctx;
 use midas::envs;
+use midas::project::{Project, Server};
 use midas::runner::Runner;
 use midas::saving::{self, Pulled};
 use midas::state::{Env, Feature};
@@ -39,6 +41,10 @@ struct World {
 
 impl World {
     fn new() -> World {
+        World::on(None)
+    }
+    /// A project that takes its git server for this one. The remotes stay on disk.
+    fn on(server: Option<Server>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().canonicalize().unwrap();
         let (ws, mut bases) = (d.join("ws"), IndexMap::new());
@@ -110,6 +116,10 @@ impl World {
         }
         let mut ctx = ctx(&d);
         ctx.tools.claude = d.join("claude").display().to_string();
+        ctx.project = Arc::new(Project {
+            server,
+            ..Project::clone(&ctx.project)
+        });
         let (ctx, seen) = (Arc::new(ctx), Scripted::new(&d));
         let real: Arc<dyn Workspace> = Arc::new(OnlyGit(seen.clone()));
         let r = Runner::new(ctx.clone(), real.clone(), true).unwrap();
@@ -218,6 +228,61 @@ impl World {
         );
         git(&other, &["push", "-q"]);
     }
+    /// Someone merges `rev` into development on the server. Nothing is fetched into the task's folder.
+    fn merge_on_server(&self, repo: &str, rev: &str) {
+        let at = tempfile::tempdir_in(&self.d).unwrap();
+        let bare = self.d.join(format!("{repo}.git"));
+        let (from, to) = (bare.to_str().unwrap(), at.path().to_str().unwrap());
+        git(&self.d, &["clone", "-q", "-b", "development", from, to]);
+        let who = ["-c", "user.name=O", "-c", "user.email=o@example.com"];
+        let merge = ["merge", "-q", "--no-ff", "--no-edit", rev];
+        git(at.path(), &[&who[..], &merge].concat());
+        git(at.path(), &["push", "-q"]);
+    }
+    fn fetch(&self, repo: &str) {
+        git(&self.d.join("ws").join(repo), &["fetch", "-q"]);
+    }
+    /// The branches the task looks merged into, after a fresh look.
+    fn landed(&self) -> Vec<String> {
+        assert!(self.r.look(F).is_some(), "git could not be read");
+        self.f().git.sum.unwrap().landed
+    }
+    /// The dashboard's entry for merging, as (looks merged, text).
+    fn merge_need(&self) -> (Value, String) {
+        let view = self.r.view();
+        let need = view["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["kind"] == "merge")
+            .unwrap();
+        (
+            need["landed"].clone(),
+            need["text"].as_str().unwrap().into(),
+        )
+    }
+    /// Commit, approve and push.
+    #[track_caller]
+    fn pushed(&self, repos: &[&str]) {
+        self.commit_all();
+        self.act("approve", json!({}));
+        assert_eq!(self.push(repos), None);
+    }
+    /// A colleague adds a commit to the task's branch, which was pushed before.
+    fn colleague_on_the_branch(&self) {
+        let other = self.d.join("other");
+        let (from, to) = (self.bare(), other.to_str().unwrap());
+        let from = from.to_str().unwrap();
+        git(&self.d, &["clone", "-q", "-b", "feat/x", from, to]);
+        fs::write(other.join("b.txt"), "b\n").unwrap();
+        git(&other, &["add", "."]);
+        let who = ["-c", "user.name=O", "-c", "user.email=o@example.com"];
+        git(
+            &other,
+            &[&who[..], &["commit", "-qm", "colleague"]].concat(),
+        );
+        git(&other, &["push", "-q"]);
+    }
     /// What went to the server on the task's branch, or "" if nothing did.
     fn sent(&self) -> String {
         git(&self.bare(), &["branch", "--list", "feat/x"])
@@ -299,6 +364,68 @@ fn a_copied_conversation_is_not_counted_twice() {
         [0.5, 0.1]
     );
     assert_eq!(found.totals["T"].tokens, 1250);
+}
+
+#[test]
+fn a_mark_follows_the_change() {
+    let w = World::new();
+    let by_file = |files: &Value| -> IndexMap<String, String> {
+        let text = |x: &Value, k: &str| x[k].as_str().unwrap().to_string();
+        files
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| (text(x, "file"), text(x, "mark")))
+            .collect()
+    };
+    let marks = || by_file(&w.changes()[BACKEND]["files"]);
+    let row = |n: &str| {
+        w.changes()[BACKEND]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["file"] == n)
+            .unwrap()
+            .clone()
+    };
+
+    let before = marks();
+    w.write("a.txt", "3\n");
+    let after = marks();
+    assert_ne!(after["a.txt"], before["a.txt"], "new content, new mark");
+    for (file, mark) in &before {
+        if file != "a.txt" {
+            assert_eq!(&after[file], mark, "{file} did not change");
+        }
+    }
+    w.write("a.txt", "2\n");
+    assert_eq!(marks(), before, "the earlier content has the earlier mark");
+
+    fs::set_permissions(w.be.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(marks()["a.txt"], before["a.txt"], "permissions count");
+
+    w.write("pic.png", "\0one");
+    let one = marks()["pic.png"].clone();
+    assert_eq!(row("pic.png")["binary"], true);
+    w.write("pic.png", "\0two");
+    assert_ne!(marks()["pic.png"], one, "other bytes, other mark");
+
+    let long = "a line of text\n".repeat(5_000);
+    w.write("big.txt", &format!("{long}one\n"));
+    let one = row("big.txt");
+    w.write("big.txt", &format!("{long}two\n"));
+    let two = row("big.txt");
+    assert_eq!((&two["patch"], &two["cut"]), (&one["patch"], &json!(true)));
+    assert_ne!(two["mark"], one["mark"], "a change beyond the shown part");
+
+    let before = marks();
+    w.commit_all();
+    let shown = w.r.shown(F, BACKEND, &w.top(BACKEND));
+    assert_eq!(
+        by_file(&shown["files"]),
+        before,
+        "committing keeps every mark"
+    );
 }
 
 #[test]
@@ -467,7 +594,7 @@ fn no_undo_after_push_and_later_commits_join_the_branch() {
     w.commit_all();
     w.act("approve", json!({}));
     w.push(&[BACKEND]);
-    says(w.undo(), "already on GitLab");
+    says(w.undo(), "already on the git server");
     w.edit(|f| drop(f.steps.insert("spec".into(), json!({}))));
     w.act("revise", json!({"text": "more"}));
     w.edit(|f| f.status = "built".into());
@@ -489,33 +616,7 @@ fn push_refuses_what_was_not_seen_and_never_forces() {
         "changed since",
     );
     w.push(&[BACKEND]);
-    let other = w.d.join("other");
-    git(
-        &w.d,
-        &[
-            "clone",
-            "-q",
-            "-b",
-            "feat/x",
-            w.bare().to_str().unwrap(),
-            other.to_str().unwrap(),
-        ],
-    );
-    fs::write(other.join("b.txt"), "b\n").unwrap();
-    git(&other, &["add", "."]);
-    git(
-        &other,
-        &[
-            "-c",
-            "user.name=O",
-            "-c",
-            "user.email=o@example.com",
-            "commit",
-            "-qm",
-            "colleague",
-        ],
-    );
-    git(&other, &["push", "-q"]);
+    w.colleague_on_the_branch();
     let top = git(&w.bare(), &["rev-parse", "feat/x"]);
     w.write("a.txt", "5\n");
     w.commit_all();
@@ -543,6 +644,50 @@ fn push_refuses_what_was_not_seen_and_never_forces() {
             "save"
         }]
     );
+}
+
+#[test]
+fn texts_name_the_projects_git_server() {
+    for (server, name, start) in [
+        (Some(Server::GitHub), "GitHub", "GitHub"),
+        (Some(Server::GitLab), "GitLab", "GitLab"),
+        (None, "the git server", "The git server"),
+    ] {
+        let w = World::on(server);
+        w.commit_all();
+        w.act("approve", json!({}));
+        assert_eq!(w.push(&[BACKEND]), None);
+        let view = w.r.view();
+        assert_eq!(view["project"]["server"], json!(name));
+        assert_eq!(
+            view["needs"][0]["text"],
+            json!(format!(
+                "Pushed. Merge it on {name}, then mark it as merged here."
+            ))
+        );
+        let event = format!("{F}: pushed. Merge it on {name}, then mark it as merged");
+        assert!(
+            view["events"].to_string().contains(&event),
+            "{}",
+            view["events"]
+        );
+        assert_eq!(
+            w.undo(),
+            Some(format!(
+                "This commit is already on {name}, so it cannot be undone from here."
+            ))
+        );
+        w.colleague_on_the_branch();
+        w.write("a.txt", "5\n");
+        w.commit_all();
+        w.push(&[BACKEND]);
+        assert_eq!(
+            w.f().git.error[BACKEND],
+            format!(
+                "{start} has commits on this branch that are not here, so it did not accept the push. Nothing was overwritten. Bring them in first, for example from the Terminal button."
+            )
+        );
+    }
 }
 
 #[test]
@@ -792,9 +937,97 @@ fn merged_and_the_branch_deleted_on_gitlab() {
     );
     git(&w.bare(), &["branch", "-D", "feat/x"]);
     git(&w.be, &["fetch", "-q", "--prune"]);
-    w.r.look(F);
+    assert_eq!(w.landed(), ["development"]); // the branch only moved forward
     let sum = w.f().git.sum.unwrap();
     assert_eq!((sum.local, sum.pushed), (0, 1));
+}
+
+#[test]
+fn a_merged_task_looks_merged_only_once_fetched() {
+    let w = World::on(Some(Server::GitLab));
+    w.pushed(&[BACKEND]);
+    let before = (
+        json!(false),
+        "Pushed. Merge it on GitLab, then mark it as merged here.".to_string(),
+    );
+    assert!(w.landed().is_empty());
+    assert_eq!(w.merge_need(), before);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    assert!(w.landed().is_empty(), "not fetched yet");
+    assert_eq!(w.merge_need(), before);
+    w.fetch(BACKEND);
+    // the frontend has no commits of the task, so it does not count
+    assert_eq!(w.landed(), ["development"]);
+    assert_eq!(
+        w.merge_need(),
+        (
+            json!(true),
+            "Looks merged into development. Mark it as merged here, so that tasks waiting for it can start."
+                .to_string()
+        )
+    );
+    assert_eq!(w.r.task(F)["git"]["landed"], json!(["development"]));
+    assert_eq!(
+        w.r.view()["features"][0]["git"]["sum"]["landed"],
+        json!(["development"])
+    );
+    assert_eq!(w.f().status, "approved");
+}
+
+#[test]
+fn a_task_merged_in_part_does_not_look_merged() {
+    let w = World::new();
+    w.commit_all();
+    w.write("a.txt", "3\n");
+    w.pushed(&[BACKEND]);
+    w.merge_on_server(BACKEND, "origin/feat/x~1");
+    w.fetch(BACKEND);
+    assert!(w.landed().is_empty());
+}
+
+#[test]
+fn every_changed_repo_has_to_be_merged() {
+    let w = World::new();
+    fs::write(w.d.join("ws").join(FRONTEND).join("a.txt"), "3\n").unwrap();
+    w.pushed(&REPOS);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    w.fetch(BACKEND);
+    assert!(w.landed().is_empty());
+    w.merge_on_server(FRONTEND, "origin/feat/x");
+    w.fetch(FRONTEND);
+    assert_eq!(w.landed(), ["development"]);
+}
+
+#[test]
+fn new_work_takes_the_merge_hint_away() {
+    let w = World::new();
+    w.pushed(&[BACKEND]);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    w.fetch(BACKEND);
+    assert_eq!(w.landed(), ["development"]);
+    w.write("a.txt", "3\n");
+    assert!(w.landed().is_empty());
+    assert_eq!(w.needs(), ["save"]);
+    w.commit_all();
+    assert!(w.landed().is_empty());
+    assert_eq!(w.needs(), ["save"]);
+}
+
+#[test]
+fn the_target_branch_is_looked_up_as_this_computer_has_it() {
+    let w = World::new();
+    w.pushed(&[BACKEND]);
+    let aim = |to: &str| {
+        w.edit(|f| {
+            let env = f.env.as_mut().unwrap();
+            env.from.insert(BACKEND.into(), to.into());
+        });
+    };
+    aim("origin/none");
+    assert!(w.landed().is_empty());
+    git(&w.be, &["branch", "local"]);
+    aim("local");
+    assert_eq!(w.landed(), ["local"]);
 }
 
 #[test]
@@ -867,6 +1100,24 @@ fn a_task_from_the_earlier_version() {
     );
     let env = f.env.unwrap();
     assert_eq!(env.start, Some(env.bases));
+}
+
+#[test]
+fn figures_saved_before_the_merge_hint_still_load() {
+    let w = World::new();
+    w.pushed(&[BACKEND]);
+    w.merge_on_server(BACKEND, "origin/feat/x");
+    w.fetch(BACKEND);
+    assert_eq!(w.landed(), ["development"]);
+    w.r.lock().save();
+    let mut s: Value = serde_json::from_str(&fs::read_to_string(w.ctx.state()).unwrap()).unwrap();
+    let sum = s["features"][F]["git"]["sum"].as_object_mut().unwrap();
+    assert!(sum.remove("landed").is_some());
+    fs::write(w.ctx.state(), s.to_string()).unwrap();
+    let r = Runner::new(w.ctx.clone(), w.ws.clone(), true).unwrap();
+    assert!(r.lock().f(F).landed().is_empty());
+    r.look(F);
+    assert_eq!(r.lock().f(F).landed(), ["development"]);
 }
 
 #[test]
@@ -975,6 +1226,44 @@ fn web_address() {
 }
 
 #[test]
+fn the_link_to_a_new_request_depends_on_the_server() {
+    let w = World::new();
+    w.commit_all();
+    w.act("approve", json!({}));
+    assert_eq!(w.push(&[BACKEND]), None);
+    w.edit(|f| f.git.links.clear());
+    for (remote, link) in [
+        (
+            "git@github.com:a/b.git",
+            "https://github.com/a/b/compare/development...feat%2Fx?expand=1",
+        ),
+        (
+            "https://gitea.example.com/a/b.git",
+            "https://gitea.example.com/a/b/compare/development...feat%2Fx?expand=1",
+        ),
+        (
+            "git@bitbucket.org:a/b.git",
+            "https://bitbucket.org/a/b/pull-requests/new?source=feat%2Fx&dest=development",
+        ),
+        (
+            "https://codeberg.org/a/b.git",
+            "https://codeberg.org/a/b/compare/development...feat%2Fx?expand=1",
+        ),
+        (
+            "git@gitlab.com:a/b.git",
+            "https://gitlab.com/a/b/-/merge_requests/new?merge_request%5Bsource_branch%5D=feat%2Fx&merge_request%5Btarget_branch%5D=development",
+        ),
+        (
+            "git@git.example.com:a/b.git",
+            "https://git.example.com/a/b/-/merge_requests/new?merge_request%5Bsource_branch%5D=feat%2Fx&merge_request%5Btarget_branch%5D=development",
+        ),
+    ] {
+        git(&w.be, &["remote", "set-url", "origin", remote]);
+        assert_eq!(w.r.task(F)["git"]["repos"][BACKEND]["link"], json!(link));
+    }
+}
+
+#[test]
 fn tokens_are_counted_once() {
     let d = tempfile::tempdir().unwrap();
     fs::create_dir(d.path().join("logs")).unwrap();
@@ -1072,10 +1361,56 @@ fn a_push_can_be_stopped_while_its_conflict_is_settled() {
     assert!(f.skip.is_none() && f.git.since.is_none() && f.status == "approved");
     assert_eq!((w.sent(), w.top(BACKEND)), (String::new(), top));
     w.no_desk();
+    assert_eq!(ended(&w), ["push_stopped"]);
+    // the Usage tab says so at once: the run no longer counts as running
+    w.r.count();
+    let view = w.r.usage_view();
+    let tips: Vec<&str> = view["tips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["detail"].as_str())
+        .collect();
+    assert!(
+        tips.iter()
+            .any(|x| x.contains("ended by Stop the push (conflict settler on MV2-900)")),
+        "{tips:?}"
+    );
+    assert!(
+        !tips.iter().any(|x| x.contains("reason not recorded")),
+        "{tips:?}"
+    );
     // and it can be pushed again
     w.settles(2, "2 and theirs\n");
     w.push(&[BACKEND]);
     assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    assert_eq!(
+        ended(&w),
+        ["push_stopped"],
+        "a run that went well adds none"
+    );
+}
+
+#[test]
+fn closing_midas_during_a_push_is_written_in_the_log() {
+    let w = conflicting();
+    w.push_and_leave();
+    w.r.shutdown();
+    until(&w.r, "the end", 15, || !w.f().git.busy);
+    assert_eq!(ended(&w), ["stopped"]);
+    assert!(!w.r.lock().working());
+}
+
+/// The reasons that the settler's log gives for runs that ended without a good result.
+fn ended(w: &World) -> Vec<String> {
+    let log = w.f().work().join("logs/settler.jsonl");
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|x| serde_json::from_str::<Value>(x).ok()) // the log has empty lines
+        .filter(|x| x["type"] == "autobuild")
+        .filter_map(|x| x["ended"].as_str().map(String::from))
+        .collect()
 }
 
 #[test]

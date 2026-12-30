@@ -277,7 +277,7 @@ impl Runner {
         };
         let (mut allow, deny) = self.may_read();
         allow.push(format!("Edit(/{}/**)", os::rule_path(&at)));
-        let settings = json!({"permissions": {"allow": allow, "deny": deny}, "hooks": guard_hook(&ctx.program)});
+        let settings = json!({"autoMemoryEnabled": false, "permissions": {"allow": allow, "deny": deny}, "hooks": guard_hook(&ctx.program)});
         let mut cmd = claude(&ctx.tools.claude, &cfg.opus);
         cmd.args([
             "--tools",
