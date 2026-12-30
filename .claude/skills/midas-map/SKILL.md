@@ -9,12 +9,13 @@ A task goes: queue → brainstorm → the user's OK → plan → build → check
 
 | Part | Files in `backend/src/` unless named | Skill |
 |---|---|---|
-| **1. Loop and state**: queue, steps, questions, auto mode, limits | `runner/mod.rs`, `build.rs`, `choose.rs`, `actions.rs`, `alone.rs`, `daily.rs`, `marks.rs`, `report.rs`, `state.rs` | `midas-loop` |
-| **2. Agents**: starting them, their instructions, what they may do | `runner/agents.rs`, `explain.rs`, `craft.rs`, `guard.rs`, `skills.rs`, `backend/prompts/` | `midas-loop` |
+| **1. Loop and state**: queue, steps, questions, auto mode, limits | `runner/mod.rs`, `build.rs`, `choose.rs`, `actions.rs`, `alone.rs`, `daily.rs`, `marks.rs`, `listed.rs`, `sleep.rs`, `report.rs`, `state.rs`, `times.rs` | `midas-loop` |
+| **2. Agents**: starting them, their instructions, what they may do | `runner/agents.rs`, `ended.rs`, `explain.rs`, `craft.rs`, `guard.rs`, `skills.rs`, `backend/prompts/` | `midas-loop` |
 | **3. Git**: a task's copy, commit, push, conflicts, merge | `envs.rs`, `workspace.rs`, `saving.rs`, `conflict.rs`, `runner/saving.rs`, `settle.rs`, `land.rs` | `midas-loop` |
 | **4. Page**: what the user sees and presses | `ui/index.html`, `server.rs`, `panel.rs`, `usage.rs` | `midas-page` |
 | **5. Project and computer**: project file, settings, services, systems | `project.rs`, `config.rs`, `os.rs`, `process.rs`, `services.rs`, `health.rs`, `accounts.rs`, `main.rs`, `app.rs` | `rust-best-practices` |
-| **6. Mac app** | `desktop/` | `midas-page` |
+| **6. Demo**: `midas demo`, with scripted agents | `demo/`, `backend/demo/` | `midas-tests` |
+| **7. Mac app** | `desktop/` | `midas-page` |
 
 Tests for all of them: `backend/tests/`, skill `midas-tests`. Any `.rs` file: also `rust-best-practices`.
 
