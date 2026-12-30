@@ -9,6 +9,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -49,8 +50,14 @@ impl World {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().canonicalize().unwrap();
         let mut ctx = ctx(&p);
-        let web = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = web.local_addr().unwrap().port();
+        // A task's copy gets a port some way above this one, so there has to be room for it.
+        let (web, port) = std::iter::repeat_with(|| TcpListener::bind("127.0.0.1:0").unwrap())
+            .map(|web| {
+                let port = web.local_addr().unwrap().port();
+                (web, port)
+            })
+            .find(|(_, port)| *port < u16::MAX - 1000)
+            .unwrap();
         ctx.project = Arc::new(Project {
             services: vec![Service {
                 id: "web".into(),
@@ -96,15 +103,16 @@ fn opens_the_browser_signed_in() {
     let w = World::new();
     let (a, b) = (task("A", w.d.path()), task("B", w.d.path()));
     up(&w.d.path().join("A"));
-    for (n, place) in ["dev", "try"].into_iter().enumerate() {
+    for (opened, place) in (1..).zip(["dev", "try"]) {
         assert_eq!(
             sign_in(&w.ctx, Some(&a), Some(&b), place, "l@example.com").unwrap(),
             None
         );
-        // the browser is started, not waited for, and a busy computer may take a while
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while w.lines("opened").len() <= n && std::time::Instant::now() < end {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        // The browser is started, not waited for: without this the second can write before the first.
+        let end = Instant::now() + Duration::from_secs(20); // a busy computer may take a while
+        while w.lines("opened").len() < opened {
+            assert!(Instant::now() < end, "no browser was opened for {place}");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     assert_eq!(
