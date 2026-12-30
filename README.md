@@ -134,6 +134,7 @@ An example with two repositories in one folder:
 - **User approved** means finished. The card shows the next step: *Commit*, *Push*, then *Mark merged*. Only the last one moves it to Merged, and tasks that wait for it can start then.
 - **Switch to this branch** runs your own services from that task's folder, Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
 - **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project.
+- **Add several** takes a pasted list, one task per line, as `Title: what it should do`. Bullets, numbers and checkboxes at the start are ignored, and a preview shows what will be added.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
 - *Try it* starts a finished build on ports of its own, so it does not disturb yours.
 

@@ -1,5 +1,5 @@
 //! Choosing what is built next, and the board's moves on a task. A move returns the reason if it is not possible.
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Core, MARKS, STOPS, belongs, end_all, records};
 use crate::state::{Feature, From};
@@ -328,17 +328,52 @@ impl Core {
         None
     }
 
+    /// One task, or a list of them in `tasks`: all are added in their order, or none.
     pub(super) fn add(&mut self, d: &Value) -> Refused {
-        let title = title_of(&field(d, "title"));
-        if title.is_empty() {
-            return no("Give the task a title.");
+        let list = d.get("tasks");
+        let tasks = list.map_or(std::slice::from_ref(d), |t| {
+            t.as_array().map_or(&[][..], Vec::as_slice)
+        });
+        if tasks.is_empty() {
+            return no("Write at least one task.");
         }
-        let fid = self.create(&title, &field(d, "text"), &field(d, "tier"));
-        self.event(&format!("{fid}: added by you: {title}"));
-        let to = Some(field(d, "to"))
-            .filter(|t| ["start", "queue", "backlog"].contains(&t.as_str()))
-            .unwrap_or_else(|| "queue".into());
-        self.organise(&to, &fid, &Value::Null)
+        let titles: Vec<String> = tasks.iter().map(|t| title_of(&field(t, "title"))).collect();
+        if let Some(i) = titles.iter().position(String::is_empty) {
+            return no(if list.is_none() {
+                "Give the task a title.".to_string()
+            } else {
+                format!("Task {} has no title, so nothing was added.", i + 1)
+            });
+        }
+        let to = match field(d, "to").as_str() {
+            "backlog" => "backlog",
+            "start" if list.is_none() => "start",
+            _ => "queue",
+        };
+        let tier = field(d, "tier");
+        let ids: Vec<String> = tasks
+            .iter()
+            .zip(&titles)
+            .map(|(t, title)| self.create(title, &field(t, "text"), &tier))
+            .collect();
+        // one event for a list: only the last 200 are kept
+        self.event(&match ids.as_slice() {
+            [first, .., end] => format!("{} tasks added by you: {first} to {end}", ids.len()),
+            _ => format!("{}: added by you: {}", ids[0], titles[0]),
+        });
+        let mut after: Option<&str> = None; // in the backlog each one goes behind the one before it
+        for fid in &ids {
+            let place = if to == "backlog" {
+                json!({"after": after})
+            } else {
+                Value::Null
+            };
+            if let Some(why) = self.organise(to, fid, &place) {
+                return Some(why);
+            }
+            after = Some(fid);
+        }
+        None
     }
 
     /// A new task at the end of the backlog. An unknown tier becomes the first one.
