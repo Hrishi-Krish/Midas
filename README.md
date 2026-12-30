@@ -237,7 +237,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 - They are files in your own checkout, and Midas never commits `.claude/`: commit them yourself to share them.
 - Plugins installed from a marketplace are not listed, because an update would overwrite your changes. Of anything you delete or replace, a copy is kept in `removed-skills/` in Midas's folder for the project.
 
-**History** lists what happened, newest first.
+**History** lists the last 200 things that happened, newest first. Search them by words, task number or task title, filter them by kind, and *Download* saves what you see as a text file.
 
 **Settings** (⌘, on macOS, Ctrl+, elsewhere)
 - *Appearance* has seven themes, each light and dark: Midas, Lapis, Graphite, Verdigris, Aubergine, Garnet and High contrast. It follows the system's light or dark setting unless you pick one. *Calm* stops the movement, which is also off when your system asks for less motion. There is a compact spacing. The choice is kept in the window, not in the project.
