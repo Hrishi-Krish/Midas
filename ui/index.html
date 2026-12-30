@@ -231,20 +231,28 @@ const tier=t=>{const i=S?S.tiers.indexOf(t):-1,n=i<0?0:Math.max(0,3-i);return el
 const html=t=>{const e=document.createElement('template');e.innerHTML=t;return e.content.firstElementChild} // only for the drawings in this file, never for data
 let S=null,T=null,U=null,current='dash',taskId=null,dragging=null
 const calm=matchMedia('(prefers-reduced-motion:reduce)'),R=document.documentElement,still=()=>calm.matches||R.dataset.motion==='calm',phone=()=>innerWidth<=860
-// The message stands above an open window too.
+// Messages stand above an open window. It blocks everything outside itself, so they stay in it as long as it is open.
+const seat=()=>{const box=$('toast'),to=[$('dlg'),$('pal')].find(d=>d.open)||document.body;if(box.parentNode!==to){to.append(box);for(const e of box.children)e.free()}if(box.childElementCount)try{if(box.matches(':popover-open'))box.hidePopover();box.popover='manual';box.showPopover()}catch{}}
+// Changes what a window shows and keeps the messages in it.
+const fill=(d,...k)=>{for(const c of[...d.childNodes])if(c!==$('toast'))c.remove();d.prepend(...k)}
+const shut=()=>{for(const d of[$('dlg'),$('pal')])if(d.open)d.close()}
+// Where the focus goes when a message goes: in a window back to where it was, otherwise to the page.
+let before=null;$('toast').addEventListener('focusin',e=>{if(e.relatedTarget&&!$('toast').contains(e.relatedTarget))before=e.relatedTarget})
+const leave=()=>{const box=$('toast'),d=box.closest('dialog[open]');(d?[before,...d.querySelectorAll('input,textarea,select,button')].find(x=>x&&d.contains(x)&&!box.contains(x)&&!x.disabled):$('main'))?.focus({preventScroll:true})}
+for(const d of[$('dlg'),$('pal')])d.addEventListener('close',seat)
 const toast=(...k)=>{const box=$('toast'),bad=k.some(x=>typeof x==='string'&&/could not|did not|not connected|cannot|only a finished|first\.|nothing was undone/i.test(x)),say=el('span',{class:'say'},...k),x=el('button',{class:'x','aria-label':'Close',title:'Close'},'×'),e=el('div',{},el('span',{class:'bud'},pic('midas',bad?'worry':'happy',1)),say,x);let timer,over=false
- e.used=()=>over||e.contains(document.activeElement)
+ e.used=()=>over||e.contains(document.activeElement);e.free=()=>{over=false;wait()}
  const wait=()=>{clearTimeout(timer);if(!e.used())timer=setTimeout(gone,say.querySelector('button')?12000:7000)}
- const gone=()=>{clearTimeout(timer);if(e.contains(document.activeElement)){const by=document.activeElement.matches(':focus-visible')&&(e.nextElementSibling||e.previousElementSibling);by?by.querySelector('.x').focus():$('main').focus({preventScroll:true})}e.remove();if(!box.childElementCount)try{box.hidePopover()}catch{}}
+ const gone=()=>{clearTimeout(timer);if(e.contains(document.activeElement)){const by=document.activeElement.matches(':focus-visible')&&(e.nextElementSibling||e.previousElementSibling);by?by.querySelector('.x').focus():leave()}e.remove();if(!box.childElementCount)try{box.hidePopover()}catch{}}
  x.onclick=gone;say.onclick=v=>{if(v.target.closest('button'))gone()};e.onpointerenter=()=>{over=true;wait()};e.onpointerleave=()=>{over=false;wait()};for(const n of['focusin','focusout'])e.addEventListener(n,()=>setTimeout(()=>e.isConnected&&wait()))
- box.append(e);try{if(box.matches(':popover-open'))box.hidePopover();box.popover='manual';box.showPopover()}catch{}
+ box.append(e);seat()
  wait();while(box.children.length>4){const old=[...box.children].find(c=>c!==e&&!c.used());if(!old)break;old.remove()}}
 const get=async p=>{const r=await fetch(p,{headers:{'X-Token':token}});if(!r.ok)throw r.status;return r.json()}
-const post=async(b,done,say=toast)=>{let d;try{d=await(await fetch('/api',{method:'POST',headers:{'X-Token':token},body:JSON.stringify(b)})).json()}catch{d={error:'Not connected.'}}if(d.error)say(d.error);else{if(done)toast(...[typeof done==='function'?done():done].flat());if($('dlg').open)$('dlg').close()}await tick();return !d.error}
+const post=async(b,done,say=toast,keep=false)=>{let d;try{d=await(await fetch('/api',{method:'POST',headers:{'X-Token':token},body:JSON.stringify(b)})).json()}catch{d={error:'Not connected.'}}if(d.error)say(d.error);else{if(done)toast(...[typeof done==='function'?done():done].flat());if(!keep&&$('dlg').open)$('dlg').close()}await tick();return !d.error}
 // A button that sends one action. With `gold`, the card it stands on turns to gold when it worked.
 const btn=(t,b,c,i,done,gold)=>el('button',{class:c,onclick:e=>{const x=e.currentTarget;x.disabled=true;taking(x,()=>post(b,done),gold).finally(()=>x.disabled=false)}},i&&ic(i),t)
-const undo=b=>el('button',{onclick:()=>post(b)},'Undo')
-const popup=(wide,...k)=>{const d=$('dlg');d.className=wide?'wide':'';d.replaceChildren(...k.flat(9).filter(Boolean));if(!d.open)d.showModal();d.scrollTop=0}
+const undo=b=>el('button',{onclick:()=>post(b,null,toast,true)},'Undo')
+const popup=(wide,...k)=>{const d=$('dlg');d.className=wide?'wide':'';fill(d,...k.flat(9).filter(Boolean));if($('pal').open)$('pal').close();if(!d.open)d.showModal();seat();d.scrollTop=0}
 // Asks before something that matters. Resolves true or false. A window closed just before may still send its close event, so that one does not count.
 const sure=(title,lines,yes)=>new Promise(ok=>{const d=$('dlg');let v=false;popup(0,el('h2',{style:'margin-top:0'},title),lines.filter(Boolean).map(l=>el('p',{},l)),el('div',{class:'row t'},el('button',{class:'p',onclick:()=>{v=true;d.close()}},yes),el('button',{onclick:()=>d.close()},'Cancel')));const end=()=>{if(d.open)return;d.removeEventListener('close',end);ok(v)};d.addEventListener('close',end)})
 // ---- Coins ----
@@ -325,7 +333,7 @@ function dailyLimit(from){const wrong='Give an amount in dollars, or leave it em
  popup(0,el('form',{novalidate:'',onsubmit:e=>{e.preventDefault();const ok=i.validity.valid;bad.textContent=ok?'':wrong;i.setAttribute('aria-invalid',String(!ok));if(!ok){i.setAttribute('aria-describedby','a-limit-bad');i.focus();return}i.removeAttribute('aria-describedby');post({action:'daily',limit:i.value},+i.value>0?`Building pauses when a day reaches ${money(+i.value)}.`:'There is no daily limit.')}},el('h2',{style:'margin:0'},'Daily spending limit'),el('p',{},"Building pauses when today has cost this much, and you are told. Agents that are working finish their turn first, so the day can end over it. Costs are Claude's own estimates."),el('label',{class:'b'},'Dollars per day. Leave it empty for no limit',i),bad,el('div',{class:'row t'},el('button',{class:'p'},'Save'),el('button',{type:'button',onclick:()=>$('dlg').close()},'Cancel'))))
  $('dlg').addEventListener('close',()=>$(from)?.focus(),{once:true});i.focus()}
 // ---- What needs the user: a deck of cards, the most urgent on top ----
-const goNeed=()=>{tab('dash');setTimeout(()=>$('need').scrollIntoView({block:'start',behavior:still()?'auto':'smooth'}),60)}
+const goNeed=()=>{shut();tab('dash');setTimeout(()=>$('need').scrollIntoView({block:'start',behavior:still()?'auto':'smooth'}),60)}
 const NEXT={brainstorm:'planning',plan:'building',build:'the checks',checks:'testing'}
 const list=(t,xs,f=x=>x)=>xs&&xs.length>0&&el('div',{},el('h4',{},t),el('ul',{},xs.map(x=>el('li',{},f(x)))))
 const opens=id=>({onclick:e=>{if(!e.target.closest('button,a,input,textarea,select,label,summary,pre')&&!String(getSelection()))openTask(id)}}),nameOf=(id,t)=>el('button',{class:'name-link',onclick:()=>openTask(id)},t)
@@ -803,7 +811,7 @@ let K=null,craftKey=null,CRAFT=null,craftWas,skOn=''
 const unsaved={},cents=c=>c>=.01?money(c):c>0?'under 1 cent':''
 // Says so when Claude is done, wherever the user is.
 function crafted(s){const x=s.craft,b=$('tab-skills');b.querySelector('i')?.remove();if(x&&x.state!=='working')b.append(el('i',{class:'n hot','aria-label':'A draft waits for you'},'1'))
- if(craftWas==='working'&&x&&x.state!=='working'&&current!=='skills')toast(x.state==='done'?`The draft of ${x.name} is ready. `:`Claude could not finish ${x.name}. `,el('button',{onclick:()=>tab('skills')},'Look at it'));craftWas=x?.state}
+ if(craftWas==='working'&&x&&x.state!=='working'&&current!=='skills')toast(x.state==='done'?`The draft of ${x.name} is ready. `:`Claude could not finish ${x.name}. `,el('button',{onclick:()=>{shut();tab('skills')}},'Look at it'));craftWas=x?.state}
 async function skills(s){let d=null;try{K=await get('/skills');const k=JSON.stringify(s.craft);if(k!==craftKey){CRAFT=s.craft?await get('/skill-draft'):null;craftKey=k}}catch{return}
  const all=K.places.flatMap(p=>p.items.map(x=>[p.id,x])),on=all.find(([p,x])=>p+'/'+x.name===skOn)||all[0];skOn=on?on[0]+'/'+on[1].name:'';if(on)try{d=await get(`/skill/${on[0]}/${encodeURIComponent(on[1].name)}`)}catch{}
  draw('sk-head',[!!s.craft],()=>el('header',{class:'head'},el('h1',{},'Skills and plugins'),el('button',{class:'p push',onclick:newSkill},ic('plus'),'New'),el('p',{},'A skill is a page of instructions that Claude reads when a job calls for it. A plugin is a folder that can hold several skills, commands, helper agents and hooks. Plugins you installed from a marketplace are not listed: an update would overwrite your changes.')))
@@ -901,7 +909,7 @@ function palette(){if(!S||$('dlg').open)return;const d=$('pal'),off=S.idle||S.pa
   svc&&['Start all services','play',()=>post(run('start')),'Services'],svc&&['Restart all services','redo',()=>post(run('restart')),'Services'],svc&&['Stop all services','stop',()=>post(run('stop')),'Services'],...PROJ().actions.map(a=>[a.name,'services',()=>doAct(a),'Services']),PROJ().open&&['Open '+PROJ().name,'link',()=>post({action:'open',what:'app'}),''],...S.features.filter(f=>f.status!=='deleted').map(f=>[f.title,['merged','already_done'].includes(f.status)?'merged':'doc',()=>openTask(f.id),f.id])].filter(Boolean)
  const run1=x=>{d.close();x&&x[2]()},paint1=()=>{ul.replaceChildren(...(found.length?found.map((x,n)=>el('li',{},el('button',{role:'option',tabindex:-1,'aria-selected':String(n===pi),id:'pal-'+n,onclick:()=>run1(x)},ic(x[1]),el('span',{},x[0]),el('span',{class:'mut'},x[3])))):[el('li',{class:'mut',style:'padding:14px'},'Nothing found')]));i.setAttribute('aria-activedescendant','pal-'+pi);ul.querySelector('[aria-selected=true]')?.scrollIntoView({block:'nearest'})}
  const i=el('input',{type:'text',placeholder:'Find a task or run a command','aria-label':'Find a task or run a command',role:'combobox','aria-expanded':'true','aria-controls':'pal-l',autocomplete:'off',spellcheck:'false',oninput:()=>{const q=i.value.trim().toLowerCase().split(/\s+/);found=all.filter(x=>q.every(w=>(x[0]+' '+x[3]).toLowerCase().includes(w))).slice(0,40);pi=0;paint1()},onkeydown:e=>{const by={ArrowDown:1,ArrowUp:-1}[e.key];if(by&&found.length){e.preventDefault();pi=(pi+by+found.length)%found.length;paint1()}if(e.key==='Enter'){e.preventDefault();run1(found[pi])}}})
- d.replaceChildren(i,ul);i.oninput();d.showModal();i.focus()}
+ fill(d,i,ul);i.oninput();d.showModal();seat();i.focus()}
 // Loads the page again, in the same place. When Midas does not answer it stays: the window would only show the browser's error.
 const reload=async()=>{try{await fetch('/',{cache:'no-store'})}catch{return toast('Midas does not answer, so the page was not loaded again. Open Midas again if it is closed.')}location.reload()}
 const toggleBuild=()=>S.idle||S.paused?post({action:'resume'},'Back to work.'):post({action:'pause'},pausedMsg)
