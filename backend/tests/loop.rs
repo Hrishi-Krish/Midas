@@ -1038,6 +1038,117 @@ fn add_delete_restore() {
     assert_eq!(w.st("ADD-001"), "built");
 }
 
+fn three() -> Value {
+    json!([{"title": "First"}, {"title": "The *second*", "text": "in  blue"}, {"title": "Third"}])
+}
+
+#[test]
+fn a_list_goes_to_the_end_of_the_queue_in_its_order() {
+    let mut w = World::new();
+    w.quiet();
+    act(&w.r, json!({"action": "pause"})); // nothing is built while the order is read
+    assert_eq!(w.on("queue", "MV2-010", json!({})), None);
+    let tier = w.ctx.cfg().tiers[1].clone();
+    let events = w.r.lock().s.events.len();
+    assert_eq!(
+        act(
+            &w.r,
+            json!({"action": "add", "tasks": three(), "tier": tier, "to": "queue"})
+        ),
+        None
+    );
+    let c = w.r.lock();
+    assert_eq!(c.s.events.len(), events + 1);
+    assert!(
+        c.s.order
+            .ends_with(&["MV2-010", "ADD-001", "ADD-002", "ADD-003"].map(String::from))
+    );
+    for (id, title) in [
+        ("ADD-001", "First"),
+        ("ADD-002", "The second"),
+        ("ADD-003", "Third"),
+    ] {
+        let f = c.f(id);
+        assert_eq!((f.title.as_str(), f.queued), (title, true));
+        assert_eq!(f.tier, tier);
+    }
+    assert!(c.f("ADD-002").line.ends_with("in blue"));
+}
+
+#[test]
+fn a_list_goes_to_the_top_of_the_backlog_in_its_order() {
+    let mut w = World::new();
+    w.only(1);
+    w.quiet();
+    let tasks = json!([{"title": "First"}, {"title": "Second"}]);
+    assert_eq!(
+        act(
+            &w.r,
+            json!({"action": "add", "tasks": tasks, "to": "backlog"})
+        ),
+        None
+    );
+    {
+        let c = w.r.lock();
+        assert!(
+            c.s.order
+                .starts_with(&["ADD-001", "ADD-002"].map(String::from))
+        );
+        assert!(!c.f("ADD-001").queued && !c.f("ADD-002").queued);
+    }
+    act(&w.r, json!({"action": "auto", "on": true}));
+    w.go("the first of the list", |w| {
+        w.st("ADD-001") == "built" && w.phase("limit of 1")
+    });
+    assert_eq!(w.st("ADD-002"), "ready");
+}
+
+#[test]
+fn a_list_is_added_whole_or_not_at_all() {
+    let w = World::new();
+    let now_is = |w: &World| {
+        let c = w.r.lock();
+        (
+            c.s.features.keys().cloned().collect::<Vec<_>>(),
+            c.s.order.clone(),
+            c.s.events.len(),
+        )
+    };
+    let before = now_is(&w);
+    for (tasks, why) in [
+        (
+            json!([{"title": "Fine"}, {"title": " * "}]),
+            "Task 2 has no title",
+        ),
+        (json!([]), "at least one"),
+        (json!("x"), "at least one"),
+    ] {
+        says(act(&w.r, json!({"action": "add", "tasks": tasks})), why);
+        assert_eq!(now_is(&w), before);
+    }
+    assert_eq!(
+        act(
+            &w.r,
+            json!({"action": "add", "tasks": three(), "to": "start"})
+        ),
+        None
+    );
+    {
+        let c = w.r.lock();
+        for id in ["ADD-001", "ADD-002", "ADD-003"] {
+            assert!(c.f(id).queued && !c.f(id).now);
+        }
+    }
+    assert_eq!(
+        act(
+            &w.r,
+            json!({"action": "add", "title": "At once", "to": "start"})
+        ),
+        None
+    );
+    assert!(w.r.lock().f("ADD-004").now);
+}
+
 /// Put lines into the requirements file, above the items that should be built later.
 fn write_items(w: &World, lines: &str) {
     let file = w.ctx.requirements();
