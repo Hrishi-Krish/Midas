@@ -16,9 +16,14 @@ use crate::util::{capital, field, head, now, strings, tail, truthy, which};
 type Job = Box<dyn FnOnce() -> Res<(bool, String)> + Send>;
 
 const NOT_NOW: &str = "That is not possible right now.";
+/// The longest notes a task keeps, in characters. The box on the page stops at the same number.
+const MEMO_MAX: usize = 20_000;
 
 impl Runner {
     pub fn action(self: &Arc<Self>, d: &Value) -> Result<Refused, String> {
+        if field(d, "action") == "include" {
+            return Ok(self.include(&strings(d, "ids"))); // reads a file, so it takes the lock itself
+        }
         let mut c = self.lock();
         let why = self.act(&mut c, d)?;
         if why.is_none() {
@@ -131,12 +136,33 @@ impl Runner {
             }
             ("push-stop", Some(f)) => return Ok(c.stop_push(f)),
             ("draft", Some(f)) => return Ok(self.draft(c, f, &d["repos"])),
+            ("memo", Some(f)) => {
+                // as typed, so not the trimmed `text`
+                let Some(memo) = d["text"].as_str() else {
+                    return Ok(Some(NOT_NOW.into()));
+                };
+                if memo.chars().count() > MEMO_MAX {
+                    return Ok(Some("Your notes can be at most 20,000 characters.".into()));
+                }
+                c.fm(f).memo = memo.into();
+            }
+            ("retry", _) => {
+                c.save();
+                if let Some(u) = &c.s.unsaved {
+                    return Ok(Some(format!("It still cannot be saved. {}", u.reason)));
+                }
+            }
             ("land", Some(f)) => {
                 if let Some(why) = c.set_land(f, d) {
                     return Ok(Some(why));
                 }
             }
             ("alerts", _) => c.s.alerts = truthy(d.get("on")),
+            ("settings", _) => match self.ctx.change(&d["values"]) {
+                Err(why) => return Ok(Some(why)),
+                Ok(names) if names.is_empty() => {}
+                Ok(names) => c.event(&format!("Settings changed by you: {}", names.join(", "))),
+            },
             ("auto", _) => c.s.auto = truthy(d.get("on")),
             ("auto_mode", _) => return Ok(c.set_auto_mode(d)),
             ("daily", _) => {

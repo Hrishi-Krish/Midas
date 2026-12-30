@@ -383,6 +383,14 @@ fn a_task_paused_while_a_conflict_is_settled_goes_on_later() {
     assert_eq!(w.act(json!({"action": "hold"})), None);
     until(&w.r, "the pause", 30, || w.f().status == "paused");
     assert!(!w.d.join("ws.merge").exists());
+    let log = fs::read_to_string(w.f().work().join("logs/settler.jsonl")).unwrap();
+    let ended: Vec<String> = log
+        .lines()
+        .filter_map(|x| serde_json::from_str::<Value>(x).ok()) // the log has empty lines
+        .filter(|x| x["type"] == "autobuild")
+        .filter_map(|x| x["ended"].as_str().map(String::from))
+        .collect();
+    assert_eq!(ended, ["paused"]);
     assert_eq!(w.act(json!({"action": "queue"})), None);
     w.merged();
     assert_eq!(w.counts(), (1, 1));

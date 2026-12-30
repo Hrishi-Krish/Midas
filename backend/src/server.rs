@@ -44,6 +44,9 @@ fn allowed(runner: &Runner, req: &Request, port: u16) -> bool {
         && same(get("X-Token"), &runner.token)
 }
 
+/// What a refused request is told. The page shows it when a button is pressed with an old key.
+const REFUSED: &str = "This window is out of date. Close it and open Midas again.";
+
 fn answer(runner: &Arc<Runner>, mut req: Request, port: u16) {
     let url = req.url().to_string();
     let ok = allowed(runner, &req, port);
@@ -56,7 +59,7 @@ fn answer(runner: &Arc<Runner>, mut req: Request, port: u16) {
             Some(v) => (200, v.to_string(), "application/json"),
             None => (
                 403,
-                r#"{"error":"Open the link printed in the terminal."}"#.into(),
+                json!({"error": REFUSED}).to_string(),
                 "application/json",
             ),
         },
@@ -72,7 +75,11 @@ fn answer(runner: &Arc<Runner>, mut req: Request, port: u16) {
                 Err(e) => (400, json!({"error": e}).to_string(), "application/json"),
             }
         }
-        _ => (403, "{}".into(), "application/json"),
+        _ => (
+            403,
+            json!({"error": REFUSED}).to_string(),
+            "application/json",
+        ),
     };
     let mut out = Response::from_string(body).with_status_code(code);
     for (k, v) in [
@@ -111,6 +118,8 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
     match url {
         "/state" => return Some(runner.view()),
         "/usage" => return Some(runner.usage_view()),
+        "/docs" => return Some(runner.docs()),
+        "/settings" => return Some(runner.ctx.settings_view()),
         "/health" => {
             let root = runner.ctx.root.to_string_lossy();
             return Some(json!(health::look(
@@ -162,7 +171,8 @@ fn read(runner: &Arc<Runner>, url: &str) -> Option<Value> {
         ("changes", None) => Some(runner.changes(fid)),
         ("draft", None) => Some(runner.read(fid, |f| json!(f.git.draft))),
         ("doc", Some(name)) => {
-            Some(json!({"text": panel::document(&runner.read(fid, Clone::clone), name)}))
+            let f = runner.read(fid, Clone::clone);
+            Some(json!({"text": panel::document(&f, name), "docs": panel::documents(&f)}))
         }
         ("commit", Some(x)) => {
             let (repo, sha) = x

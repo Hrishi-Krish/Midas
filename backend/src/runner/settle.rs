@@ -1,14 +1,15 @@
 //! Settling a conflict with the latest of the target branch: an agent merges the two sides in a folder of its own, and
 //! the project's checks have to pass before the task's branch keeps the result. Used by the push and by the landing.
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::agents::{CONTINUE, begin, claude, follow, guard_hook, limit_said};
+use super::agents::{CONTINUE, begin, claude, follow, guard_hook, why_ended, write_end};
 use super::land::devs;
 use super::{Go, Halt, Key, Runner};
 use crate::conflict::{Conflict, Desk, jump};
+use crate::ended::{Ended, limit_said};
 use crate::envs::Failures;
 use crate::os;
 use crate::process::Proc;
@@ -18,6 +19,8 @@ use crate::util::{field, first, head, list, now, number, tail, truthy};
 
 /// How often the agent hears what is still wrong before it is given up.
 const ROUNDS: usize = 3;
+/// How long the agent may take for one answer.
+const TIME: Duration = Duration::from_secs(3600);
 const AGENT: &str = "settler";
 const LIMIT: &str =
     "Claude usage is used up for now, so the conflict was not settled. Try again after the reset.";
@@ -216,6 +219,9 @@ impl Runner {
             devs(env)
         );
         self.doing(fid, by, &doing);
+        if by == For::Landing {
+            self.savable(fid)?;
+        }
         let found = self.ws.checks(env, &|| self.cancelled(fid))?;
         let mut c = self.lock();
         c.halted_now(Some(fid))?; // stopped meanwhile: these results mean nothing
@@ -294,7 +300,7 @@ impl Runner {
         }
         let work = self.read(fid, crate::state::Feature::work);
         let (allow, deny) = self.may_read();
-        let settings = json!({"permissions": {"allow": allow, "deny": deny}, "hooks": guard_hook(&ctx.program)});
+        let settings = json!({"autoMemoryEnabled": false, "permissions": {"allow": allow, "deny": deny}, "hooks": guard_hook(&ctx.program)});
         let mut cmd = claude(&ctx.tools.claude, &cfg.opus);
         cmd.args([
             "--permission-mode",
@@ -334,7 +340,8 @@ impl Runner {
             c.procs.insert(key.clone(), p.clone());
             (p, pipe)
         };
-        let timer = p.end_after(Duration::from_secs(3600));
+        let begun = Instant::now();
+        let timer = p.end_after(TIME);
         begin(&p, ask);
         let (mut limited, mut out, mut cost) = (false, None, talk.cost);
         let rest = follow(pipe, &mut raw, |d| match d["type"].as_str().unwrap_or("") {
@@ -359,8 +366,16 @@ impl Runner {
         });
         p.wait();
         drop(timer);
+        let late = (begun.elapsed() >= TIME).then_some(Ended::Late);
+        let said = match out.as_ref().map_or(Some(Ended::Error), Ended::of) {
+            Some(Ended::Error) if limited => Some(Ended::Limit),
+            x => x,
+        };
         let mut c = self.lock();
-        c.procs.remove(&key);
+        if let Some(why) = why_ended(said, late, c.stopping, c.f(fid).skip.as_deref()) {
+            write_end(&mut raw, AGENT, why);
+        }
+        c.procs.remove(&key); // after the line: main.rs waits for this
         c.fm(fid).spent += cost - talk.cost;
         talk.cost = cost;
         c.halted_now(Some(fid))?;

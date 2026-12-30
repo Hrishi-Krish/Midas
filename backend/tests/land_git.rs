@@ -19,6 +19,7 @@ use midas::state::Env;
 
 const APP: &str = "app";
 const DEV: &str = "development";
+const SERVER: &str = "the git server";
 
 /// One repo: the server, the user's checkout on the target branch, and a task's folder with a branch of its own.
 struct World {
@@ -130,7 +131,7 @@ impl World {
     /// The task's work is merged on the server, and the user's checkout knows nothing of it yet.
     fn landed(&self) -> String {
         let sha = self.work();
-        saving::push(&self.env, APP, &sha).unwrap();
+        saving::push(&self.env, APP, &sha, SERVER).unwrap();
         self.merged(&sha)
     }
 }
@@ -139,7 +140,7 @@ impl World {
 fn a_merge_commit_has_the_target_first_and_the_files_of_the_task() {
     let w = World::new(true);
     let (old, sha) = (w.served(), w.work());
-    saving::push(&w.env, APP, &sha).unwrap();
+    saving::push(&w.env, APP, &sha, SERVER).unwrap();
     assert_eq!(saving::landed(&w.env, APP, &sha).unwrap(), None);
 
     let merge = w.merged(&sha);
@@ -175,7 +176,7 @@ fn a_server_that_refuses_the_target_is_quoted() {
         &w.bare().join("hooks/pre-receive"),
         "#!/bin/sh\nwhile read a b ref; do case $ref in */development) echo 'this branch is protected'; exit 1;; esac; done\n",
     );
-    saving::push(&w.env, APP, &sha).unwrap();
+    saving::push(&w.env, APP, &sha, SERVER).unwrap();
 
     let went = w.land(&sha);
 

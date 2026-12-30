@@ -693,6 +693,7 @@ impl Runner {
     fn push_branch(&self, fid: &str) -> Go<()> {
         let env = self.env(fid)?;
         let merged = self.landing_of(fid).merged;
+        let server = self.ctx.project.server_name();
         for repo in env.bases.keys() {
             if merged.contains_key(repo) || !saving::remote(&env, repo) {
                 continue;
@@ -701,7 +702,7 @@ impl Runner {
             if saving::landed(&env, repo, &sha)?.is_some() {
                 continue;
             }
-            match saving::push(&env, repo, &sha) {
+            match saving::push(&env, repo, &sha, server) {
                 Ok(Some(link)) => {
                     let mut c = self.lock();
                     c.fm(fid).git.links.insert(repo.clone(), link);

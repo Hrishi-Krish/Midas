@@ -1,6 +1,7 @@
 //! What Midas remembers between runs: state.json. Fields this version does not know are kept.
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -10,7 +11,7 @@ use crate::config::Config;
 use crate::project::Project;
 use crate::re;
 use crate::skills::{Kind, Place};
-use crate::util::parse_clock;
+use crate::util::{now, parse_clock};
 
 pub type Texts = IndexMap<String, String>;
 
@@ -42,12 +43,53 @@ pub struct State {
     /// The project these tasks belong to. Not kept here; its own file says what it is.
     #[serde(skip)]
     pub project: Arc<Project>,
+    /// There while this file cannot be written.
+    #[serde(skip)]
+    pub unsaved: Option<Unsaved>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
 
 fn yes() -> bool {
     true
+}
+
+/// Why the last save failed. Only in memory: it is about this run, not about the tasks.
+#[derive(Clone, Debug)]
+pub struct Unsaved {
+    pub file: PathBuf,
+    /// A full sentence, or the system's own words.
+    pub reason: String,
+    /// What the user can do about it.
+    pub fix: &'static str,
+    /// When saving was last tried.
+    pub tried: Instant,
+}
+
+impl Unsaved {
+    pub fn new(file: PathBuf, e: &std::io::Error) -> Unsaved {
+        use std::io::ErrorKind as Kind;
+        let (reason, fix) = match e.kind() {
+            Kind::StorageFull | Kind::QuotaExceeded => {
+                ("The disk is full.".into(), "Free some space on this disk.")
+            }
+            Kind::PermissionDenied | Kind::ReadOnlyFilesystem => (
+                "The folder is read-only, or your user may not write in it.".into(),
+                "Make the folder writable for your user.",
+            ),
+            Kind::NotFound => (
+                "The folder is gone.".into(),
+                "Put the folder back, or connect its disk again.",
+            ),
+            _ => (e.to_string(), "Check the folder and its disk."),
+        };
+        Unsaved {
+            file,
+            reason,
+            fix,
+            tried: Instant::now(),
+        }
+    }
 }
 
 /// A draft of a skill or plugin.
@@ -200,6 +242,9 @@ pub struct Feature {
     pub mail: IndexMap<String, Vec<String>>,
     pub skips: Vec<String>,
     pub trail: Vec<Trail>,
+    /// What happened to it, oldest first, as in the project's own list.
+    #[serde(default)]
+    pub events: Vec<String>,
     pub asks: Vec<Ask>,
     pub git: Git,
     /// Steps the user did, by "round-step".
@@ -228,6 +273,9 @@ pub struct Feature {
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub now: bool,
+    /// The user's own notes. Unlike `note`, they must never be given to an agent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memo: String,
     /// Midas added it by itself, out of its "findings" or its "ideas".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<String>,
@@ -409,6 +457,13 @@ pub struct Trail {
     pub bad: Option<Vec<String>>,
 }
 
+impl Trail {
+    /// Seconds the stage took so far, without the time it was held up.
+    pub fn spent(&self) -> f64 {
+        (self.end.unwrap_or_else(now) - self.at - self.held.unwrap_or(0.0)).max(0.0)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ask {
     pub id: String,
@@ -492,6 +547,9 @@ pub struct Tally {
     pub pushed: usize,
     #[serde(default)]
     pub links: Texts,
+    /// The target branches that hold all of the task's commits. Empty: it does not look merged.
+    #[serde(default)]
+    pub landed: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -553,7 +611,7 @@ impl Feature {
             slug: slugify(id, title),
             status: "ready".into(),
             seen: "ready".into(),
-            since: Some(crate::util::now()),
+            since: Some(now()),
             stops: stops.to_vec(),
             stage: String::new(),
             depends_on: vec![],
@@ -577,6 +635,7 @@ impl Feature {
             mail: IndexMap::new(),
             skips: vec![],
             trail: vec![],
+            events: vec![],
             asks: vec![],
             git: Git::default(),
             marked: IndexMap::new(),
@@ -589,6 +648,7 @@ impl Feature {
             was_queued: false,
             before: None,
             now: false,
+            memo: String::new(),
             made: None,
             land: None,
             other: Map::new(),
@@ -604,6 +664,13 @@ impl Feature {
     /// The wait that has no answer yet.
     pub fn waiting(&self) -> Option<&Gate> {
         self.gate.as_ref().filter(|g| g.answer.is_none())
+    }
+    /// The branches an approved task looks merged into. Empty while it is being pushed.
+    pub fn landed(&self) -> &[String] {
+        match &self.git.sum {
+            Some(n) if self.status == "approved" && !self.git.busy => &n.landed,
+            _ => &[],
+        }
     }
     pub fn here(&self) -> bool {
         self.env.as_ref().is_some_and(Env::exists)
@@ -653,6 +720,7 @@ impl State {
             triage: None,
             craft: None,
             project: Arc::default(),
+            unsaved: None,
             other: Map::new(),
         }
     }
@@ -674,6 +742,17 @@ pub fn slugify(id: &str, title: &str) -> String {
     format!("{}-{}", id.to_lowercase(), words.join("-"))
         .trim_matches('-')
         .to_string()
+}
+
+/// The task an event is about: the text up to the first colon or space. Not always a task.
+pub fn event_task(text: &str) -> &str {
+    text.split([':', ' ']).next().unwrap_or("")
+}
+
+/// Lists of events keep their newest 200.
+pub fn keep_newest(events: &mut Vec<String>) {
+    let extra = events.len().saturating_sub(200);
+    events.drain(..extra);
 }
 
 /// Which step a stage belongs to.
@@ -734,6 +813,17 @@ fn bring_up_to_date(s: &mut Value, cfg: &Config) {
                 upgrade(f, extra, &events);
             }
             fill_in(f, extra);
+            // Not in `extra`: an older file's history comes from the project's list.
+            if !f.contains_key("events") {
+                let id = f.get("id").and_then(Value::as_str);
+                let mut own: Vec<String> = events
+                    .iter()
+                    .filter(|e| e.get(18..).is_some_and(|x| Some(event_task(x)) == id))
+                    .cloned()
+                    .collect();
+                keep_newest(&mut own);
+                f.insert("events".into(), json!(own));
+            }
             if let Some(env) = f.get_mut("env").and_then(Value::as_object_mut)
                 && !env.contains_key("start")
             {
@@ -827,6 +917,61 @@ mod tests {
             slugify("ADD-002", "A (big) list, of many small new words"),
             "add-002-a-list-of-many-small"
         );
+    }
+
+    #[test]
+    fn a_failed_save_is_told_in_plain_words() {
+        use std::io::{Error, ErrorKind as Kind};
+        let told = |e: Error| {
+            let u = Unsaved::new("state.json".into(), &e);
+            (u.reason, u.fix)
+        };
+        for (kinds, reason, fix) in [
+            (
+                &[Kind::StorageFull, Kind::QuotaExceeded][..],
+                "The disk is full.",
+                "Free some space on this disk.",
+            ),
+            (
+                &[Kind::PermissionDenied, Kind::ReadOnlyFilesystem][..],
+                "The folder is read-only, or your user may not write in it.",
+                "Make the folder writable for your user.",
+            ),
+            (
+                &[Kind::NotFound][..],
+                "The folder is gone.",
+                "Put the folder back, or connect its disk again.",
+            ),
+        ] {
+            for &kind in kinds {
+                assert_eq!(told(kind.into()), (reason.into(), fix), "{kind:?}");
+            }
+        }
+        assert_eq!(
+            told(Error::other("odd")),
+            ("odd".into(), "Check the folder and its disk.")
+        );
+    }
+
+    #[test]
+    fn a_failed_save_is_not_written_to_the_file() {
+        let mut s = State::empty();
+        let e = std::io::Error::other("odd");
+        s.unsaved = Some(Unsaved::new("state.json".into(), &e));
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v.get("unsaved"), None, "{v}");
+    }
+
+    #[test]
+    fn events_belong_to_tasks() {
+        for (text, task) in [
+            ("SHOP-1: text", "SHOP-1"),
+            ("SHOP-12 Title: built", "SHOP-12"),
+            ("Paused: SHOP-1 is stuck", "Paused"),
+            ("", ""),
+        ] {
+            assert_eq!(event_task(text), task, "{text}");
+        }
     }
 
     #[test]
