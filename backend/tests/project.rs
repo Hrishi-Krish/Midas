@@ -316,3 +316,175 @@ fn a_task_is_built_from_start_to_finish() {
     r.shutdown();
     run.join().unwrap();
 }
+
+/// A folder marked as a cache, as the tools that build into it do.
+fn cache(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55\n";
+    fs::write(dir.join("CACHEDIR.TAG"), tag).unwrap();
+    fs::write(dir.join("built"), "built").unwrap();
+}
+
+fn put(file: &Path, text: &str) {
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+#[test]
+fn a_merge_frees_the_build_caches_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let root = project(&d, Some(&shop(ports())));
+    let rules = "deps/\nmade\ntarget/\njunk/\na b*/\ncode/\npart/*\n!part/keep\n\
+                 bad/\nshort/\nlinktag/\nvenv/\nnested/\nlink\n";
+    fs::write(root.join(".gitignore"), rules).unwrap();
+    put(&root.join("code/tracked"), "code");
+    git(&root, &["add", ".gitignore"]);
+    git(&root, &["add", "-f", "code/tracked"]);
+    git(&root, &["commit", "-q", "-m", "rules"]);
+    let ws = Real::new(open(&d, &root));
+    let env = ws.create("ADD-001", "add-001-x", None).unwrap();
+    let copy = env.repo("shop");
+
+    let gone = ["backend/target", "junk/inner", "a b*[c]"];
+    for x in gone {
+        cache(&copy.join(x));
+    }
+    let outside = d.join("outside");
+    cache(&outside);
+    cache(&root.join("backend/target"));
+    for x in ["code", "part", "plain", "venv", "nested"] {
+        cache(&copy.join(x));
+    }
+    git(&copy.join("nested"), &["init", "-q"]);
+    let tag = fs::read_to_string(outside.join("CACHEDIR.TAG")).unwrap();
+    put(&copy.join("bad/CACHEDIR.TAG"), &tag.replace('8', "9"));
+    put(&copy.join("short/CACHEDIR.TAG"), "Signature: 8a477f");
+    fs::create_dir(copy.join("linktag")).unwrap();
+    midas::os::link(
+        &outside.join("CACHEDIR.TAG"),
+        &copy.join("linktag/CACHEDIR.TAG"),
+    )
+    .unwrap();
+    midas::os::link(&outside, &copy.join("link")).unwrap();
+    for (file, text) in [
+        ("page.html", "changed"),
+        ("new.txt", "new"),
+        ("junk/file", "junk"),
+        ("code/other", "other"),
+        ("part/keep", "keep"),
+        ("venv/pyvenv.cfg", "home = x"),
+    ] {
+        put(&copy.join(file), text);
+    }
+    let kept: Vec<(PathBuf, Vec<u8>)> = [
+        "page.html",
+        "new.txt",
+        "made",
+        "junk/file",
+        "code/tracked",
+        "code/other",
+        "code/built",
+        "part/keep",
+        "part/built",
+        "plain/built",
+        "bad/CACHEDIR.TAG",
+        "short/CACHEDIR.TAG",
+        "linktag/CACHEDIR.TAG",
+        "venv/built",
+        "nested/built",
+        "link/built",
+    ]
+    .iter()
+    .map(|x| copy.join(x))
+    .chain([outside.join("built"), root.join("backend/target/built")])
+    .map(|at| {
+        let data = fs::read(&at).unwrap();
+        (at, data)
+    })
+    .collect();
+    let state = || {
+        [
+            &["branch", "--show-current"][..],
+            &["rev-parse", "HEAD"],
+            &["status", "--porcelain"],
+        ]
+        .map(|x| common::git(&copy, x))
+    };
+    let before = state();
+
+    ws.slim(&env);
+
+    for x in gone {
+        assert!(!copy.join(x).exists(), "{x} is still there");
+    }
+    assert!(!copy.join("deps").exists());
+    for (at, data) in kept {
+        assert_eq!(fs::read(&at).ok(), Some(data), "{}", at.display());
+    }
+    assert!(
+        fs::symlink_metadata(copy.join("link"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn a_cache_with_tracked_files_stays_under_another_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let root = project(&d, Some(&shop(ports())));
+    fs::write(root.join(".gitignore"), "deps/\nmade\ncache/\n").unwrap();
+    put(&root.join("Cache/code"), "code");
+    git(&root, &["add", ".gitignore"]);
+    git(&root, &["add", "-f", "Cache/code"]);
+    git(&root, &["commit", "-q", "-m", "code"]);
+    let ws = Real::new(open(&d, &root));
+    let env = ws.create("ADD-001", "add-001-x", None).unwrap();
+    let copy = env.repo("shop");
+    // in two steps, as a Mac takes the two names for one
+    fs::rename(copy.join("Cache"), copy.join("x")).unwrap();
+    fs::rename(copy.join("x"), copy.join("cache")).unwrap();
+    cache(&copy.join("cache"));
+    ws.slim(&env);
+    assert_eq!(fs::read_to_string(copy.join("cache/code")).unwrap(), "code");
+}
+
+#[test]
+fn every_repo_of_a_task_is_cleaned() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let repos = ["web", "api", "docs"];
+    let listed = repos.map(|x| json!({"key": x, "path": x, "id": x.to_uppercase(), "name": x}));
+    let root = project(&d, Some(&json!({"name": "Shop", "repos": listed})));
+    let own = |at: &Path| {
+        fs::create_dir_all(at).unwrap();
+        git(at, &["init", "-q", "-b", "trunk"]);
+        fs::write(at.join(".gitignore"), "target/\n").unwrap();
+        git(at, &["add", "-A"]);
+        git(at, &["commit", "-q", "-m", "first"]);
+    };
+    for x in repos {
+        own(&root.join(x));
+    }
+    let ws = Real::new(open(&d, &root));
+    let env = ws.create("ADD-001", "add-001-x", None).unwrap();
+    for x in ["web", "api"] {
+        cache(&env.repo(x).join("target"));
+    }
+    let outside = d.join("outside");
+    own(&outside);
+    cache(&outside.join("target"));
+    fs::rename(env.repo("docs"), d.join("moved")).unwrap();
+    midas::os::link(&outside, &env.repo("docs")).unwrap();
+
+    ws.slim(&env);
+
+    for x in ["web", "api"] {
+        assert!(!env.repo(x).join("target").exists(), "{x}");
+    }
+    assert!(outside.join("target/built").exists());
+    fs::remove_file(env.repo("docs")).unwrap();
+    ws.slim(&env); // a repo's folder that is missing is skipped
+}
