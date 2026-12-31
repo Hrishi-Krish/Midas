@@ -539,12 +539,13 @@ fn only_the_services_that_run_are_started_again() {
             port,
             ..Service::default()
         };
+        // Not `-m http.server`: it looks up the name of its address before it listens, which
+        // can take longer than this test waits.
+        let serve = format!(
+            r#"exec python3 -c 'import http.server as h, socketserver as s; s.TCPServer.allow_reuse_address = True; s.TCPServer(("127.0.0.1", {port}), h.SimpleHTTPRequestHandler).serve_forever()'"#
+        );
         Arc::make_mut(&mut ctx.project).services = vec![
-            service(
-                "web",
-                format!("exec python3 -m http.server {port} --bind 127.0.0.1"),
-                Some(port),
-            ),
+            service("web", serve, Some(port)),
             service("idle", "exec sleep 30".into(), None),
         ];
     });
