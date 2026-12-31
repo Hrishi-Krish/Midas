@@ -10,12 +10,13 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use common::{act, script, until};
 use midas::config::{Config, Ctx, TEST};
-use midas::envs::Services;
+use midas::envs::{Services, StartError};
 use midas::runner::Runner;
 use midas::state::{Env, Feature};
 use midas::workspace::{Real, Workspace};
@@ -315,4 +316,85 @@ fn a_task_is_built_from_start_to_finish() {
     ));
     r.shutdown();
     run.join().unwrap();
+}
+
+/// A copy of a project described by `file`, ready to have its services started.
+fn copy(d: &Path, file: &Value) -> (Arc<Ctx>, midas::state::Env, PathBuf) {
+    let root = project(d, Some(file));
+    let ctx = open(d, &root);
+    let env = Real::new(ctx.clone())
+        .create("ADD-001", "add-001-x", None)
+        .unwrap();
+    (ctx, env, root)
+}
+
+#[test]
+fn every_taken_port_is_reported_in_the_projects_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let api = ports();
+    let web = std::iter::repeat_with(ports).find(|p| *p != api).unwrap();
+    let mut file = shop(api);
+    file["services"][0]["name"] = json!("Api");
+    let mut second = file["services"][0].clone();
+    (second["id"], second["name"], second["port"]) = (json!("front"), json!("Web"), json!(web));
+    file["services"].as_array_mut().unwrap().push(second);
+    let (ctx, env, _) = copy(&d, &file);
+    let _a = TcpListener::bind(("127.0.0.1", api + 100)).unwrap();
+    let _b = TcpListener::bind(("127.0.0.1", web + 100)).unwrap();
+    let got = envs::Stack::start(&ctx, &env, TEST);
+    assert!(
+        matches!(&got, Err(StartError::Taken(x))
+            if *x == [("Api".to_string(), api + 100), ("Web".to_string(), web + 100)]),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_service_that_ends_by_itself_is_not_a_taken_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let mut file = shop(ports());
+    file["services"][0]["run"] = json!("exit 1");
+    let (ctx, env, _) = copy(&d, &file);
+    let got = envs::Stack::start(&ctx, &env, TEST);
+    assert!(matches!(got, Err(StartError::Failed(_))), "{got:?}");
+}
+
+#[test]
+fn a_port_let_go_in_a_moment_does_not_stop_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let port = ports();
+    let (ctx, env, _) = copy(&d, &shop(port));
+    let other = TcpListener::bind(("127.0.0.1", port + 100)).unwrap();
+    let gone = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        drop(other);
+    });
+    let stack = envs::Stack::start(&ctx, &env, TEST).unwrap();
+    stack.stop();
+    gone.join().unwrap();
+}
+
+#[test]
+fn a_port_taken_during_the_start_is_a_taken_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let port = ports();
+    let mut file = shop(port);
+    file["services"][0]["run"] = json!(r#"touch "{root}/begun"; sleep 1; exit 1"#);
+    let (ctx, env, root) = copy(&d, &file);
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        while !root.join("begun").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _held = TcpListener::bind(("127.0.0.1", port + 100)).unwrap();
+        let _ = ended.recv(); // until the start has returned
+    });
+    let got = envs::Stack::start(&ctx, &env, TEST);
+    drop(done);
+    other.join().unwrap();
+    assert!(matches!(got, Err(StartError::Taken(_))), "{got:?}");
 }
