@@ -128,6 +128,43 @@ fn a_task_gets_its_own_copy_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_service_that_ends_is_named_with_its_last_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let mut file = shop(ports());
+    file["services"][0]["run"] = json!("printf '\\033[31mboom\\033[0m\\n'; exit 3");
+    let ctx = open(&d, &project(&d, Some(&file)));
+    let env = Real::new(ctx.clone())
+        .create("ADD-001", "add-001-x", None)
+        .unwrap();
+    let why = envs::Stack::start(&ctx, &env, TEST)
+        .unwrap_err()
+        .to_string();
+    let first = why.lines().next().unwrap_or_default();
+    assert!(
+        first.contains("Web ended by itself") && first.contains('3'),
+        "{why}"
+    );
+    assert!(why.contains("boom") && !why.contains('\x1b'), "{why}");
+}
+
+#[test]
+fn a_taken_port_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let ctx = open(&d, &project(&d, Some(&shop(ports()))));
+    let env = Real::new(ctx.clone())
+        .create("ADD-001", "add-001-x", None)
+        .unwrap();
+    let port = ctx.project.services[0].port_in(TEST).unwrap();
+    let _other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let why = envs::Stack::start(&ctx, &env, TEST)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(why, format!("Port {port} is already in use."));
+}
+
+#[test]
 fn the_users_own_services_start_and_stop() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().canonicalize().unwrap();

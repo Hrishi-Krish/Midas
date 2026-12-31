@@ -762,6 +762,7 @@ impl Core {
         if !text.is_empty() {
             self.add_input(fid, step, text);
         }
+        self.try_failed.remove(fid);
         self.adopt(fid);
         self.place(fid, Some(""));
         self.event(&format!("{fid}: you sent it back to the {step}"));

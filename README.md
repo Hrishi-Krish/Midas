@@ -166,7 +166,7 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - **Duplicate** opens the *Add a task* window filled in from that task.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
 - The message after approving, marking as merged and deleting offers **Undo**. A deleted task that was in the queue goes back to its place there, also with *Restore*. A task deleted while it was being built comes back On hold.
-- *Try it* starts a finished build on ports of its own, so it does not disturb yours.
+- *Try it* starts a finished build on ports of its own, so it does not disturb yours. The card and the task's page show *Starting* until it is ready. One task starts at a time. If it fails, the reason and the last lines of the service's log stand there, with *Try again*.
 
 **Saving the work**, on a task's page under *Save the work*
 - **Commit**: *Review and commit* shows every changed file with its changes. Untick what should stay out. Each repo gets its own message; *Draft with AI* writes them from the ticked changes with a small model (`draft_model`, at most `draft_budget_usd`, $0.25, per draft; usually well under a cent). What you see is exactly what is committed. If files change while the window is open, it asks you to look again.
