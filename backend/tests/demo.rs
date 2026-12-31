@@ -538,6 +538,7 @@ mod whole {
             page.get("state")["try"] == "LRN-003"
         });
         let state = page.get("state");
+        assert_eq!(state["starting"], Value::Null, "{state}");
         let at = format!("http://localhost:{}/", state["try_port"]);
         let mut shown = String::new();
         until("its page", || {
