@@ -1,5 +1,6 @@
 //! Choosing what is built next, and the board's moves on a task. A move returns the reason if it is not possible.
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -107,6 +108,82 @@ impl Core {
             .find(|f| f.queued)
             .or_else(|| can.first().filter(|_| backlog))
             .map(|f| f.id.clone())
+    }
+
+    /// Tell the user once when nothing can be built until they review or merge a task.
+    /// `backlog`: the loop may take tasks from it now.
+    pub(super) fn stand_still(&mut self, backlog: bool) {
+        // auto mode may have looked for work for minutes, so the pause and the next task are checked again
+        if self.s.stood_still || self.s.paused.is_some() || self.next_feature(backlog).is_some() {
+            return;
+        }
+        let cards = panel::needs(&self.s);
+        if cards
+            .iter()
+            .any(|x| x["kind"] == "question" || x["kind"] == "approve")
+        {
+            return; // the user was told of that already
+        }
+        let Some((f, n)) = self.holds_most(backlog) else {
+            return;
+        };
+        // this alert may replace the ones of these cards
+        let others = cards
+            .iter()
+            .filter(|x| x["now"] == true && x["feature"] != f.id)
+            .count();
+        let more = match others {
+            0 => String::new(),
+            1 => "\n1 other thing needs you.".into(),
+            _ => format!("\n{others} other things need you."),
+        };
+        let text = format!(
+            "Building stands still: all remaining tasks wait for others. {} {} {} first, {n} {} for it.{more}",
+            if f.status == "approved" {
+                "Merge"
+            } else {
+                "Review or merge"
+            },
+            f.id,
+            f.title,
+            if n == 1 { "task waits" } else { "tasks wait" },
+        );
+        self.s.stood_still = true; // also with alerts off: switching them on must not set off an old one
+        self.save();
+        self.notify(text);
+    }
+
+    /// The finished task that most of the remaining ones wait for, directly or through others, and how many do.
+    /// None if there is none, or while one of these is being pushed or merged.
+    fn holds_most(&self, backlog: bool) -> Option<(&Feature, usize)> {
+        let left = |f: &Feature| f.status == "ready" && (f.queued || backlog);
+        let finished = |f: &Feature| f.is(&["built", "approved", "in_progress"]);
+        let mut held: HashMap<&str, usize> = HashMap::new();
+        for f in self.ordered().filter(|f| left(f)) {
+            let (mut next, mut seen) = (vec![f], HashSet::new());
+            while let Some(x) = next.pop() {
+                let waits = x.depends_on.iter().filter_map(|d| self.s.features.get(d));
+                // not through failed or paused ones: merging what they wait for would start nothing
+                for d in waits.filter(|d| left(d) || finished(d)) {
+                    // circles must not go round for ever
+                    if seen.insert(d.id.as_str()) {
+                        next.push(d);
+                        if finished(d) {
+                            *held.entry(&d.id).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let holding: Vec<(&Feature, usize)> = self
+            .ordered()
+            .filter_map(|f| Some((f, *held.get(f.id.as_str())?)))
+            .collect();
+        if holding.iter().any(|(f, _)| f.git.busy) {
+            return None;
+        }
+        // on a tie the first in the order of the board
+        holding.into_iter().min_by_key(|(_, n)| Reverse(*n))
     }
 
     /// How many tasks are set aside until the user approves their summary.
