@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 
 use common::{Scripted, act, ctx, kinds, says, until};
 use midas::config::Ctx;
+use midas::envs::StartError;
+use midas::process::EnvError;
 use midas::runner::{Core, IDLE, Runner};
 use midas::state::{Feature, Gate, Question, Trail};
 use midas::util::now;
@@ -666,6 +668,86 @@ fn a_missing_program_is_not_sent_to_a_builder() {
     w.done("failed");
     assert!(w.f().note.contains("redis-cli"));
     assert_eq!((w.count("BE-1"), w.count("tester")), (1, 0));
+}
+
+fn taken() -> StartError {
+    StartError::Taken(vec![("Web".into(), 3100)])
+}
+
+/// The task's recorded steps whose names begin like this.
+fn steps(w: &World, start: &str) -> Vec<String> {
+    let f = w.f();
+    f.steps
+        .keys()
+        .filter(|k| k.starts_with(start))
+        .cloned()
+        .collect()
+}
+
+fn incomplete(w: &World) -> String {
+    result(&w.f())["test"]["incomplete"]
+        .as_str()
+        .unwrap_or_default()
+        .into()
+}
+
+#[test]
+fn a_taken_port_is_not_sent_to_a_builder_and_the_test_can_be_done_again() {
+    let mut w = World::new();
+    w.quiet();
+    *w.ws.starts.lock().unwrap() = vec![Some(taken())];
+    w.ok("start", json!({}));
+    w.done("built");
+    assert!(steps(&w, "fix-").is_empty() && steps(&w, "test-").is_empty());
+    assert_eq!((w.count("BE-1"), w.count("tester")), (1, 0));
+    assert!(
+        incomplete(&w).contains("port 3100 (Web)"),
+        "{}",
+        incomplete(&w)
+    );
+    assert!(w.report().contains("3100"), "{}", w.report());
+    says(w.act("land", json!({"on": true})), "port 3100 (Web)");
+    assert_eq!(w.step("test")["state"], "done");
+    w.ok("redo", json!({"step": "test"}));
+    w.go("the test again", |w| {
+        w.count("tester") == 1 && w.st(F) == "built" && w.r.lock().current.is_none()
+    });
+    assert_eq!(incomplete(&w), "");
+}
+
+#[test]
+fn services_that_fail_still_go_to_the_builder() {
+    let mut w = World::new();
+    w.quiet();
+    let failed = Some(StartError::Failed(EnvError("the api crashed".into())));
+    *w.ws.starts.lock().unwrap() = vec![failed; 3];
+    w.ok("start", json!({}));
+    w.done("built");
+    assert_eq!(steps(&w, "fix-0-start-").len(), 2);
+    assert_eq!(incomplete(&w), "the api crashed");
+}
+
+#[test]
+fn a_port_taken_after_a_fix_leaves_the_fix_untested_but_checked() {
+    let mut w = World::new();
+    w.quiet();
+    w.flag("fail-tester");
+    *w.ws.starts.lock().unwrap() = vec![None, Some(taken())];
+    let checks = Arc::new(AtomicUsize::new(0));
+    let counted = checks.clone();
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    w.ok("start", json!({}));
+    w.done("built");
+    assert_eq!(steps(&w, "fix-").len(), 1);
+    assert_eq!(steps(&w, "fix-0-test-0-").len(), 1);
+    assert!(
+        incomplete(&w).contains("latest fixes were not tested"),
+        "{}",
+        incomplete(&w)
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 2); // after the build, and after the fix
 }
 
 #[test]

@@ -104,7 +104,7 @@ An example with two repositories in one folder:
 | `spent`, `work_item` | a command that prints what the project's own AI calls cost; one that makes the folder for a task's documents |
 
 - Commands can use `{root}` (your project), `{ws}` (the copy), `{profile}` (the folder of the project file), `{task}`, `{slot}`, `{port:<id>}` and `{program}` (Midas itself), or the same as variables: `MIDAS_ROOT`, `MIDAS_WS`, `MIDAS_PORT_API` and so on.
-- Services in a task's copy get ports of their own: 100 higher for testing, 102 higher for *Try it*.
+- Services in a task's copy get ports of their own: 100 higher for testing, 102 higher for *Try it*. If another program uses a port that the test needs, no agent is started for it: the task comes to you as not tested, and its card names the port and what to do.
 - A `prompts/` folder beside the project file adds to the agents' instructions: `rules.md` for all of them, `spec.md`, `plan.md`, `build.md`, `test.md` and the others for one step.
 - Commands run through `sh` on macOS and Linux and `cmd` on Windows. Midas runs what this file says, so read it first in a project you did not write.
 - `projects/mimir/` is a full example with a database per task, accounts and buttons. It lives outside its project, so `config.json` names it as `profile`.

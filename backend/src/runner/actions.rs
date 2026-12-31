@@ -419,7 +419,10 @@ impl Runner {
                     None => format!("{fid}: its services run now"),
                 });
             }
-            Err(e) => c.event(&format!("{fid}: could not start ({})", head(&e.0, 200))),
+            Err(e) => c.event(&format!(
+                "{fid}: could not start ({})",
+                head(&e.to_string(), 200)
+            )),
         }
     }
 }

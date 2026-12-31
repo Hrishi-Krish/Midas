@@ -621,6 +621,16 @@ pub fn new_failures(now: Failures, before: &Failures) -> Failures {
 }
 
 // ---- a running copy ----
+/// Why a copy's services did not start.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum StartError {
+    /// Other programs use these ports: each service's name and port, in the project's order. Never empty.
+    #[error("Port {} is already in use.", .0.first().map_or(0, |x| x.1))]
+    Taken(Vec<(String, u16)>),
+    #[error(transparent)]
+    Failed(#[from] EnvError),
+}
+
 /// A task's services. Stops only the processes it started.
 pub struct Stack {
     slot: Slot,
@@ -659,16 +669,45 @@ pub fn answers(port: u16) -> bool {
     })
 }
 
-impl Stack {
-    pub fn start(ctx: &Ctx, env: &Env, slot: Slot) -> Res<Stack> {
-        let all = &ctx.project.services;
-        let port = |s: &Service| s.port_in(slot);
-        if let Some(p) = all.iter().filter_map(port).find(|p| answers(*p)) {
-            return Err(EnvError(format!("Port {p} is already in use.")));
+/// The services whose port another program uses. A program that just ended can hold its port a moment longer, so this waits up to 10 seconds.
+fn taken(ctx: &Ctx, slot: Slot) -> Vec<(String, u16)> {
+    let end = now() + 10.0;
+    loop {
+        let held: Vec<(String, u16)> = ctx
+            .project
+            .services
+            .iter()
+            .filter_map(|s| Some((s.name.clone(), s.port_in(slot)?)))
+            .filter(|(_, p)| answers(*p))
+            .collect();
+        if held.is_empty() || now() >= end {
+            return held;
         }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+impl Stack {
+    pub fn start(ctx: &Ctx, env: &Env, slot: Slot) -> Result<Stack, StartError> {
+        let free = || match taken(ctx, slot) {
+            held if held.is_empty() => Ok(()),
+            held => Err(StartError::Taken(held)),
+        };
+        free()?;
         for line in &ctx.project.before_services {
             run(ctx, line, env, slot)?;
         }
+        free()?; // the commands can take a while
+        Stack::launch(ctx, env, slot).or_else(|e| {
+            free()?; // taken in the meantime: then the code is not the reason
+            Err(e.into())
+        })
+    }
+
+    /// Starts the services and waits until they answer. On an error, what it started is stopped again.
+    fn launch(ctx: &Ctx, env: &Env, slot: Slot) -> Res<Stack> {
+        let all = &ctx.project.services;
+        let port = |s: &Service| s.port_in(slot);
         let logs = Path::new(&env.ws).join("logs");
         fs::create_dir_all(&logs)?;
         let stack = Stack {
