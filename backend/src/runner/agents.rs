@@ -4,21 +4,21 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use indexmap::IndexSet;
 use serde_json::{Value, json};
 
 use super::{Go, Halt, Key, Runner, said};
+use crate::ended::Ended;
 use crate::envs;
 use crate::os;
 use crate::panel;
 use crate::process::{self, Proc, hold};
-use crate::re;
 use crate::state::{Agent, Pending, Question};
 use crate::util::{
     field, fill, first, head, list, now, number, quoted, random_hex, realpath, strings, tail, text,
-    truthy,
 };
 
 pub(super) const CONTINUE: &str = "You were interrupted. Carry on from where you stopped, and finish by writing the result file as instructed.";
@@ -29,6 +29,40 @@ enum Outcome {
     Auth,
     Limit,
     Error,
+}
+
+impl Outcome {
+    /// What Claude's own words come to, or None if it went well.
+    fn ended(&self) -> Option<Ended> {
+        match self {
+            Outcome::Ok => None,
+            Outcome::Budget => Some(Ended::Budget),
+            Outcome::Auth => Some(Ended::Auth),
+            Outcome::Limit => Some(Ended::Limit),
+            Outcome::Error => Some(Ended::Error),
+        }
+    }
+}
+
+/// Why a run is over without a good result, or None if it went well. The first that fits counts:
+/// what the program or the user did comes before Claude's own words, as a Claude that is being
+/// ended may still report a general error.
+/// `said`: what Claude's own words come to, None if it went well. `cut`: what the program ended it for, if it did.
+pub(super) fn why_ended(
+    said: Option<Ended>,
+    cut: Option<Ended>,
+    stopping: bool,
+    skip: Option<&str>,
+) -> Option<Ended> {
+    let said = said?;
+    Some(match skip {
+        _ if let Some(cut) = cut => cut,
+        _ if stopping => Ended::Stopped,
+        Some("hold") => Ended::Paused,
+        Some(super::PUSH) => Ended::PushStopped,
+        Some(_) => Ended::Dropped,
+        None => said,
+    })
 }
 
 /// What a step asks of an agent.
@@ -68,11 +102,6 @@ impl Job<'_> {
             decided: true,
         }
     }
-}
-
-/// Whether Claude ended because the usage is used up.
-pub(super) fn limit_said(text: &str) -> bool {
-    re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached").is_match(text)
 }
 
 fn new_id() -> String {
@@ -130,6 +159,15 @@ pub(super) fn open_log_in(work: &Path, name: &str, mut mark: Value) -> std::io::
     (mark["type"], mark["at"]) = (json!("autobuild"), json!(now()));
     write!(raw, "\n{mark}\n")?;
     Ok(raw)
+}
+
+/// Writes to an agent's log why its run ended without a good result.
+pub(super) fn write_end(raw: &mut fs::File, agent: &str, why: Ended) {
+    // A line break first: a Claude that was ended may have left half a line.
+    let mark = json!({"type": "autobuild", "ended": why, "at": now()});
+    if let Err(e) = write!(raw, "\n{mark}\n") {
+        tracing::warn!(agent, error = %e, "could not write why the run ended");
+    }
 }
 
 /// The hook that keeps an agent's edits inside its folders. guard.rs answers it.
@@ -205,8 +243,30 @@ impl Runner {
         all.map(one).collect::<Vec<_>>().join("\n")
     }
 
-    /// What agents may read without asking, and what never. The user's own .env files may hold real passwords.
-    /// They are looked up now, so one that appears during a turn is refused from the next one on.
+    /// What a builder is told about the checks that follow its turn.
+    pub fn checks_after(&self, fid: &str, repo: &str) -> String {
+        let skipped = self.read(fid, |f| f.skips.iter().any(|x| x == "checks"));
+        let checks = self.ctx.project.repo(repo).map(|r| &r.checks);
+        let Some(checks) = checks.filter(|x| !skipped && !x.is_empty()) else {
+            return "The program runs no checks on this repo for this task, so run the project's own tests yourself.".into();
+        };
+        let one = |c: &crate::project::Check| {
+            let only = if c.when.is_empty() {
+                String::new()
+            } else {
+                format!(" (only if {} changed)", c.when)
+            };
+            format!("\n- {}: `{}`{only}", c.name, c.run)
+        };
+        format!(
+            "Of the tests, run only those for the files you touched, because the program runs these checks afterwards and sends back what fails. That also meets a standing rule to run them all. If such a rule names a check that is not in this list, run that one yourself.{}",
+            checks.iter().map(one).collect::<String>()
+        )
+    }
+
+    /// What agents may read without asking, and what never. The user's own .env files may hold real passwords,
+    /// and the task list holds the user's private notes.
+    /// The .env files are looked up now, so one that appears during a turn is refused from the next one on.
     pub(super) fn may_read(&self) -> (Vec<String>, Vec<String>) {
         let ctx = &self.ctx;
         let rule = |at: &std::path::Path, more: &str| format!("Read(/{}{more})", os::rule_path(at));
@@ -220,6 +280,7 @@ impl Runner {
         // The top one also before it exists.
         let mut never: IndexSet<String> = repos.iter().map(|x| rule(&x.join(".env"), "")).collect();
         never.insert(rule(&ctx.url_file, ""));
+        never.extend([ctx.state(), ctx.state_tmp()].map(|x| rule(&x, "")));
         // Not the data folder: the tasks' copies are there, and agents need their .env files.
         let starts = [std::slice::from_ref(&ctx.root), &repos].concat();
         let found = envs::env_files(&starts, &realpath(&ctx.data));
@@ -300,7 +361,9 @@ impl Runner {
             "Read(~/.claude/skills/**)".into(),
             "Read(~/.claude/project-context/**)".into(),
         ]);
+        // Claude Code's own memory is off: it asks agents to write in the user's home, which the guard blocks.
         let settings = json!({
+            "autoMemoryEnabled": false,
             "permissions": {"allow": allow, "deny": deny},
             "hooks": guard_hook(&ctx.program)});
         let mut cmd = claude(&ctx.tools.claude, &a.model);
@@ -356,7 +419,8 @@ impl Runner {
         if stopped {
             p.kill();
         }
-        self.watchdog(&key, &p);
+        let silent = Arc::new(AtomicBool::new(false));
+        self.watchdog(&key, &p, &silent);
         self.lock().send(&key, msg);
         let mut outcome = Outcome::Error;
         let rest = follow(pipe, &mut raw, |d| {
@@ -373,13 +437,23 @@ impl Runner {
                 a.error = Some(rest);
             }
         }
+        let why = why_ended(
+            outcome.ended(),
+            silent.load(Ordering::Relaxed).then_some(Ended::Silent),
+            c.stopping,
+            c.f(fid).skip.as_deref(),
+        );
         c.save();
+        drop(c);
+        if let Some(why) = why {
+            write_end(&mut raw, name, why);
+        }
         Ok(outcome)
     }
 
-    /// Ends an agent that has said nothing for 45 minutes.
-    fn watchdog(self: &Arc<Self>, key: &Key, p: &Arc<Proc>) {
-        let (me, key, p) = (self.clone(), key.clone(), p.clone());
+    /// Ends an agent that has said nothing for 45 minutes, and notes in `silent` that it did.
+    fn watchdog(self: &Arc<Self>, key: &Key, p: &Arc<Proc>, silent: &Arc<AtomicBool>) {
+        let (me, key, p, silent) = (self.clone(), key.clone(), p.clone(), silent.clone());
         std::thread::spawn(move || {
             while p.wait_for(Duration::from_secs(5)).is_none() {
                 let mut c = me.lock();
@@ -387,6 +461,7 @@ impl Runner {
                     if let Some(a) = c.fm(&key.0).agents.get_mut(&key.1) {
                         a.error = Some("silent for 45 minutes".into());
                     }
+                    silent.store(true, Ordering::Relaxed);
                     drop(c); // ending it can take a while
                     p.kill();
                 }
@@ -431,24 +506,30 @@ impl Runner {
                 }
             }
             "result" => {
-                let said = first(d, &["result", "errors"]);
                 let mut error = None;
-                *outcome = if field(d, "subtype").contains("budget") {
-                    Outcome::Budget
-                } else if !truthy(d.get("is_error")) {
-                    Outcome::Ok
-                } else if limit_said(&said) {
-                    if c.s.limit.until() < now() {
-                        c.s.limit.until = Some(now() + 1800.0);
+                *outcome = match Ended::of(d) {
+                    None => Outcome::Ok,
+                    Some(Ended::Budget) => Outcome::Budget,
+                    Some(Ended::Limit) => {
+                        if c.s.limit.until() < now() {
+                            c.s.limit.until = Some(now() + 1800.0);
+                        }
+                        Outcome::Limit
                     }
-                    Outcome::Limit
-                } else if re!(r"(?i)log ?in|authenticat|oauth").is_match(&said) {
-                    Outcome::Auth
-                } else if matches!(outcome, Outcome::Limit) {
-                    Outcome::Limit
-                } else {
-                    error = Some(head(&said, 300).to_string());
-                    Outcome::Error
+                    Some(Ended::Auth) => Outcome::Auth,
+                    Some(_) if matches!(outcome, Outcome::Limit) => Outcome::Limit,
+                    Some(
+                        Ended::Stopped
+                        | Ended::Paused
+                        | Ended::Dropped
+                        | Ended::Silent
+                        | Ended::Error
+                        | Ended::PushStopped
+                        | Ended::Late,
+                    ) => {
+                        error = Some(head(&first(d, &["result", "errors"]), 300).to_string());
+                        Outcome::Error
+                    }
                 };
                 if let Some(a) = c.fm(fid).agents.get_mut(name) {
                     a.cost = a.cost.max(number(d, "total_cost_usd"));
@@ -783,4 +864,36 @@ impl super::Core {
 /// The first line to a Claude that has just been started.
 pub(super) fn begin(p: &Proc, prompt: &str) -> bool {
     p.write(&said(prompt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_program_or_the_user_did_comes_before_claudes_words() {
+        use Outcome::{Auth, Budget, Error, Limit, Ok};
+        let silent = Some(Ended::Silent);
+        let late = Some(Ended::Late);
+        let push = Some(super::super::PUSH);
+        for (outcome, cut, stopping, skip, want) in [
+            (Ok, silent, true, Some("hold"), None),
+            (Ok, silent, false, None, None),
+            (Ok, late, false, None, None),
+            (Error, silent, true, Some("hold"), Some(Ended::Silent)),
+            (Error, late, false, Some("hold"), Some(Ended::Late)),
+            (Error, None, true, Some("hold"), Some(Ended::Stopped)),
+            (Error, None, true, None, Some(Ended::Stopped)),
+            (Limit, None, false, Some("hold"), Some(Ended::Paused)),
+            (Error, None, false, push, Some(Ended::PushStopped)),
+            (Error, None, false, Some("skip"), Some(Ended::Dropped)),
+            (Error, None, false, Some("delete"), Some(Ended::Dropped)),
+            (Budget, None, false, None, Some(Ended::Budget)),
+            (Auth, None, false, None, Some(Ended::Auth)),
+            (Limit, None, false, None, Some(Ended::Limit)),
+            (Error, None, false, None, Some(Ended::Error)),
+        ] {
+            assert_eq!(why_ended(outcome.ended(), cut, stopping, skip), want);
+        }
+    }
 }

@@ -191,6 +191,13 @@ impl World {
         self.r.lock().s.auto = false;
         self.go("the empty queue", |w| w.phase("queue is empty"));
     }
+    /// The tasks are read in, and the loop is not running.
+    fn planned() -> World {
+        let mut w = World::new();
+        w.quiet();
+        w.again(true);
+        w
+    }
     /// MV2-002, put on hold while this agent works.
     fn held(&mut self, agent: &str) {
         self.quiet();
@@ -301,6 +308,53 @@ fn order_models_and_dependencies() {
     w.ok("approve", json!({}));
     w.ok("merged", json!({}));
     w.to("MV2-001", "built");
+}
+
+#[test]
+fn documents_of_every_task_are_listed_for_the_search() {
+    let w = World::new();
+    let add = |id: &str, file: Option<&str>| {
+        let mut f = Feature::new(id, "T", "Must have", "", &[]);
+        if let Some(file) = file {
+            let dir = w.d.join(format!("docs-{id}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(file), "x".repeat(61)).unwrap();
+            f.work = Some(dir.to_string_lossy().into());
+        }
+        let mut c = w.r.lock();
+        c.s.order.push(id.into());
+        c.s.features.insert(id.into(), f);
+    };
+    add("MV2-001", Some("brief.md"));
+    add("MV2-002", Some("plan.md"));
+    add("MV2-003", Some("brief.md"));
+    add("MV2-010", None);
+    w.r.lock().fm("MV2-003").status = "deleted".into();
+    let all = w.r.docs();
+    let of = |id: &str| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == id)
+            .map(|x| x["docs"].clone())
+    };
+    assert_eq!(
+        of("MV2-001"),
+        Some(json!([{"file": "brief.md", "name": "Brief"}]))
+    );
+    assert_eq!(
+        of("MV2-002"),
+        Some(json!([{"file": "plan.md", "name": "Plan"}]))
+    );
+    assert_eq!(of("MV2-003"), None, "a deleted task is left out");
+    assert_eq!(of("MV2-010"), Some(json!([])), "no folder, no documents");
+    for id in ["MV2-001", "MV2-002", "MV2-010"] {
+        assert_eq!(
+            of(id),
+            Some(w.r.task(id)["docs"].clone()),
+            "the task's page lists the same"
+        );
+    }
 }
 
 #[test]
@@ -509,6 +563,81 @@ fn limit_crash_and_missing_file_recover() {
     w.to(F, "built");
 }
 
+/// The reasons that one agent's log gives for runs that ended without a good result.
+fn ended(w: &World, agent: &str) -> Vec<String> {
+    let log = w.f().work().join(format!("logs/{agent}.jsonl"));
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|x| serde_json::from_str::<Value>(x).ok()) // the log has empty lines
+        .filter(|x| x["type"] == "autobuild")
+        .filter_map(|x| x["ended"].as_str().map(String::from))
+        .collect()
+}
+
+#[test]
+fn a_usage_limit_and_a_budget_are_written_in_the_log() {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("limit-brainstorm");
+    w.flag("budget-tester");
+    w.go("the report", |w| w.report().contains("NOT FINISHED"));
+    assert_eq!(ended(&w, "brainstorm"), ["limit"]);
+    assert_eq!(ended(&w, "tester"), ["budget"]);
+    assert!(
+        ended(&w, "planner").is_empty(),
+        "a run that went well has none"
+    );
+}
+
+#[test]
+fn pausing_a_task_is_written_in_the_log() {
+    let mut w = World::new();
+    w.held("planner");
+    assert_eq!(ended(&w, "planner"), ["paused"]);
+}
+
+#[test]
+fn stopping_is_written_in_the_log() {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("hang-planner");
+    w.go("the planner", |w| w.heard_from(F, "planner"));
+    w.end();
+    assert_eq!(ended(&w, "planner"), ["stopped"]);
+}
+
+#[test]
+fn agents_start_without_memory_and_with_the_rest_as_before() {
+    let mut w = World::new();
+    w.only(1);
+    w.to(F, "built");
+    let calls = w.calls();
+    let first = calls.iter().find(|x| x["name"] == "planner").unwrap();
+    let settings: Value = serde_json::from_str(first["settings"].as_str().unwrap()).unwrap();
+    assert_eq!(settings["autoMemoryEnabled"], false);
+    let denied = settings["permissions"]["deny"].to_string();
+    assert!(denied.contains(".env"), "{denied}");
+    let hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].to_string();
+    assert!(hook.contains("guard"), "{hook}");
+    assert_eq!(first["mode"], "auto");
+    assert_eq!(
+        first["budget"],
+        format!("{:.2}", w.ctx.cfg().agent_budget_usd)
+    );
+
+    let rules =
+        w.r.fill(
+            "rules",
+            F,
+            &[("out", "x.json".into()), ("fields", String::new())],
+        )
+        .unwrap();
+    for part in ["git show <ref>:<file>", "Write tool", "Save no memories"] {
+        assert!(rules.contains(part), "{part}");
+    }
+}
+
 #[test]
 fn failed_checks_and_failed_cases_go_back_to_builder() {
     let mut w = World::new();
@@ -564,6 +693,7 @@ fn skip_while_running() {
     w.go("the next task", |w| {
         w.st(F) == "skipped" && w.st("MV2-003") == "built"
     });
+    assert_eq!(ended(&w, "planner"), ["dropped"]);
 }
 
 #[test]
@@ -620,6 +750,102 @@ fn queued_message_survives_restart() {
     w.r.lock().s.limit.until = Some(0.0);
     w.to(F, "built");
     assert!(w.told("BE-1").iter().any(|x| x.contains("a:1:1")));
+}
+
+/// A task whose checks found something, held at the usage limit before the fix can be sent.
+fn held_in_the_checks() -> World {
+    let mut w = World::new();
+    w.only(1);
+    w.ws.fail("backend: ruff", "a:1:1: x");
+    let r = Arc::downgrade(&w.r);
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        if let Some(r) = r.upgrade() {
+            r.lock().s.limit.until = Some(now() + 3600.0);
+        }
+    }));
+    w.go("the hold", |w| {
+        let c = w.r.lock();
+        let f = c.s.features.get(F);
+        f.is_some_and(|f| f.trail.iter().any(|t| t.held.is_some()))
+    });
+    *w.ws.before_checks.lock().unwrap() = None;
+    w
+}
+
+fn checks_ms(w: &World) -> i64 {
+    w.step("checks")["ms"].as_i64().unwrap()
+}
+
+#[test]
+fn a_step_stands_still_at_the_usage_limit() {
+    let mut w = held_in_the_checks();
+    let before = checks_ms(&w);
+    ms(2500);
+    let after = checks_ms(&w);
+    assert!(after - before < 1500, "{before} became {after}");
+    w.r.lock().s.limit.until = Some(0.0);
+    w.to(F, "built");
+    let held: f64 = w.f().trail.iter().filter_map(|t| t.held).sum();
+    assert!(held >= 2.0, "held {held}");
+}
+
+#[test]
+fn time_held_up_stays_taken_off_when_the_task_is_stopped_during_it() {
+    let mut w = held_in_the_checks();
+    ms(2500);
+    w.ok("hold", json!({}));
+    w.done("paused");
+    let stopped = checks_ms(&w);
+    assert!(stopped < 1500, "{stopped}");
+    ms(1200);
+    assert_eq!(checks_ms(&w), stopped);
+}
+
+/// A finished task that took these times.
+fn finished(id: &str, stages: &[(&str, f64)]) -> Feature {
+    let mut f = Feature::new(id, "t", "", "", &[]);
+    f.status = "built".into();
+    let mut at = 1000.0;
+    for (step, secs) in stages {
+        f.trail.push(Trail {
+            step: (*step).into(),
+            text: (*step).into(),
+            at,
+            end: Some(at + secs),
+            held: None,
+            held_to: None,
+            bad: None,
+        });
+        at += secs;
+    }
+    f
+}
+
+#[test]
+fn the_page_gets_the_usual_times_and_what_is_left() {
+    let mut w = World::new();
+    w.flag("hang-planner");
+    w.quiet();
+    w.ok("start", json!({}));
+    w.go("the planner", |w| w.heard_from(F, "planner"));
+    let add = |f: Feature| w.r.lock().s.features.insert(f.id.clone(), f);
+    add(finished("OLD-1", &[("plan", 540.0), ("build", 100.0)]));
+    let eta = || (w.r.task(F)["eta"].clone(), w.r.view()["eta"].clone());
+    assert_eq!(
+        (w.r.task(F)["usual"].clone(), eta()),
+        (Value::Null, (Value::Null, Value::Null)),
+        "one finished task"
+    );
+    add(finished("OLD-2", &[("plan", 60.0), ("build", 100.0)]));
+    assert_eq!(
+        w.r.task(F)["usual"],
+        json!({"plan": 300_000, "build": 100_000})
+    );
+    let (task, view) = eta();
+    let (task, view) = (task.as_i64().unwrap(), view.as_i64().unwrap());
+    assert!((task - view).abs() <= 1 && task > 300, "{task} {view}");
+    w.r.lock().s.paused = Some("you pressed Pause".into());
+    assert_eq!(eta(), (Value::Null, Value::Null), "paused");
 }
 
 #[test]
@@ -771,6 +997,21 @@ fn dependency_needs_a_yes() {
 }
 
 #[test]
+fn the_page_gets_every_wait() {
+    let mut w = World::new();
+    w.quiet();
+    let waits = |w: &World| {
+        let view = w.r.view();
+        let fs = view["features"].as_array().unwrap();
+        let f = fs.iter().find(|f| f["id"] == "MV2-001").unwrap();
+        (f["depends_on"].clone(), f["waits"].clone())
+    };
+    assert_eq!(waits(&w), (json!(["MV2-002"]), json!(["MV2-002"])));
+    w.r.lock().fm("MV2-001").status = "paused".into();
+    assert_eq!(waits(&w), (json!(["MV2-002"]), json!([])));
+}
+
+#[test]
 fn add_delete_restore() {
     let mut w = World::new();
     assert_eq!(
@@ -795,6 +1036,117 @@ fn add_delete_restore() {
     w.on("delete", "ADD-001", json!({}));
     w.on("restore", "ADD-001", json!({}));
     assert_eq!(w.st("ADD-001"), "built");
+}
+
+fn three() -> Value {
+    json!([{"title": "First"}, {"title": "The *second*", "text": "in  blue"}, {"title": "Third"}])
+}
+
+#[test]
+fn a_list_goes_to_the_end_of_the_queue_in_its_order() {
+    let mut w = World::new();
+    w.quiet();
+    act(&w.r, json!({"action": "pause"})); // nothing is built while the order is read
+    assert_eq!(w.on("queue", "MV2-010", json!({})), None);
+    let tier = w.ctx.cfg().tiers[1].clone();
+    let events = w.r.lock().s.events.len();
+    assert_eq!(
+        act(
+            &w.r,
+            json!({"action": "add", "tasks": three(), "tier": tier, "to": "queue"})
+        ),
+        None
+    );
+    let c = w.r.lock();
+    assert_eq!(c.s.events.len(), events + 1);
+    assert!(
+        c.s.order
+            .ends_with(&["MV2-010", "ADD-001", "ADD-002", "ADD-003"].map(String::from))
+    );
+    for (id, title) in [
+        ("ADD-001", "First"),
+        ("ADD-002", "The second"),
+        ("ADD-003", "Third"),
+    ] {
+        let f = c.f(id);
+        assert_eq!((f.title.as_str(), f.queued), (title, true));
+        assert_eq!(f.tier, tier);
+    }
+    assert!(c.f("ADD-002").line.ends_with("in blue"));
+}
+
+#[test]
+fn a_list_goes_to_the_top_of_the_backlog_in_its_order() {
+    let mut w = World::new();
+    w.only(1);
+    w.quiet();
+    let tasks = json!([{"title": "First"}, {"title": "Second"}]);
+    assert_eq!(
+        act(
+            &w.r,
+            json!({"action": "add", "tasks": tasks, "to": "backlog"})
+        ),
+        None
+    );
+    {
+        let c = w.r.lock();
+        assert!(
+            c.s.order
+                .starts_with(&["ADD-001", "ADD-002"].map(String::from))
+        );
+        assert!(!c.f("ADD-001").queued && !c.f("ADD-002").queued);
+    }
+    act(&w.r, json!({"action": "auto", "on": true}));
+    w.go("the first of the list", |w| {
+        w.st("ADD-001") == "built" && w.phase("limit of 1")
+    });
+    assert_eq!(w.st("ADD-002"), "ready");
+}
+
+#[test]
+fn a_list_is_added_whole_or_not_at_all() {
+    let w = World::new();
+    let now_is = |w: &World| {
+        let c = w.r.lock();
+        (
+            c.s.features.keys().cloned().collect::<Vec<_>>(),
+            c.s.order.clone(),
+            c.s.events.len(),
+        )
+    };
+    let before = now_is(&w);
+    for (tasks, why) in [
+        (
+            json!([{"title": "Fine"}, {"title": " * "}]),
+            "Task 2 has no title",
+        ),
+        (json!([]), "at least one"),
+        (json!("x"), "at least one"),
+    ] {
+        says(act(&w.r, json!({"action": "add", "tasks": tasks})), why);
+        assert_eq!(now_is(&w), before);
+    }
+    assert_eq!(
+        act(
+            &w.r,
+            json!({"action": "add", "tasks": three(), "to": "start"})
+        ),
+        None
+    );
+    {
+        let c = w.r.lock();
+        for id in ["ADD-001", "ADD-002", "ADD-003"] {
+            assert!(c.f(id).queued && !c.f(id).now);
+        }
+    }
+    assert_eq!(
+        act(
+            &w.r,
+            json!({"action": "add", "title": "At once", "to": "start"})
+        ),
+        None
+    );
+    assert!(w.r.lock().f("ADD-004").now);
 }
 
 /// Put lines into the requirements file, above the items that should be built later.
@@ -1153,6 +1505,122 @@ fn delete_and_hold_while_running() {
     w.to(F, "deleted");
     w.ok("restore", json!({}));
     assert_eq!(w.st(F), "paused");
+}
+
+/// Status, place in the queue and the order.
+fn placed(w: &World, fid: &str) -> (String, bool, Vec<String>) {
+    let c = w.r.lock();
+    let f = c.f(fid);
+    (f.status.clone(), f.queued, c.s.order.clone())
+}
+
+#[test]
+fn restore_puts_a_task_back_where_it_was() {
+    let w = World::planned();
+    let ids = ["MV2-010", "MV2-011", "MV2-003"];
+    for id in ids {
+        assert_eq!(w.on("queue", id, json!({})), None);
+    }
+    for (id, queued) in [("MV2-011", true), (F, false)] {
+        let before = placed(&w, id);
+        assert_eq!((before.0.as_str(), before.1), ("ready", queued), "{id}");
+        assert_eq!(w.on("delete", id, json!({})), None);
+        assert_eq!(w.st(id), "deleted");
+        assert_eq!(w.on("restore", id, json!({})), None);
+        assert_eq!(placed(&w, id), before, "{id}");
+    }
+}
+
+#[test]
+fn several_tasks_come_back_together_though_some_already_did() {
+    let w = World::planned();
+    let ids = ["MV2-010", F, "MV2-003"];
+    assert_eq!(w.on("queue", ids[0], json!({})), None);
+    assert_eq!(w.on("queue", ids[2], json!({})), None);
+    let all = |w: &World| ids.map(|id| placed(w, id));
+    let before = all(&w);
+    let many = |kind: &str| act(&w.r, json!({"action": kind, "features": ids}));
+    assert_eq!(many("delete"), None);
+    assert_eq!(w.on("restore", ids[0], json!({})), None);
+    assert_eq!(many("restore"), None);
+    assert_eq!(all(&w), before);
+}
+
+#[test]
+fn a_deleted_task_remembers_the_queue_over_a_restart() {
+    let mut w = World::planned();
+    w.ok("queue", json!({}));
+    w.ok("delete", json!({}));
+    w.again(true);
+    w.ok("restore", json!({}));
+    assert!(w.f().queued);
+}
+
+#[test]
+fn a_state_from_before_the_queue_was_remembered_still_loads() {
+    let mut w = World::planned();
+    w.ok("queue", json!({}));
+    w.ok("delete", json!({}));
+    w.end();
+    let file = w.ctx.state();
+    let mut s: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let f = s["features"][F].as_object_mut().unwrap();
+    assert!(f.remove("was_queued").is_some());
+    fs::write(&file, s.to_string()).unwrap();
+    w.again(true);
+    w.ok("restore", json!({}));
+    assert_eq!((w.st(F), w.f().queued), ("ready".into(), false));
+}
+
+#[test]
+fn restore_while_agents_are_stopping_holds_the_task() {
+    let w = World::planned();
+    w.edit(|f| f.status = "building".into());
+    w.r.lock().current = Some(F.into());
+    w.ok("delete", json!({}));
+    assert_eq!(
+        (w.st(F), w.f().skip),
+        ("building".into(), Some("delete".into()))
+    );
+    w.ok("restore", json!({}));
+    assert_eq!(
+        (w.st(F), w.f().skip),
+        ("building".into(), Some("hold".into()))
+    );
+}
+
+#[test]
+fn restore_at_once_after_deleting_a_running_task() {
+    let mut w = World::new();
+    w.flag("hang-planner");
+    w.quiet();
+    w.ok("start", json!({}));
+    w.go("the planner", |w| w.heard_from(F, "planner"));
+    w.ok("delete", json!({}));
+    w.ok("restore", json!({}));
+    w.done("paused");
+}
+
+#[test]
+fn undo_takes_back_only_the_step_it_was_shown_for() {
+    let w = World::planned();
+    let undo = |of: &str| w.act("reopen", json!({"undo": of}));
+    let waits = || {
+        let c = w.r.lock();
+        c.unmet(c.f("MV2-001"))
+    };
+    w.edit(|f| f.status = "built".into());
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    let late = Some(format!("{F} has moved on since, so nothing was undone."));
+    assert_eq!((undo("approved"), w.st(F)), (late.clone(), "merged".into()));
+    assert_eq!((undo("merged"), w.st(F)), (None, "approved".into()));
+    assert_eq!(waits(), [F]);
+    assert_eq!((undo("approved"), w.st(F)), (None, "built".into()));
+    assert_eq!((undo("approved"), w.st(F)), (late, "built".into()));
+    w.edit(|f| f.status = "in_progress".into());
+    w.ok("approve", json!({}));
+    assert_eq!((undo("approved"), w.st(F)), (None, "in_progress".into()));
 }
 
 #[test]
@@ -1973,6 +2441,209 @@ fn pause_and_delete_work_while_stopped() {
     w.ok("restore", json!({}));
     w.ok("start", json!({}));
     w.to(F, "built");
+}
+
+#[test]
+fn notes_are_kept_as_typed() {
+    let mut w = World::new();
+    w.quiet();
+    let text = "  check zq7431 first\n\n  <b>not bold</b> żółć 日本語  \n";
+    let memo = |w: &World| w.r.task(F)["memo"].as_str().unwrap().to_string();
+    let events = w.r.lock().s.events.len();
+    w.ok("memo", json!({"text": text}));
+    assert_eq!(memo(&w), text);
+    assert_eq!(w.r.task("MV2-003")["memo"], "");
+    assert!(!w.r.view().to_string().contains("zq7431"));
+    assert_eq!(
+        w.r.lock().s.events.len(),
+        events,
+        "saving notes is no event"
+    );
+    w.again(true);
+    assert_eq!(memo(&w), text);
+    for status in [
+        "ready",
+        "in_progress",
+        "paused",
+        "waiting",
+        "failed",
+        "skipped",
+        "built",
+        "approved",
+        "merged",
+        "already_done",
+        "deleted",
+        "building",
+    ] {
+        w.edit(|f| f.status = status.into());
+        w.ok("memo", json!({"text": status}));
+        assert_eq!(memo(&w), status);
+    }
+    w.edit(|f| f.status = "ready".into());
+
+    let full = "ż".repeat(20_000);
+    w.ok("memo", json!({"text": full}));
+    says(
+        w.act("memo", json!({"text": format!("{full}x")})),
+        "at most 20,000 characters",
+    );
+    says(w.act("memo", json!({})), "not possible");
+    says(
+        w.on("memo", "MV2-999", json!({"text": "x"})),
+        "not possible",
+    );
+    assert_eq!(memo(&w), full);
+
+    w.ok("delete", json!({}));
+    w.ok("restore", json!({}));
+    assert_eq!(memo(&w), full);
+
+    w.ok("memo", json!({"text": ""}));
+    let saved: Value = serde_json::from_str(&fs::read_to_string(w.ctx.state()).unwrap()).unwrap();
+    let tasks = saved["features"].as_object().unwrap();
+    assert!(tasks.values().all(|f| f.get("memo").is_none()));
+    w.again(true);
+    assert_eq!(memo(&w), "");
+}
+
+/// Every file under a folder whose bytes contain the word. Links are not followed.
+fn holding(dir: &std::path::Path, word: &str) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let kind = e.file_type().unwrap();
+        if kind.is_dir() {
+            out.extend(holding(&e.path(), word));
+        } else if kind.is_file()
+            && fs::read(e.path())
+                .unwrap()
+                .windows(word.len())
+                .any(|x| x == word.as_bytes())
+        {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// Git in a folder of a test, for what the scripted workspace does not do.
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn notes_never_reach_an_agent() {
+    let (private, control) = ("private-zq7431", "control-zq7431");
+    let mut w = World::new();
+    w.quiet();
+    w.ok("memo", json!({"text": private}));
+    w.ok("start", json!({}));
+    w.done("built");
+    for (n, agent) in ["reader", "planner"].into_iter().enumerate() {
+        w.ok("explain", json!({"text": control, "agent": agent}));
+        w.go("the answer", |w| {
+            w.f().asks.len() == n + 1 && w.r.lock().asking.is_empty()
+        });
+    }
+    w.ok("revise", json!({"text": control}));
+    w.go("round 1", |w| {
+        w.f().round == 1 && w.st(F) == "built" && w.r.lock().current.is_none()
+    });
+
+    // a commit message draft needs a repo with something to commit
+    let repo = w.d.join(F).join("mimir-backend");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("a.txt"), "1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    git(&repo, &["tag", "c0"]);
+    fs::write(repo.join("a.txt"), "2\n").unwrap();
+    w.ok("draft", json!({"repos": {"mimir-backend": ["a.txt"]}}));
+    w.go("the draft", |w| {
+        w.f().git.draft.is_some_and(|d| d.state != "working")
+    });
+    w.end();
+
+    let mut found = holding(&w.d, private);
+    found.retain(|x| *x != w.ctx.state());
+    assert_eq!(found, Vec::<PathBuf>::new());
+
+    // the search is not blind
+    let told_log = w.d.join("told.log");
+    let found = holding(&w.d, control);
+    assert!(found.contains(&told_log), "{found:?}");
+    assert!(
+        found.iter().any(|x| *x != told_log && *x != w.ctx.state()),
+        "{found:?}"
+    );
+    let told = lines(&told_log);
+    let args = |x: &Value| x["args"].to_string();
+    assert!(told.iter().any(|x| args(x).contains("--add-dir")));
+    assert!(
+        told.iter()
+            .any(|x| args(x).contains(r#""--tools","Read,Grep,Glob""#))
+    );
+    assert!(told.iter().any(|x| {
+        args(x).contains(r#""--tools","""#)
+            && x["msg"].as_str().unwrap().contains("=== mimir-backend")
+    }));
+    assert!(fs::read_to_string(w.ctx.state()).unwrap().contains(private));
+    assert_eq!(w.f().memo, private);
+}
+
+#[test]
+fn agents_may_not_read_the_task_list() {
+    let mut w = World::new();
+    w.only(1);
+    w.done("built");
+    w.ok("explain", json!({"text": "Why?"}));
+    w.go("the answer", |w| {
+        w.f().asks.len() == 1 && w.r.lock().asking.is_empty()
+    });
+    let rules = [w.ctx.state(), w.ctx.state_tmp()].map(|x| format!("Read(/{})", x.display()));
+    assert!(rules.iter().all(|x| x.starts_with("Read(//")), "{rules:?}");
+    let (mut readers, mut builders) = (0, 0);
+    for call in lines(&w.d.join("told.log")) {
+        let args: Vec<&str> = call["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        let Some(i) = args.iter().position(|x| *x == "--settings") else {
+            continue;
+        };
+        let settings: Value = serde_json::from_str(args[i + 1]).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        for rule in &rules {
+            assert!(deny.iter().any(|x| x == rule), "{rule} is not in {deny:?}");
+        }
+        if args.contains(&"--tools") {
+            readers += 1;
+        } else {
+            builders += 1;
+        }
+    }
+    assert!(readers > 0 && builders > 0, "{readers} {builders}");
 }
 
 /// About this many seconds: the tests themselves take a moment.

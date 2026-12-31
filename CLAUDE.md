@@ -42,6 +42,26 @@ This project is indexed by GitNexus as **Midas** (1383 symbols, 3486 relationshi
 
 <!-- gitnexus:end -->
 
+## How work is done here
+
+For every task, in a session with the user and in Midas's own build agents. Load the skill of a step when you reach it (`.claude/skills/<name>/SKILL.md`).
+
+| Step | Skill | Agent that can help |
+|---|---|---|
+| 1. Understand: which part, what changes with it, who else is at it | `midas-map` | `midas-scout` |
+| 2. Build: loop, agents, git, state | `midas-loop`, `rust-best-practices` | |
+| 2. Build: page, server data, Mac app | `midas-page` | |
+| 3. Test | `midas-tests` | |
+| 4. Look at it, if a person sees it | `midas-page` | `midas-page-tester` |
+| 5. Finish: checks, README, honest result | `midas-finish` | `midas-reviewer` |
+| 6. Commit and merge | "When a piece of work is finished" below | |
+
+- A small change needs no agent. Use one when its part can be done apart from yours: the scout before a feature, the page tester after a visible change, the reviewer before the commit of anything that is not trivial.
+- Midas's own agents (brainstorm, planner, builder, tester, reviewer, settler) are the steps of `backend/src/runner/`, not files in `.claude/agents/`. Do not write them a second time there. Builders, testers, reviewers and settlers cannot start agents.
+- **Hooks** (`.claude/hooks/midas.py`, wired in `.claude/settings.json`): at the start they say where the branch stands; before a git command they refuse a commit on `dev` or `main`, a merge into `main` and a forced push; at the end they look once at the files you changed. They never replace the checks.
+- Midas's agents start above the repository, so this file is not loaded for them. They get `.claude/hooks/task-guide.md` instead. A rule that they must know belongs there or in a skill.
+- **`.claude/` of the user's checkout is live**: the copy of every task links to it, so an edit there reaches agents that are working now. Change it in a worktree, and run `python3 -m unittest discover -s .claude/hooks` first.
+
 ## Branches
 
 Before working on a feature, always check the current branch (`git status -sb`, `git branch`). Every new feature is done on an appropriate branch, never directly on `dev` or `main`:
@@ -71,6 +91,7 @@ Before every push the user asks for, whatever the branch, pull first: fetch, and
 
 These are in `dev` and hold for all work, whatever the branch is about. If your branch does not have one yet, build so that it fits once `dev` is merged in, and do not bring back what it replaced. Newest first. Keep each entry to what another branch has to do differently, and remove it when it no longer matters.
 
+- **Skills, agents and hooks for each step** (December 2026, `.claude/`). See "How work is done here". A rule about how to build something goes into the skill of its part, not into this file. A change to a hook needs a test in `.claude/hooks/test_midas.py`.
 - **The page was redesigned** (December 2026, `ui/index.html`). It replaces the earlier sidebar with toolbar and its dashboard. If your branch changed the old page, build the feature again in the new one; do not bring back old markup or styles.
   - The tabs are `dash` (*Home*), `tasks`, `usage`, `services`, `skills`, `events` (*History*) and `settings`. *Help* is gone: test accounts are on *Services*, the keys in *Settings*.
   - What waits for the user is one entry in `NEED`: it returns the label, heading, body and buttons of a card. A new kind also needs `NAMEOF`, and `RANK` if it does not hold up work.

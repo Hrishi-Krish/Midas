@@ -7,6 +7,7 @@
 mod common;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -363,6 +364,68 @@ fn a_copied_conversation_is_not_counted_twice() {
         [0.5, 0.1]
     );
     assert_eq!(found.totals["T"].tokens, 1250);
+}
+
+#[test]
+fn a_mark_follows_the_change() {
+    let w = World::new();
+    let by_file = |files: &Value| -> IndexMap<String, String> {
+        let text = |x: &Value, k: &str| x[k].as_str().unwrap().to_string();
+        files
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| (text(x, "file"), text(x, "mark")))
+            .collect()
+    };
+    let marks = || by_file(&w.changes()[BACKEND]["files"]);
+    let row = |n: &str| {
+        w.changes()[BACKEND]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["file"] == n)
+            .unwrap()
+            .clone()
+    };
+
+    let before = marks();
+    w.write("a.txt", "3\n");
+    let after = marks();
+    assert_ne!(after["a.txt"], before["a.txt"], "new content, new mark");
+    for (file, mark) in &before {
+        if file != "a.txt" {
+            assert_eq!(&after[file], mark, "{file} did not change");
+        }
+    }
+    w.write("a.txt", "2\n");
+    assert_eq!(marks(), before, "the earlier content has the earlier mark");
+
+    fs::set_permissions(w.be.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(marks()["a.txt"], before["a.txt"], "permissions count");
+
+    w.write("pic.png", "\0one");
+    let one = marks()["pic.png"].clone();
+    assert_eq!(row("pic.png")["binary"], true);
+    w.write("pic.png", "\0two");
+    assert_ne!(marks()["pic.png"], one, "other bytes, other mark");
+
+    let long = "a line of text\n".repeat(5_000);
+    w.write("big.txt", &format!("{long}one\n"));
+    let one = row("big.txt");
+    w.write("big.txt", &format!("{long}two\n"));
+    let two = row("big.txt");
+    assert_eq!((&two["patch"], &two["cut"]), (&one["patch"], &json!(true)));
+    assert_ne!(two["mark"], one["mark"], "a change beyond the shown part");
+
+    let before = marks();
+    w.commit_all();
+    let shown = w.r.shown(F, BACKEND, &w.top(BACKEND));
+    assert_eq!(
+        by_file(&shown["files"]),
+        before,
+        "committing keeps every mark"
+    );
 }
 
 #[test]
@@ -1298,10 +1361,56 @@ fn a_push_can_be_stopped_while_its_conflict_is_settled() {
     assert!(f.skip.is_none() && f.git.since.is_none() && f.status == "approved");
     assert_eq!((w.sent(), w.top(BACKEND)), (String::new(), top));
     w.no_desk();
+    assert_eq!(ended(&w), ["push_stopped"]);
+    // the Usage tab says so at once: the run no longer counts as running
+    w.r.count();
+    let view = w.r.usage_view();
+    let tips: Vec<&str> = view["tips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["detail"].as_str())
+        .collect();
+    assert!(
+        tips.iter()
+            .any(|x| x.contains("ended by Stop the push (conflict settler on MV2-900)")),
+        "{tips:?}"
+    );
+    assert!(
+        !tips.iter().any(|x| x.contains("reason not recorded")),
+        "{tips:?}"
+    );
     // and it can be pushed again
     w.settles(2, "2 and theirs\n");
     w.push(&[BACKEND]);
     assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    assert_eq!(
+        ended(&w),
+        ["push_stopped"],
+        "a run that went well adds none"
+    );
+}
+
+#[test]
+fn closing_midas_during_a_push_is_written_in_the_log() {
+    let w = conflicting();
+    w.push_and_leave();
+    w.r.shutdown();
+    until(&w.r, "the end", 15, || !w.f().git.busy);
+    assert_eq!(ended(&w), ["stopped"]);
+    assert!(!w.r.lock().working());
+}
+
+/// The reasons that the settler's log gives for runs that ended without a good result.
+fn ended(w: &World) -> Vec<String> {
+    let log = w.f().work().join("logs/settler.jsonl");
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|x| serde_json::from_str::<Value>(x).ok()) // the log has empty lines
+        .filter(|x| x["type"] == "autobuild")
+        .filter_map(|x| x["ended"].as_str().map(String::from))
+        .collect()
 }
 
 #[test]

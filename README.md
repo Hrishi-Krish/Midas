@@ -128,8 +128,10 @@ An example with two repositories in one folder:
 
 The **sidebar** leads to every page and shows the crew and the task that is being built, with a button to pause. It can be narrowed to icons. On a phone it is a bar at the bottom.
 
+**Search**, in the sidebar (or ⌘K on macOS, Ctrl+K elsewhere; both work everywhere), finds any task, page or document and does the common things: start or pause building, add a task, open a task's branch in your code editor.
+
 **Home**
-- The stage on top shows King Midas and his crew at work: who is busy, who rests, and the finished tasks as bars of gold. Click a figure to go there. Below it are the cards that wait for you, and beside them what comes next, today's spending, your Claude usage and the latest events.
+- The stage on top shows King Midas and his crew at work: who is busy, who rests, and the finished tasks as bars of gold. Once two tasks are finished, it also says about how much work is left on the one being built. Click a figure to go there. Below it are the cards that wait for you, and beside them what comes next, today's spending, your Claude usage and the latest events.
 - The cards lie in a pile. *Later* puts one at the back; a swipe to the right takes the gold button, one to the left is *Later*.
 - *Set a limit* beside *Spent today* pauses building when today has cost that much. Agents that are working finish their turn first, so the day can end over it. Going on after that lifts the limit until midnight; the next day it applies again. It is per project and also in *Settings*. Questions you ask, commit drafts, skills written with Claude and conflicts settled for a push count towards the day but are not stopped, and the project's own AI calls during testing are not counted.
 - **Needs you**, the pile, holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. What holds up work comes first.
@@ -143,25 +145,32 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - *Ask for an explanation* answers questions about what was built and why. Nothing can be changed by it, and building goes on meanwhile. The **reader** looks it up in the documents and code and is the cheapest (Sonnet, at most $1 a question). An agent **itself** remembers its reasons but re-reads everything it did first, so it costs much more (at most $4). A copy of it answers; the original is not disturbed. Settings changes both limits: *Dollars per question to the reader* and *to an agent itself*.
 - *Request a change* sends the task back for another round. If the planner finds that no code has to change, the task returns to your review with its answer.
 
-**A task's own page** (click any task) shows its steps with time, tokens and cost. Between steps you can add input and choose *Wait here for my OK*. You can skip the checks or the test, and do a finished step again. *Mark as done* is for steps you did yourself: unfinished steps before it are marked too, nothing starts by itself, and the agents go on from the next step when you continue the task. They are told what you did if you write it down. If nothing is left, the task is ready for your review, and its results say *done by you*. *Undo* takes it back until something has run since. Pause a running task first. Its documents, changed files, agents and history are there too. A document opens in a reader with its reading time, an outline if it is long, a list to switch to the task's other documents, and *Copy* for its Markdown.
+**A task's own page** (click any task) shows its steps with time, tokens and cost. Between steps you can add input and choose *Wait here for my OK*. You can skip the checks or the test, and do a finished step again. *Mark as done* is for steps you did yourself: unfinished steps before it are marked too, nothing starts by itself, and the agents go on from the next step when you continue the task. They are told what you did if you write it down. If nothing is left, the task is ready for your review, and its results say *done by you*. *Undo* takes it back until something has run since. Pause a running task first. Its documents, changed files, agents and history are there too. A document opens in a reader with its reading time, an outline if it is long, a list to switch to the task's other documents, and *Copy* for its Markdown. Once two other tasks are finished, the page also shows how long each step took beside what the last ten usually took and, while the task is being built, about how much work is left.
+
+**Your notes**, on the same page, are for you alone and are saved while you type. Midas never puts them in a prompt or in a file made for agents, and agents are denied reading the file that holds them (`state.json`). That is not a locked safe: a program that an agent runs has the same rights on this computer as you, so keep passwords out of it.
 
 **Tasks**, as a board (the default), a list, or a map of what waits for what
-- A column of the board can be folded away.
-- The **priority tags** filter every view; pick one or several. Moving a task while filtered places it next to the tasks you can see.
+- Press a **column's name** on the board to fold it to a narrow strip, and again to unfold it. A folded column still takes a dropped card, and your browser remembers which ones are folded.
+- The **priority tags** filter every view; pick one or several. On the map, what does not match is dimmed. Moving a task while filtered places it next to the tasks you can see.
+- The **map** shows chains of tasks from left to right, and how many tasks each one holds up. A dashed line means it still waits, a solid one that it no longer does. Point at a task, or reach it with Tab, to light everything before and after it. What can start now is listed below, with *Start*.
+- **Right-click** a task on the board or in the list, or press its ⋯ button, for a menu: open, start, queue, move to the top, hold, approve, reopen or delete it, copy its branch name, or open it in your code editor. It shows only what is possible now. With the keyboard: Tab to the button, Enter, then the arrow keys.
 - **Backlog** runs in its own order when the queue is empty. Untick *Carry on with the backlog* to build only what you queue.
 - **Queue** holds your picks. They are built first, in the order shown. Tick tasks in the list and press *Add to queue*, or drag cards on the board.
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
 - **User approved** means finished. The card shows the next step: *Commit*, *Push*, then *Mark merged*. Only the last one moves it to Merged, and tasks that wait for it can start then.
 - **Switch to this branch** runs your own services from that task's folder, Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
 - **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project.
+- **Add several** takes a pasted list, one task per line, as `Title: what it should do`. Bullets, numbers and checkboxes at the start are ignored, and a preview shows what will be added.
 - **New items in your requirements list**: items you write there after the first run are shown above the tasks. *Add to the end of the backlog* makes them tasks. Existing tasks are not changed, and deleted ones are not offered again.
 - **Edit** on a task's page changes its priority and what it waits for until the task is finished, and its title and text until agents have read them. Tasks that would wait for each other are refused. The requirements file is not changed.
 - **Duplicate** opens the *Add a task* window filled in from that task.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
+- The message after approving, marking as merged and deleting offers **Undo**. A deleted task that was in the queue goes back to its place there, also with *Restore*. A task deleted while it was being built comes back On hold.
 - *Try it* starts a finished build on ports of its own, so it does not disturb yours.
 
 **Saving the work**, on a task's page under *Save the work*
 - **Commit**: *Review and commit* shows every changed file with its changes. Untick what should stay out. Each repo gets its own message; *Draft with AI* writes them from the ticked changes with a small model (`draft_model`, at most `draft_budget_usd`, $0.25, per draft; usually well under a cent). What you see is exactly what is committed. If files change while the window is open, it asks you to look again.
+- **Reading the changes**: old and new line numbers and light colouring, none of it copied with the code. *Wrap* breaks long lines. ‹ and › go to the previous and next file. *Read* marks a file as read and opens the next unread one; a file that changes again counts as unread. The marks are kept in this browser and do not affect what is committed.
 - A commit stays on this computer. *Undo* takes back the last one made in Midas as long as it is not pushed; the changes and the message are kept. Tasks that are built, approved, paused or failed can be committed; not while agents work on them.
 - **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. First the latest of the branch the work is meant for (such as `dev`) is fetched and merged into the task's branch, so that conflicts show up here and not on the server. If both changed the same places, [an agent settles it](#merge-conflicts). After a merge without conflicts the checks are not run again. *Push* sends the task's own branch, never forces, and opens no merge or pull request.
 - **Merge** happens on your git server, unless you use *Review and merge for me*. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged. When all of a task's commits are in this computer's copy of the target branch, the card says *Looks merged* and puts *Mark merged* first; that copy is only as new as the last fetch, and squash or rebase merges are not recognised.
@@ -210,10 +219,11 @@ For Midas itself, in a project folder that holds the repo `Midas`, building and 
 
 Never `cp` straight onto a program that is running; copy it beside and `mv` it over. If these commands replaced the running Midas, it starts again once no agent works, keeps the open page working and carries on building. A new program that cannot run is not started: the old one goes on and says so.
 
-**Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
+**Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. For things that were not allowed it names the rule and an example; for runs that were cut off, the reason. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
 
 **Services**
 - *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
+- *Log* shows the last 2,000 lines of a service. *Find in this log* and *Only problems* hide the other lines, and *Copy* takes exactly what is shown. While you read further up, the log stands still.
 - *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
 - *Test accounts* lists the project's accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
 
@@ -227,14 +237,14 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 - They are files in your own checkout, and Midas never commits `.claude/`: commit them yourself to share them.
 - Plugins installed from a marketplace are not listed, because an update would overwrite your changes. Of anything you delete or replace, a copy is kept in `removed-skills/` in Midas's folder for the project.
 
-**History** lists what happened, newest first.
+**History** lists the last 200 things that happened, newest first. Search them by words, task number or task title, filter them by kind, and *Download* saves what you see as a text file.
 
 **Settings** (⌘, on macOS, Ctrl+, elsewhere)
 - *Appearance* has seven themes, each light and dark: Midas, Lapis, Graphite, Verdigris, Aubergine, Garnet and High contrast. It follows the system's light or dark setting unless you pick one. *Calm* stops the movement, which is also off when your system asks for less motion. There is a compact spacing. The choice is kept in the window, not in the project.
 - *Budgets and limits* changes budgets, limits, the time to answer a question, the rounds of fixing, the free disk space to keep and the usage level at which Midas waits. *Save* writes all changes to `config.json` or, if one value is wrong, none of them. They are used from the next step on, without a restart; an agent that is running keeps its budget. Other projects that are running use them from their next start. Folders, models, priorities and the budgets that are not listed there are changed in `config.json` itself and apply at the next start.
 - The daily spending limit, desktop alerts, auto mode and the list of keys are there too.
 
-**Keys**: ⌘K or Ctrl+K finds a task, page or command. `?` lists the others, such as `1` to `7` for the pages, `/` for the search field on Tasks, `V` for board, list or map, `J` and `K` for the next and previous card or task, `[` and `]` through the tasks of a column, `A` for the gold button of the card on top of Home, `L` for *Later*, `N` for a new task and `P` to pause. The numbers pick an answer only after you go to a question with `J`, `K` or Tab; its answers then show their numbers. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
+**Keys**: ⌘K or Ctrl+K finds a task, page, document or command. `?` lists the others, such as `1` to `7` for the pages, `/` for the search field on Tasks, `V` for board, list or map, `J` and `K` for the next and previous card or task, `[` and `]` through the tasks of a column, `A` for the gold button of the card on top of Home, `L` for *Later*, `N` for a new task and `P` to pause. The numbers pick an answer only after you go to a question with `J`, `K` or Tab; its answers then show their numbers. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
 
 ### Auto mode
 
@@ -273,6 +283,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 | `backend/prompts/` | the agents' instructions |
 | `backend/tests/` | the tests, with a stand-in for Claude |
 | `projects/` | project files kept outside their projects |
+| `.claude/` | how to work on Midas itself with Claude: skills for each part, three helper agents, and hooks. `CLAUDE.md` says when to use which |
 
 ## Where things are
 

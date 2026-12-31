@@ -378,7 +378,11 @@ impl Runner {
                     let prompt = self.fill(
                         "build",
                         fid,
-                        &[("lane", lane.clone()), ("repo", repo.clone())],
+                        &[
+                            ("lane", lane.clone()),
+                            ("repo", repo.clone()),
+                            ("checks", self.checks_after(fid, repo)),
+                        ],
                     )?;
                     self.step(
                         fid,
