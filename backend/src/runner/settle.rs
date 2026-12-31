@@ -8,7 +8,7 @@ use serde_json::json;
 use super::agents::{CONTINUE, begin, claude, follow, guard_hook, why_ended, write_end};
 use super::land::devs;
 use super::{Go, Halt, Key, Runner};
-use crate::conflict::{Conflict, Desk, jump};
+use crate::conflict::{Conflict, Desk, jump, listed};
 use crate::ended::{Ended, limit_said};
 use crate::envs::Failures;
 use crate::os;
@@ -126,14 +126,13 @@ impl Runner {
         let desk = Desk::open(env, repo, sha, conflict)?;
         let dev = env.target(repo).trim_start_matches("origin/").to_string();
         let base = saving::git(env, repo, &["merge-base", sha, &conflict.new])?;
-        let list: Vec<String> = conflict.files.iter().map(|x| format!("- `{x}`")).collect();
         let mut ask = self.fill(
             "settle",
             fid,
             &[
                 ("repo", repo.into()),
                 ("target", env.target(repo).into()),
-                ("files", list.join("\n")),
+                ("files", listed(&desk.marked())),
                 ("base", base.trim().into()),
             ],
         )?;
@@ -166,12 +165,14 @@ impl Runner {
                     head(why.trim(), 1500)
                 )));
             }
-            let open = desk.unsettled();
+            let mut open = desk.marked();
+            open.retain(|x| !x.places.is_empty());
             if !open.is_empty() {
-                let open = open.join(", ");
-                wrong = format!("conflicts are left in {open}.");
+                let names: Vec<&str> = open.iter().map(|x| x.file.as_str()).collect();
+                wrong = format!("conflicts are left in {}.", names.join(", "));
                 ask = format!(
-                    "These files still hold marks of the conflict: {open}. Settle them, then answer again."
+                    "These files still hold marks of the conflict:\n{}\nSettle them, then answer again.",
+                    listed(&open)
                 );
                 continue;
             }

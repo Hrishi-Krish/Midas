@@ -14,7 +14,7 @@ use crate::ended::Ended;
 use crate::guard;
 use crate::project::Project;
 use crate::re;
-use crate::util::{count, field, head, list, local, now, number, round, text, truthy, whole};
+use crate::util::{count, field, head, list, local, now, number, round, tail, text, truthy, whole};
 
 pub const STEP: [(&str, &str); 16] = [
     ("triage", "Order the queue"),
@@ -78,6 +78,70 @@ fn example(input: &Value) -> String {
         cut.push('…');
     }
     cut
+}
+
+/// What kind of failure a call's error text tells of.
+fn failure(said: &str) -> &'static str {
+    // Only the ends: a long output that merely mentions such words is not mistaken.
+    let ends = format!("{}\n{}", head(said, 500), tail(said, 500));
+    [
+        (
+            re!(r"(?i)\bcd:.*no such file or directory|cannot change to '"),
+            "a folder that is not there",
+        ),
+        (
+            re!(r"(?i)no matches found"),
+            "a file pattern without a match",
+        ),
+        (
+            re!(r"(?i)exceeds maximum allowed (size|tokens)"),
+            "a file too large to read whole",
+        ),
+        (
+            re!(r"(?i)no such file or directory|file does not exist"),
+            "a file that is not there",
+        ),
+        (re!(r"(?i)command not found"), "a program that is not there"),
+        (re!(r"(?i)timed out after"), "a command that took too long"),
+        (
+            re!(r"(?i)string to replace not found|has not been read yet|has been modified since"),
+            "an edit that did not fit the file",
+        ),
+        (
+            re!(r"(?i)permission to use .* denied|requires approval"),
+            "a call that was not permitted",
+        ),
+        (
+            re!(r"(?i)cancelled: parallel tool call|sibling tool call errored"),
+            "a call given up because one beside it failed",
+        ),
+    ]
+    .into_iter()
+    .find(|(pattern, _)| pattern.is_match(&ends))
+    .map_or("other", |x| x.1)
+}
+
+/// Each kind with its count and one example, most frequent first.
+fn kinds<'a>(all: impl Iterator<Item = &'a (&'static str, String)>) -> String {
+    let mut kinds: IndexMap<&str, (i64, &str)> = IndexMap::new();
+    for (kind, asked) in all {
+        let e = kinds.entry(kind).or_default();
+        e.0 += 1;
+        if e.1.is_empty() {
+            e.1 = asked;
+        }
+    }
+    kinds.sort_by(|_, a, _, b| b.0.cmp(&a.0));
+    join(
+        kinds.iter().map(|(kind, (n, asked))| {
+            if asked.is_empty() {
+                format!("{n} × {kind}")
+            } else {
+                format!("{n} × {kind}, such as \"{asked}\"")
+            }
+        }),
+        "; ",
+    )
 }
 
 fn step_of(key: &str) -> String {
@@ -158,6 +222,9 @@ pub struct Row {
     /// For the findings only: the rule and an example of each blocked try.
     #[serde(skip)]
     pub hits: Vec<(&'static str, String)>,
+    /// For the findings only: the kind and an example of each failed call.
+    #[serde(skip)]
+    pub failed: Vec<(&'static str, String)>,
     /// For the findings only: why a run without a good result ended, if the log says.
     #[serde(skip)]
     pub ended: Option<Ended>,
@@ -214,6 +281,8 @@ struct Run {
     asked: HashMap<String, String>,
     /// The rule and the example of each blocked try.
     hits: Vec<(&'static str, String)>,
+    /// The kind and the example of each failed call that was not blocked.
+    failed: Vec<(&'static str, String)>,
     ended: Option<Ended>,
     files: IndexMap<String, i64>,
     /// Files looked through with a search, which is the cheap way to read.
@@ -512,6 +581,7 @@ impl Log {
                         r.hits.push((guard::rule(&said), asked.unwrap_or_default()));
                     } else {
                         r.fails += 1;
+                        r.failed.push((failure(&said), asked.unwrap_or_default()));
                     }
                 }
             }
@@ -626,6 +696,7 @@ impl Log {
                     live: self.open && i == last,
                     back: BACK.contains(&r.step.as_str()),
                     hits: r.hits.clone(),
+                    failed: r.failed.clone(),
                     ended: r.ended,
                 }
             })
@@ -864,7 +935,10 @@ impl Usage {
                         "{:.0}% of the {who}'s commands failed",
                         100.0 * fails as f64 / cmds as f64
                     ),
-                    format!("{fails} of {cmds}, most of them on {worst}."),
+                    format!(
+                        "{fails} of {cmds}, most of them on {worst}. {}.",
+                        kinds(tasks.values().flatten().flat_map(|x| &x.failed))
+                    ),
                     "Open that agent's activity to see which command it kept getting wrong, then put the right one in prompts/rules.md.",
                     total * 0.01 * fails as f64 / 10.0,
                     json!({"role": name, "task": worst}),
@@ -998,25 +1072,7 @@ impl Usage {
         for (name, tasks) in &groups {
             let n: i64 = tasks.values().flatten().map(|x| x.blocked).sum();
             if n >= 2 {
-                let mut rules: IndexMap<&str, (i64, &str)> = IndexMap::new();
-                for (rule, asked) in tasks.values().flatten().flat_map(|x| &x.hits) {
-                    let e = rules.entry(rule).or_default();
-                    e.0 += 1;
-                    if e.1.is_empty() {
-                        e.1 = asked;
-                    }
-                }
-                rules.sort_by(|_, a, _, b| b.0.cmp(&a.0));
-                let parts = join(
-                    rules.iter().map(|(rule, (n, asked))| {
-                        if asked.is_empty() {
-                            format!("{n} × {rule}")
-                        } else {
-                            format!("{n} × {rule}, such as \"{asked}\"")
-                        }
-                    }),
-                    "; ",
-                );
+                let parts = kinds(tasks.values().flatten().flat_map(|x| &x.hits));
                 add(
                     "inefficient",
                     format!(

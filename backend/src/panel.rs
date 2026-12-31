@@ -627,6 +627,7 @@ pub fn program_runs(s: &State) -> Vec<Row> {
             live: t.end.is_none(),
             back: false,
             hits: vec![],
+            failed: vec![],
             ended: None,
         })
         .collect()

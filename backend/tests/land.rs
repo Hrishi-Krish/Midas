@@ -313,6 +313,20 @@ fn a_built_task_with_nothing_wrong_is_merged_and_the_local_branch_follows() {
     assert_eq!(review.remarks[0].text, "a remark");
     assert!(review.cost > 0.0, "{review:?}");
     assert_eq!(w.reviewers(), ["reviewer-1"]);
+    let told = fs::read_to_string(w.d.join("told.log")).unwrap();
+    let msg = told
+        .lines()
+        .map(|x| serde_json::from_str::<Value>(x).unwrap()["msg"].clone())
+        .filter_map(|x| x.as_str().map(String::from))
+        .find(|x| x.contains("Review the changes of task"))
+        .unwrap();
+    for repo in REPOS {
+        let at = w.d.join("ws").join(repo);
+        for part in ["diff", "status --short"] {
+            let command = format!("git -C '{}' {part}", at.display());
+            assert!(msg.contains(&command), "{command}: {msg}");
+        }
+    }
 }
 
 #[test]
