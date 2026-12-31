@@ -10,6 +10,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -143,6 +144,188 @@ fn the_users_own_services_start_and_stop() {
     // another program on the port is left alone
     let _other = TcpListener::bind(("127.0.0.1", port)).unwrap();
     assert_eq!(state(), "taken");
+}
+
+/// A project whose services are these, and a free port for those that want one.
+fn served(d: &Path, services: impl FnOnce(u16) -> Value) -> (PathBuf, u16) {
+    let port = ports();
+    let mut file = shop(port);
+    file["services"] = services(port);
+    (project(d, Some(&file)), port)
+}
+
+fn web(run: &str, port: Option<u16>) -> Value {
+    json!({"id": "web", "name": "Web", "repo": "shop", "port": port, "run": run})
+}
+
+fn all(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(ToString::to_string).collect()
+}
+
+/// The state of the first service, and whether it ended by itself.
+fn seen(ctx: &Ctx) -> (String, bool) {
+    let s = &services::status(ctx, None)[0];
+    (
+        s["state"].as_str().unwrap().into(),
+        s["ended"].as_bool().unwrap(),
+    )
+}
+
+fn waits(what: &str, mut ok: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !ok() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// End a service from outside, as a crash would.
+fn kill(file: &Path) {
+    let raw = fs::read_to_string(file).unwrap();
+    let group = format!("-{}", raw.lines().next().unwrap());
+    let done = Command::new("kill")
+        .args(["-9", "--", &group])
+        .status()
+        .unwrap();
+    assert!(done.success());
+}
+
+#[test]
+fn a_start_that_fails_says_why() {
+    for port in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().canonicalize().unwrap();
+        let run = "echo 'no database'; exit 1";
+        let (root, _) = served(&d, |p| json!([web(run, port.then_some(p))]));
+        let ctx = open(&d, &root);
+        assert_eq!(seen(&ctx), ("stopped".into(), false), "never started");
+        let (good, said) = services::control(&ctx, None, "start", &all(&["web"])).unwrap();
+        assert!(!good, "{said}");
+        assert_eq!(
+            said,
+            "Web ended right after it was started. The last lines of its log:\nno database"
+        );
+        assert_eq!(seen(&ctx), ("stopped".into(), true));
+        services::control(&ctx, None, "stop", &all(&["web"])).unwrap();
+        assert_eq!(seen(&ctx), ("stopped".into(), false));
+    }
+}
+
+#[test]
+fn a_service_that_ends_later_is_told_apart_from_a_stopped_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (root, port) = served(&d, |_| json!([web("exec sleep 30", None)]));
+    let ctx = open(&d, &root);
+    let asked = Instant::now();
+    let (good, said) = services::control(&ctx, None, "start", &all(&["web"])).unwrap();
+    assert!(good && asked.elapsed() >= Duration::from_secs(2), "{said}");
+    assert_eq!(said, "Web started.");
+    assert_eq!(seen(&ctx), ("running".into(), false));
+    let file = d.join("data/run/own-web.pid");
+    kill(&file);
+    waits("it ended", || seen(&ctx) == ("stopped".into(), true));
+    assert_eq!(seen(&open(&d, &root)), ("stopped".into(), true), "reopened");
+    // a file from before the computer was last started
+    let old = fs::File::options().append(true).open(&file).unwrap();
+    old.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    assert_eq!(seen(&ctx), ("stopped".into(), false));
+    // another program on the port of a service that had crashed
+    old.set_modified(SystemTime::now()).unwrap();
+    let mut with_port = shop(port);
+    with_port["services"] = json!([web("exec sleep 30", Some(port))]);
+    fs::write(root.join("midas.json"), with_port.to_string()).unwrap();
+    let ctx = open(&d, &root);
+    assert_eq!(seen(&ctx), ("stopped".into(), true));
+    let _other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    assert_eq!(seen(&ctx), ("taken".into(), false));
+}
+
+/// Stop on another thread, while the state is read all along.
+fn stops_quietly(ctx: &Ctx) {
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| services::control(ctx, None, "stop", &all(&["web"])).unwrap());
+        while !stop.is_finished() {
+            assert!(!seen(ctx).1, "a stop is not an end by itself");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (good, said) = stop.join().unwrap();
+        assert!(good, "{said}");
+    });
+    assert_eq!(seen(ctx), ("stopped".into(), false));
+}
+
+#[test]
+fn a_stop_is_never_seen_as_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (root, _) = served(&d, |_| json!([web("exec sleep 30", None)]));
+    let ctx = open(&d, &root);
+    services::control(&ctx, None, "start", &all(&["web"])).unwrap();
+    stops_quietly(&ctx);
+}
+
+#[test]
+fn a_projects_own_commands_and_process_file_work_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (root, _) = served(&d, |_| {
+        // its stop command leaves the file behind, and returns a while after the process ended
+        json!([{"id": "web", "name": "Web", "repo": "shop",
+            "start": "sleep 30 > web.log 2>&1 & echo $! > web.pid",
+            "stop": "kill $(cat web.pid); sleep 1", "pid": "web.pid", "log": "web.log"}])
+    });
+    let ctx = open(&d, &root);
+    let file = root.join("web.pid");
+    let start = || services::control(&ctx, None, "start", &all(&["web"])).unwrap();
+    let (good, said) = start();
+    assert!(good && said == "Web started.", "{said}");
+    let raw = fs::read_to_string(&file).unwrap();
+    let done = Command::new("kill").arg(raw.trim()).status().unwrap();
+    assert!(done.success());
+    waits("it ended", || seen(&ctx) == ("stopped".into(), true));
+    services::control(&ctx, None, "stop", &all(&["web"])).unwrap();
+    assert!(!file.exists() && seen(&ctx) == ("stopped".into(), false));
+    assert!(start().0);
+    stops_quietly(&ctx);
+    assert!(!file.exists());
+}
+
+#[test]
+fn each_service_that_failed_is_named_with_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (root, _) = served(&d, |_| {
+        let one = |id: &str, name: &str, run: &str| json!({"id": id, "name": name, "repo": "shop", "run": run});
+        json!([
+            one("web", "Web", "exec sleep 30"),
+            one("db", "Database", "echo '<b>x</b>'; exit 1"),
+            one("quiet", "Quiet", "exit 0"),
+            one("long", "Long", "i=1; while [ $i -le 30 ]; do echo line $i.; i=$((i+1)); done; exit 1"),
+            one("wide", "Wide", "printf 'x%.0s' $(seq 5000); exit 1"),
+            {"id": "own", "name": "Own", "repo": "shop", "start": "echo 'no such file'; exit 1"}])
+    });
+    let ctx = open(&d, &root);
+    let ids = all(&["web", "db", "quiet", "long", "wide", "own"]);
+    let (good, said) = services::control(&ctx, None, "start", &ids).unwrap();
+    services::control(&ctx, None, "stop", &all(&["web"])).unwrap();
+    assert!(!good, "{said}");
+    for part in [
+        "Web started.\n",
+        "Database ended right after it was started. The last lines of its log:\n<b>x</b>\n",
+        "Quiet ended right after it was started. It printed nothing.\n",
+        "no such file\nOwn did not start.",
+    ] {
+        assert!(said.contains(part), "{part:?} in {said}");
+    }
+    assert!(
+        said.contains("line 11.\n") && said.contains("line 30.") && !said.contains("line 10."),
+        "{said}"
+    );
+    assert_eq!(
+        said.matches('x').count() - "<b>x</b>".matches('x').count(),
+        1500
+    );
 }
 
 #[test]
