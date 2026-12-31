@@ -104,7 +104,11 @@ pub struct Scripted {
     pub bad: Mutex<Vec<Failures>>,
     /// Runs before each check.
     pub before_checks: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Runs before services are started; its error is the start's.
+    pub before_stack: Mutex<Option<BeforeStack>>,
 }
+
+pub type BeforeStack = Box<dyn FnMut() -> Res<()> + Send>;
 
 impl Scripted {
     pub fn new(d: &Path) -> Arc<Scripted> {
@@ -113,6 +117,7 @@ impl Scripted {
             alerts: Mutex::default(),
             bad: Mutex::default(),
             before_checks: Mutex::new(None),
+            before_stack: Mutex::new(None),
         })
     }
     pub fn fail(&self, name: &str, line: &str) {
@@ -188,6 +193,10 @@ impl Workspace for Scripted {
         }
     }
     fn stack(&self, _: &Env, _: Slot) -> Res<Arc<dyn Services>> {
+        // `hold`: a stand-in that panicked once stays usable
+        if let Some(f) = midas::process::hold(&self.before_stack).as_mut() {
+            f()?;
+        }
         Ok(Arc::new(Quiet))
     }
     fn ai_spend(&self, _: &Env) -> Res<f64> {

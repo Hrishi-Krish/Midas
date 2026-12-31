@@ -111,6 +111,10 @@ pub struct Core {
     stack: Option<Arc<dyn Services>>,
     /// The task opened with Try it.
     trying: Option<(String, Arc<dyn Services>)>,
+    /// The task that Try it is starting now, and its change round at that moment.
+    starting: Option<(String, usize)>,
+    /// Why a task could not be started with Try it: `text` and `at`. Gone with its next start or round.
+    try_failed: HashMap<String, Value>,
     pub stopping: bool,
     pub relaunch: bool,
     /// Start again with building on: Midas replaced itself in the middle of its work.
@@ -181,6 +185,8 @@ impl Runner {
             asking: HashMap::new(),
             stack: None,
             trying: None,
+            starting: None,
+            try_failed: HashMap::new(),
             stopping: false,
             relaunch: false,
             resume: false,
@@ -530,7 +536,7 @@ impl Runner {
             .map(|f| {
                 json!({"id": f.id, "title": f.title, "tier": f.tier, "status": f.status, "stage": f.stage, "note": f.note, "round": f.round, "result": f.result, "work": f.work, "queued": f.queued, "since": f.since, "made": f.made,
                     "stops": f.stops, "skips": f.skips, "git": {"busy": f.git.busy, "doing": f.git.doing, "since": f.git.since, "last": f.git.last, "clash": f.git.clash, "sum": f.git.sum, "failed": !f.git.error.is_empty()}, "text": panel::words(f), "stopping": f.skip.is_some(),
-                    "gate": f.gate.as_ref().map(|g| &g.step), "tokens": found.totals.get(&f.id).map_or(0, |t| t.tokens), "runnable": f.env.is_some() && services::runnable(ctx, f),
+                    "gate": f.gate.as_ref().map(|g| &g.step), "tokens": found.totals.get(&f.id).map_or(0, |t| t.tokens), "runnable": f.env.is_some() && services::runnable(ctx, f), "try_failed": c.try_failed.get(&f.id),
                     "land": f.land.as_ref().map(|l| json!({"on": l.on, "going": l.going, "step": l.step, "stop": l.stop})),
                     "branch": f.env.as_ref().map(|e| &e.branch), "ws": f.env.as_ref().map(|e| &e.ws), "waits": if f.status == "ready" { c.unmet(f) } else { vec![] }, "depends_on": f.depends_on, "cost": util::round(f.cost(), 2)})
             })
@@ -555,7 +561,7 @@ impl Runner {
             .collect();
         json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
             "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
-            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "eta": cur.filter(|f| f.id != "QUEUE").and_then(|f| times::eta(f, &c.s)).map(util::whole), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
+            "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "eta": cur.filter(|f| f.id != "QUEUE").and_then(|f| times::eta(f, &c.s)).map(util::whole), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "starting": c.starting.as_ref().map(|x| &x.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
     }
 
     /// What the page needs to know about the project.
@@ -1150,6 +1156,7 @@ impl Core {
             step: "plan".into(),
             at: now(),
         });
+        self.try_failed.remove(fid);
         self.adopt(fid);
         self.place(fid, Some(""));
     }

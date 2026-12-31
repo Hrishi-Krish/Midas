@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use crate::process::{EnvError, Out, Proc, Res, capture, hold};
 use crate::project::{Check, Service};
 use crate::re;
 use crate::state::Env;
-use crate::util::{head, last_lines, now, tail, which};
+use crate::util::{head, last_lines, log_lines, now, tail, which};
 
 /// Check name to its failure lines. Empty: everything passed.
 pub type Failures = IndexMap<String, Vec<String>>;
@@ -583,6 +583,7 @@ impl Stack {
         }
         let logs = Path::new(&env.ws).join("logs");
         fs::create_dir_all(&logs)?;
+        let log = |s: &Service| logs.join(format!("{}-{}.log", slot.name, s.id));
         let stack = Stack {
             slot,
             places: all
@@ -593,21 +594,20 @@ impl Stack {
             procs: Mutex::default(),
         };
         for s in all {
-            let started = fs::File::create(logs.join(format!("{}-{}.log", slot.name, s.id)))
-                .and_then(|out| {
-                    let ws = Path::new(&env.ws);
-                    let mut cmd = ctx.command(&s.run, ws, Some(&task_of(env)), slot);
-                    if !s.repo.is_empty() {
-                        cmd.current_dir(env.repo(&s.repo));
-                    }
-                    cmd.stdout(out.try_clone()?).stderr(out);
-                    Proc::spawn(cmd)
-                });
+            let started = fs::File::create(log(s)).and_then(|out| {
+                let ws = Path::new(&env.ws);
+                let mut cmd = ctx.command(&s.run, ws, Some(&task_of(env)), slot);
+                if !s.repo.is_empty() {
+                    cmd.current_dir(env.repo(&s.repo));
+                }
+                cmd.stdout(out.try_clone()?).stderr(out);
+                Proc::spawn(cmd)
+            });
             match started {
                 Ok(p) => hold(&stack.procs).push(p),
                 Err(e) => {
                     stack.stop();
-                    return Err(e.into());
+                    return Err(EnvError(format!("{} could not be started: {e}.", s.name)));
                 }
             }
         }
@@ -622,18 +622,51 @@ impl Stack {
                     answer.err().map(|e| e.to_string())
                 };
                 let Some(why) = why else { break };
-                if now() > end || hold(&stack.procs).iter().any(|p| p.poll().is_some()) {
+                // worked out before `stop`, which empties the list of processes
+                let failed = if let Some((gone, status)) = stack.ended(all) {
+                    let what = format!("{} ended by itself ({status}).", gone.name);
+                    Some(self::why(&what, &log(gone)))
+                } else if now() > end {
+                    let what = format!(
+                        "{} did not answer within 90 seconds ({url}: {why}).",
+                        s.name
+                    );
+                    Some(self::why(&what, &log(s)))
+                } else {
+                    None
+                };
+                if let Some(text) = failed {
                     stack.stop();
-                    return Err(EnvError(format!(
-                        "Test services did not start ({url}: {why}). See {}",
-                        logs.display()
-                    )));
+                    return Err(EnvError(text));
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
         Ok(stack)
     }
+
+    /// A service that ended by itself. One that ended badly comes first.
+    fn ended<'a>(&self, all: &'a [Service]) -> Option<(&'a Service, ExitStatus)> {
+        let procs = hold(&self.procs);
+        let mut gone: Vec<_> = all
+            .iter()
+            .zip(procs.iter())
+            .filter_map(|(s, p)| Some((s, p.poll()?)))
+            .collect();
+        gone.sort_by_key(|(_, status)| status.success());
+        gone.into_iter().next()
+    }
+}
+
+/// Why a start failed: the sentence `what`, the last lines of that service's log and where the logs are.
+fn why(what: &str, log: &Path) -> String {
+    let lines = log_lines(log, 20).unwrap_or_default().join("\n");
+    let said = match tail(lines.trim_end(), 1_500) {
+        "" => "It printed nothing.".into(),
+        x => format!("Its last lines:\n{x}"),
+    };
+    let folder = log.parent().unwrap_or(log);
+    format!("{what}\n{said}\nThe full logs are in {}", folder.display())
 }
 
 /// For services on this computer, so never through a proxy.
@@ -683,6 +716,22 @@ pub fn ai_spend(ctx: &Ctx, env: &Env) -> Res<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_has_the_last_lines_or_says_that_there_are_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("test-web.log");
+        let folder = format!("The full logs are in {}", dir.path().display());
+        let empty = format!("Web ended.\nIt printed nothing.\n{folder}");
+        assert_eq!(why("Web ended.", &log), empty, "a log that is missing");
+        fs::write(&log, "\n").unwrap();
+        assert_eq!(why("Web ended.", &log), empty, "an empty log");
+        fs::write(&log, "one\ntwo\n").unwrap();
+        assert_eq!(
+            why("Web ended.", &log),
+            format!("Web ended.\nIts last lines:\none\ntwo\n{folder}")
+        );
+    }
 
     #[test]
     fn secrets_and_standing_files_are_kept_out() {

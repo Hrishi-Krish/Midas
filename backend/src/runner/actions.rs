@@ -1,4 +1,5 @@
 //! What the page can do. Each action returns the reason if it is not possible.
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -7,8 +8,9 @@ use serde_json::{Value, json};
 use super::choose::Refused;
 use super::{Dev, Held, IDLE, Runner};
 use crate::config::{DEV, TRY};
+use crate::envs::Services;
 use crate::os;
-use crate::process::{Proc, Res, detach};
+use crate::process::{EnvError, Proc, Res, detach};
 use crate::services;
 use crate::util::{capital, field, head, now, strings, tail, truthy, which};
 
@@ -204,8 +206,7 @@ impl Runner {
             ("services" | "act" | "switch", f) => return Ok(self.manage(c, &kind, d, f)),
             ("open", f) => return Ok(self.open(c, &field(d, "what"), f)),
             ("try", Some(f)) if c.f(f).env.is_some() && !self.ctx.project.services.is_empty() => {
-                let (me, f) = (self.clone(), f.to_string());
-                std::thread::spawn(move || me.try_build(&f));
+                return Ok(self.try_it(c, f));
             }
             ("untry", _) => {
                 if let Some((_, stack)) = c.trying.take() {
@@ -391,7 +392,28 @@ impl Runner {
         detach(run).err().map(|e| format!("{name}: {e}"))
     }
 
-    fn try_build(&self, fid: &str) {
+    /// Refuses a second start: all try-outs share the same ports.
+    fn try_it(self: &Arc<Self>, c: &mut Held, fid: &str) -> Refused {
+        if let Some((id, _)) = &c.starting {
+            return Some(if id == fid {
+                "It is starting already.".into()
+            } else {
+                format!("{id} is starting now. Wait until it is ready.")
+            });
+        }
+        let (me, id) = (self.clone(), fid.to_string());
+        // It waits for the lock that is held here, so it cannot be done before it is noted.
+        if let Err(e) = std::thread::Builder::new().spawn(move || me.try_build(&id)) {
+            return Some(format!("It could not be started: {e}."));
+        }
+        let round = c.f(fid).round;
+        c.starting = Some((fid.into(), round));
+        c.try_failed.remove(fid);
+        None
+    }
+
+    /// Ends the try-out that runs and starts this task's.
+    fn start_try(&self, fid: &str) -> Res<Arc<dyn Services>> {
         let old = {
             let mut c = self.lock();
             let old = c.trying.take();
@@ -401,11 +423,21 @@ impl Runner {
         if let Some((_, stack)) = old {
             stack.stop();
         }
-        let Some(env) = self.read(fid, |f| f.env.clone()) else {
-            return;
-        };
-        let started = self.ws.stack(&env, TRY);
+        let env = self
+            .read(fid, |f| f.env.clone())
+            .ok_or_else(|| EnvError("This task has no folder of its own.".into()))?;
+        self.ws.stack(&env, TRY)
+    }
+
+    fn try_build(&self, fid: &str) {
+        // whatever happens, "starting" has to end
+        let started = catch_unwind(AssertUnwindSafe(|| self.start_try(fid))).unwrap_or_else(|_| {
+            Err(EnvError(
+                "Midas stopped in the middle of starting it.".into(),
+            ))
+        });
         let mut c = self.lock();
+        let begun = c.starting.take();
         match started {
             Ok(stack) => {
                 let web = stack.front();
@@ -419,7 +451,20 @@ impl Runner {
                     None => format!("{fid}: its services run now"),
                 });
             }
-            Err(e) => c.event(&format!("{fid}: could not start ({})", head(&e.0, 200))),
+            Err(e) => {
+                let f = c.f(fid);
+                // not kept when the task has moved on meanwhile
+                if f.is(&["built", "approved"]) && begun.is_some_and(|(_, round)| round == f.round)
+                {
+                    c.try_failed
+                        .insert(fid.into(), json!({"text": e.0, "at": now()}));
+                }
+                let first = head(e.0.lines().next().unwrap_or_default(), 200);
+                c.event(&format!(
+                    "{fid}: could not start ({})",
+                    first.trim_end_matches([':', '.'])
+                ));
+            }
         }
     }
 }

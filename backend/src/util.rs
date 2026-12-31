@@ -1,5 +1,6 @@
 //! Small helpers shared by every module: time, text, loose JSON, paths and prompt templates.
 use std::fmt::Write as _;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{Local, NaiveDateTime, TimeZone};
@@ -66,6 +67,30 @@ pub fn last_lines(text: &str, n: usize) -> Vec<String> {
         .iter()
         .map(std::string::ToString::to_string)
         .collect()
+}
+
+/// The last `n` lines of a log, without colour codes. Only its last 200,000 bytes are read.
+pub fn log_lines(file: &Path, n: usize) -> std::io::Result<Vec<String>> {
+    let mut file = std::fs::File::open(file)?;
+    let size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(200_000)))?;
+    let mut raw = vec![];
+    file.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    Ok(last_lines(
+        &re!(r"\x1b\[[0-9;?]*[A-Za-z]").replace_all(&text, ""),
+        n,
+    ))
+}
+
+/// The first line, at most 200 characters of it, and then the last `n` characters of the rest.
+pub fn brief(text: &str, n: usize) -> String {
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    if rest.is_empty() {
+        head(first, 200).into()
+    } else {
+        format!("{}\n{}", head(first, 200), tail(rest, n))
+    }
 }
 
 /// The whole part. Out of range gives the nearest end, and not a number gives 0.
@@ -386,6 +411,20 @@ mod tests {
             ),
             ("naï", "ïve", "ab", "")
         );
+    }
+
+    #[test]
+    fn a_brief_text_keeps_its_first_line() {
+        assert_eq!(brief("Web ended.", 3), "Web ended.");
+        assert_eq!(brief("Web ended.\nabc\ndef", 3), "Web ended.\ndef");
+    }
+
+    #[test]
+    fn log_lines_have_no_colours() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.log");
+        std::fs::write(&file, "one\n\x1b[31mtwo\x1b[0m\nthree\n").unwrap();
+        assert_eq!(log_lines(&file, 2).unwrap(), ["two", "three"]);
     }
 
     #[test]

@@ -699,7 +699,7 @@ impl Runner {
                 Ok(s) => s,
                 Err(e) => {
                     if n == rounds {
-                        return Ok((fixed, json!({"incomplete": crate::util::tail(&e.0, 600)})));
+                        return Ok((fixed, json!({"incomplete": crate::util::brief(&e.0, 500)})));
                     }
                     self.fix(fid, lanes, &format!("{r}-start-{n}"), first, &e.0)?;
                     fixed = true;

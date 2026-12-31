@@ -1,6 +1,5 @@
 //! The user's own copy of the project's services. No AI and no network.
 //! They run either from the user's checkouts or from one task's workspace; `f` is that task, or None for the checkouts.
-use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::Duration;
@@ -12,9 +11,8 @@ use crate::envs::{self, answers};
 use crate::os;
 use crate::process::{EnvError, Proc, Res, capture};
 use crate::project::{Action, Service};
-use crate::re;
 use crate::state::Feature;
-use crate::util::{last_lines, now, tail};
+use crate::util::{log_lines, now, tail};
 
 fn command(ctx: &Ctx, f: Option<&Feature>, line: &str) -> std::process::Command {
     ctx.command(line, &ctx.place(f), f.map(|f| f.id.as_str()), DEV)
@@ -227,24 +225,8 @@ pub fn act(ctx: &Ctx, f: Option<&Feature>, a: &Action) -> Res<(bool, String)> {
 }
 
 pub fn log(ctx: &Ctx, f: Option<&Feature>, id: &str) -> String {
-    let read = || -> std::io::Result<Vec<u8>> {
-        let s = ctx
-            .project
-            .service(id)
-            .ok_or(std::io::ErrorKind::NotFound)?;
-        let mut file = std::fs::File::open(log_file(ctx, f, s))?;
-        let size = file.metadata()?.len();
-        file.seek(SeekFrom::Start(size.saturating_sub(200_000)))?;
-        let mut raw = vec![];
-        file.read_to_end(&mut raw)?;
-        Ok(raw)
-    };
-    match read() {
-        Ok(raw) => last_lines(
-            &re!(r"\x1b\[[0-9;?]*[A-Za-z]").replace_all(&String::from_utf8_lossy(&raw), ""),
-            2_000,
-        )
-        .join("\n"),
-        Err(_) => "No log yet.".into(),
-    }
+    ctx.project
+        .service(id)
+        .and_then(|s| log_lines(&log_file(ctx, f, s), 2_000).ok())
+        .map_or_else(|| "No log yet.".into(), |lines| lines.join("\n"))
 }
