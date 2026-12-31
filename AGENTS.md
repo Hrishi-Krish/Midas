@@ -42,6 +42,10 @@ This project is indexed by GitNexus as **Midas** (1383 symbols, 3486 relationshi
 
 <!-- gitnexus:end -->
 
+## How work is done here
+
+Read the section with this name in `CLAUDE.md`. It names the skill for each step, in `.claude/skills/midas-*/SKILL.md`; they are plain Markdown that any agent can read. Before you say that something is finished, run `sh .claude/skills/midas-finish/scripts/check.sh`.
+
 ## Branches, and changes that apply on every branch
 
 Read the sections "Branches" and "Changes that apply on every branch" in `CLAUDE.md` before you start, and follow them. They are kept only there.

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::agents::Job;
 use super::{Go, Halt, NO_LANES, Runner, requirements, untested};
 use crate::config::TEST;
-use crate::envs::{Failures, new_failures};
+use crate::envs::{Failures, StartError, new_failures};
 use crate::os;
 use crate::panel;
 use crate::process::hold;
@@ -689,7 +689,14 @@ impl Runner {
             .find(|x| !x.is_empty())
             .or_else(|| project.repos.first().map(|r| &*r.key))
             .unwrap_or("");
-        let mut fixed = false;
+        // after a restart, fixes from before it still have to be checked
+        let mut fixed = self.read(fid, |f| {
+            f.steps.keys().chain(f.pending.keys()).any(|k| {
+                ["start", "test"]
+                    .iter()
+                    .any(|x| k.starts_with(&format!("fix-{r}-{x}-")))
+            })
+        });
         let mut n = 0;
         loop {
             self.stage(fid, "testing locally (Sonnet)");
@@ -697,7 +704,12 @@ impl Runner {
             self.ws.ready(&env)?;
             let stack = match self.ws.stack(&env, TEST) {
                 Ok(s) => s,
-                Err(e) => {
+                // Not the code's fault, so no agent is paid to look at it.
+                Err(StartError::Taken(held)) => {
+                    self.savable(fid)?; // stopped or skipped during the wait: then it does not end as built
+                    return Ok((fixed, json!({"incomplete": not_started(&held, fixed)})));
+                }
+                Err(StartError::Failed(e)) => {
                     if n == rounds {
                         return Ok((fixed, json!({"incomplete": crate::util::brief(&e.0, 500)})));
                     }
@@ -852,4 +864,74 @@ fn parallel(jobs: Vec<Work>) -> Go<()> {
         _ => 2,
     });
     errs.into_iter().next().map_or(Ok(()), Err)
+}
+
+/// Why the test build did not start when other programs use its ports. The page and the report add the capital and the full stop.
+fn not_started(held: &[(String, u16)], fixed: bool) -> String {
+    let mut all: Vec<String> = held
+        .iter()
+        .map(|(name, port)| format!("{port} ({name})"))
+        .collect();
+    let last = all.pop().unwrap_or_default();
+    let (ports, close) = if all.is_empty() {
+        (
+            format!("port {last} is in use by another program"),
+            "Close that program, or stop Try it if that uses the port",
+        )
+    } else {
+        (
+            format!(
+                "ports {} and {last} are in use by other programs",
+                all.join(", ")
+            ),
+            "Close those programs, or stop Try it if that uses one of the ports",
+        )
+    };
+    let untested = if fixed {
+        " and the latest fixes were not tested"
+    } else {
+        ""
+    };
+    format!(
+        "{ports}, so the test build could not start{untested}. {close}, then choose \"Do this step again\" under Test on the task's page"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(all: &[(&str, u16)]) -> Vec<(String, u16)> {
+        all.iter().map(|(n, p)| ((*n).to_string(), *p)).collect()
+    }
+
+    #[test]
+    fn one_taken_port_is_named_with_what_to_do() {
+        assert_eq!(
+            not_started(&held(&[("Web", 3100)]), false),
+            "port 3100 (Web) is in use by another program, so the test build could not start. Close that program, or stop Try it if that uses the port, then choose \"Do this step again\" under Test on the task's page"
+        );
+    }
+
+    #[test]
+    fn every_taken_port_is_named() {
+        assert_eq!(
+            not_started(&held(&[("Api", 8100), ("Web", 3100)]), false),
+            "ports 8100 (Api) and 3100 (Web) are in use by other programs, so the test build could not start. Close those programs, or stop Try it if that uses one of the ports, then choose \"Do this step again\" under Test on the task's page"
+        );
+        let three = not_started(&held(&[("A", 1), ("B", 2), ("C", 3)]), false);
+        assert!(
+            three.starts_with("ports 1 (A), 2 (B) and 3 (C) are"),
+            "{three}"
+        );
+    }
+
+    #[test]
+    fn after_a_fix_it_says_the_fixes_were_not_tested() {
+        let said = not_started(&held(&[("Web", 3100)]), true);
+        assert!(
+            said.contains("could not start and the latest fixes were not tested. Close"),
+            "{said}"
+        );
+    }
 }

@@ -1,6 +1,7 @@
 //! The user's own copy of the project's services. No AI and no network.
 //! They run either from the user's checkouts or from one task's workspace; `f` is that task, or None for the checkouts.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -9,10 +10,10 @@ use serde_json::{Value, json};
 use crate::config::{Ctx, DEV};
 use crate::envs::{self, answers};
 use crate::os;
-use crate::process::{EnvError, Proc, Res, capture};
+use crate::process::{EnvError, Proc, Res, capture, hold};
 use crate::project::{Action, Service};
 use crate::state::Feature;
-use crate::util::{log_lines, now, tail};
+use crate::util::{last_lines, log_lines, now, tail};
 
 fn command(ctx: &Ctx, f: Option<&Feature>, line: &str) -> std::process::Command {
     ctx.command(line, &ctx.place(f), f.map(|f| f.id.as_str()), DEV)
@@ -36,12 +37,84 @@ fn log_file(ctx: &Ctx, f: Option<&Feature>, s: &Service) -> PathBuf {
     }
 }
 
-/// The process of a service, if it still is the one that was started: numbers are given out again after a restart.
-fn pid(ctx: &Ctx, f: Option<&Feature>, s: &Service) -> Option<u32> {
-    let raw = std::fs::read_to_string(pid_file(ctx, f, s)).ok()?;
+/// What a process file says, and whether that process still runs.
+struct Noted {
+    raw: String,
+    pid: u32,
+    up: bool,
+}
+
+/// None if there is no file, or it holds no process number.
+fn noted(file: &Path) -> Option<Noted> {
+    let raw = std::fs::read_to_string(file).ok()?;
     let mut lines = raw.lines();
     let pid = lines.next()?.trim().parse().ok()?;
-    os::alive(pid, lines.next()).then_some(pid)
+    let up = os::alive(pid, lines.next());
+    Some(Noted { raw, pid, up })
+}
+
+/// The process of a service, if it still is the one that was started: numbers are given out again after a restart.
+fn pid(ctx: &Ctx, f: Option<&Feature>, s: &Service) -> Option<u32> {
+    noted(&pid_file(ctx, f, s)).filter(|n| n.up).map(|n| n.pid)
+}
+
+/// The process files of services that are being stopped. Their process is gone a moment before the file is.
+static STOPPING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Keeps one process file in `STOPPING` for as long as it lives.
+struct Stopping(PathBuf);
+
+impl Stopping {
+    fn mark(file: &Path) -> Self {
+        hold(&STOPPING).push(file.to_path_buf());
+        Self(file.to_path_buf())
+    }
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        let mut all = hold(&STOPPING);
+        if let Some(i) = all.iter().position(|x| *x == self.0) {
+            all.swap_remove(i);
+        }
+    }
+}
+
+/// Whether a service ended by itself: nobody stopped it, and the computer was not started again since.
+/// The order matters: first that it is gone, then that nobody is stopping it, then that the file is still the same.
+fn ended(file: &Path, was: &Noted) -> bool {
+    !was.up
+        && !hold(&STOPPING).iter().any(|x| x == file)
+        && os::booted().is_some_and(|boot| {
+            file.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at > boot)
+        })
+        && std::fs::read_to_string(file).is_ok_and(|raw| raw == was.raw)
+}
+
+/// Remove a process file whose process is gone. False if it still runs.
+fn forget(file: &Path) -> bool {
+    match noted(file) {
+        Some(n) if n.up => return false,
+        Some(_) => drop(std::fs::remove_file(file)),
+        None => {}
+    }
+    true
+}
+
+/// Wait up to 8 seconds for the end of the process, then remove its file.
+fn gone(file: &Path) -> bool {
+    let end = now() + 8.0;
+    loop {
+        if forget(file) {
+            return true;
+        }
+        if now() >= end {
+            return false;
+        }
+        sleep(Duration::from_millis(100));
+    }
 }
 
 pub fn alive(ctx: &Ctx, f: Option<&Feature>, s: &Service) -> bool {
@@ -50,7 +123,9 @@ pub fn alive(ctx: &Ctx, f: Option<&Feature>, s: &Service) -> bool {
 
 pub fn status(ctx: &Ctx, f: Option<&Feature>) -> Vec<Value> {
     let one = |s: &Service| {
-        let (up, port) = (alive(ctx, f, s), s.port_in(DEV));
+        let file = pid_file(ctx, f, s);
+        let was = noted(&file);
+        let (up, port) = (was.as_ref().is_some_and(|w| w.up), s.port_in(DEV));
         let heard = port.map_or(up, answers);
         let state = match (up, heard) {
             (true, true) => "running",
@@ -58,7 +133,8 @@ pub fn status(ctx: &Ctx, f: Option<&Feature>) -> Vec<Value> {
             (false, true) => "taken",
             _ => "stopped",
         };
-        json!({"id": s.id, "name": s.name, "port": port, "state": state})
+        let ended = state == "stopped" && was.is_some_and(|w| ended(&file, &w));
+        json!({"id": s.id, "name": s.name, "port": port, "state": state, "ended": ended})
     };
     ctx.project.services.iter().map(one).collect()
 }
@@ -94,6 +170,37 @@ pub fn runnable(ctx: &Ctx, f: &Feature) -> bool {
     !ctx.project.services.is_empty() && f.env.as_ref().is_some_and(|e| envs::whole(ctx, e))
 }
 
+/// How the start of one service began.
+enum Began {
+    /// Its port is taken, so nothing was started. The text says so.
+    Blocked(String),
+    /// It already ran.
+    Before,
+    /// It was started, and this is what the start printed.
+    Now(String),
+}
+
+/// Why a start was not good, with the last lines of the log.
+fn why(ctx: &Ctx, f: Option<&Feature>, s: &Service, before: bool) -> String {
+    let what = match s.port_in(DEV) {
+        Some(p) if alive(ctx, f, s) => {
+            format!("is running, but nothing answers on port {p} yet.")
+        }
+        _ if before => "ended by itself.".into(),
+        _ if noted(&pid_file(ctx, f, s)).is_some() => "ended right after it was started.".into(),
+        _ => "did not start.".into(),
+    };
+    let said = log(ctx, f, &s.id);
+    let said = if said == NO_LOG { "" } else { said.trim_end() };
+    let lines = last_lines(said, 20).join("\n");
+    match tail(&lines, 1500) {
+        // The log of a project's own start command may be elsewhere, so no log says nothing.
+        "" if !s.start.is_empty() => format!("{} {what}", s.name),
+        "" => format!("{} {what} It printed nothing.", s.name),
+        lines => format!("{} {what} The last lines of its log:\n{lines}", s.name),
+    }
+}
+
 /// start, stop or restart some services. Returns whether it worked and what was printed.
 pub fn control(
     ctx: &Ctx,
@@ -117,26 +224,63 @@ pub fn control(
     let good = if action == "stop" {
         !all.iter().any(|s| up(s))
     } else {
+        let mut began = vec![];
         for s in &all {
             let free = now() + 10.0; // a service that was just stopped can hold its port a moment longer
             while blocked(s) && now() < free {
                 sleep(Duration::from_millis(300));
             }
-            text.push(match port(s) {
-                Some(p) if blocked(s) => format!(
+            let how = match port(s) {
+                Some(p) if blocked(s) => Began::Blocked(format!(
                     "Port {p} is in use by another program, so {} was not started.",
                     s.name
-                ),
-                _ if up(s) => format!("{} was already running.", s.name),
-                _ => start(ctx, f, s)?,
-            });
+                )),
+                _ if up(s) => Began::Before,
+                _ => Began::Now(start(ctx, f, s)?),
+            };
+            began.push((*s, how));
         }
+        // Without a port there is nothing to ask, so a new one has to stay up for a moment.
+        let settled = now() + 2.0;
+        let ready = |s: &Service, how: &Began| match (port(s), how) {
+            (Some(p), _) => answers(p),
+            (None, Began::Now(_)) => now() >= settled,
+            (None, _) => true,
+        };
+        let waits = |(s, how): &(&Service, Began)| {
+            !matches!(how, Began::Blocked(_)) && up(s) && !ready(s, how)
+        };
         let end = now() + 45.0; // wait until they answer, so that "started" means usable
-        let waits = |s: &&Service| up(s) && port(s).is_some_and(|p| !answers(p));
-        while now() < end && all.iter().any(waits) {
+        while now() < end && began.iter().any(waits) {
             sleep(Duration::from_millis(500));
         }
-        all.iter().all(|s| up(s) && port(s).is_none_or(answers))
+        let mut good = true;
+        for (s, how) in began {
+            // One look for both the text and the result, so that they never disagree.
+            let well = up(s) && port(s).is_none_or(answers);
+            match how {
+                Began::Blocked(said) => {
+                    good = false;
+                    text.push(said);
+                }
+                Began::Before if well => text.push(format!("{} was already running.", s.name)),
+                Began::Now(out) if well => text.push(if out.trim().is_empty() {
+                    format!("{} started.", s.name)
+                } else {
+                    out
+                }),
+                Began::Before => {
+                    good = false;
+                    text.push(why(ctx, f, s, true));
+                }
+                Began::Now(out) => {
+                    good = false;
+                    text.push(out);
+                    text.push(why(ctx, f, s, false));
+                }
+            }
+        }
+        good
     };
     Ok((
         good,
@@ -148,7 +292,11 @@ pub fn control(
     ))
 }
 
+/// Start one service. Returns what the project's own start command printed.
 fn start(ctx: &Ctx, f: Option<&Feature>, s: &Service) -> Res<String> {
+    // What is left of an earlier run would make a start that fails look like a service that ended.
+    let file = pid_file(ctx, f, s);
+    forget(&file);
     if !s.start.is_empty() {
         return Ok(capture(
             command(ctx, f, &s.start),
@@ -158,7 +306,7 @@ fn start(ctx: &Ctx, f: Option<&Feature>, s: &Service) -> Res<String> {
         )?
         .out);
     }
-    let (file, log) = (pid_file(ctx, f, s), log_file(ctx, f, s));
+    let log = log_file(ctx, f, s);
     for x in [&file, &log] {
         if let Some(dir) = x.parent() {
             std::fs::create_dir_all(dir)?;
@@ -175,31 +323,31 @@ fn start(ctx: &Ctx, f: Option<&Feature>, s: &Service) -> Res<String> {
     std::fs::write(&file, format!("{}\n{since}\n", p.pid()))?;
     // Someone has to take note of its end, or it would still look alive. It goes on when Midas closes.
     std::thread::spawn(move || p.wait());
-    Ok(format!("{} started.", s.name))
+    Ok(String::new())
 }
 
 fn stop(ctx: &Ctx, f: Option<&Feature>, s: &Service) -> Res<String> {
+    let file = pid_file(ctx, f, s);
+    let _mark = Stopping::mark(&file);
     if !s.stop.is_empty() {
-        return Ok(capture(
+        let said = capture(
             command(ctx, f, &s.stop),
             None,
             true,
             Duration::from_secs(60),
         )?
-        .out);
+        .out;
+        gone(&file); // the command may return before the process has ended
+        return Ok(said);
     }
     let Some(number) = pid(ctx, f, s) else {
+        forget(&file);
         return Ok(format!("{} was not running.", s.name));
     };
     for at_once in [false, true] {
         os::end_group(number, at_once);
-        let end = now() + 8.0;
-        while now() < end {
-            if !alive(ctx, f, s) {
-                let _ = std::fs::remove_file(pid_file(ctx, f, s));
-                return Ok(format!("{} stopped.", s.name));
-            }
-            sleep(Duration::from_millis(100));
+        if gone(&file) {
+            return Ok(format!("{} stopped.", s.name));
         }
     }
     Ok(format!("{} did not stop.", s.name))
@@ -224,9 +372,11 @@ pub fn act(ctx: &Ctx, f: Option<&Feature>, a: &Action) -> Res<(bool, String)> {
     ))
 }
 
+const NO_LOG: &str = "No log yet."; // the page knows this text
+
 pub fn log(ctx: &Ctx, f: Option<&Feature>, id: &str) -> String {
     ctx.project
         .service(id)
         .and_then(|s| log_lines(&log_file(ctx, f, s), 2_000).ok())
-        .map_or_else(|| "No log yet.".into(), |lines| lines.join("\n"))
+        .map_or_else(|| NO_LOG.into(), |lines| lines.join("\n"))
 }

@@ -366,6 +366,7 @@ impl Runner {
             } else {
                 "waiting: nothing can be built until you review, merge or answer something".into()
             };
+            c.stand_still(auto && !full);
             c.report();
             drop(self.nap(c, Duration::from_secs(10)));
         }
@@ -939,9 +940,6 @@ impl Core {
 
     /// A desktop notification, only for what cannot go on without the user.
     fn alert(&self, text: &str) {
-        if !self.s.alerts {
-            return;
-        }
         let n = panel::needs(&self.s)
             .iter()
             .filter(|x| x["now"] == true)
@@ -951,8 +949,15 @@ impl Core {
         } else {
             text.into()
         };
-        let ws = self.ws.clone();
-        std::thread::spawn(move || ws.notify(&text));
+        self.notify(text);
+    }
+
+    /// Put it on the desktop, if the user wants alerts.
+    fn notify(&self, text: String) {
+        if self.s.alerts {
+            let ws = self.ws.clone();
+            std::thread::spawn(move || ws.notify(&text));
+        }
     }
 
     /// `mine`: the user pressed Pause, so there is nothing to tell them.
@@ -1078,6 +1083,7 @@ impl Core {
         ));
         (f.status, f.stage, f.note) = ("built".into(), String::new(), String::new());
         let merge = f.land.as_ref().is_some_and(|x| x.on) && !f.next_round;
+        self.s.stood_still = false;
         self.event(&format!(
             "{fid}: your change needed no code. Read the planner's answer, then review the task"
         ));
@@ -1121,6 +1127,7 @@ impl Core {
         }
         (f.status, f.stage) = ("built".into(), String::new());
         let merge = f.land.as_ref().is_some_and(|x| x.on) && !f.next_round;
+        self.s.stood_still = false;
         self.event(&format!(
             "{fid} {title}: built{}. {}",
             if ok { "" } else { ", with open problems" },

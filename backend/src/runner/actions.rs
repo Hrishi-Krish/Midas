@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::choose::Refused;
 use super::{Dev, Held, IDLE, Runner};
 use crate::config::{DEV, TRY};
-use crate::envs::Services;
+use crate::envs::{Services, StartError};
 use crate::os;
 use crate::process::{EnvError, Proc, Res, detach};
 use crate::services;
@@ -413,7 +413,7 @@ impl Runner {
     }
 
     /// Ends the try-out that runs and starts this task's.
-    fn start_try(&self, fid: &str) -> Res<Arc<dyn Services>> {
+    fn start_try(&self, fid: &str) -> Result<Arc<dyn Services>, StartError> {
         let old = {
             let mut c = self.lock();
             let old = c.trying.take();
@@ -432,9 +432,7 @@ impl Runner {
     fn try_build(&self, fid: &str) {
         // whatever happens, "starting" has to end
         let started = catch_unwind(AssertUnwindSafe(|| self.start_try(fid))).unwrap_or_else(|_| {
-            Err(EnvError(
-                "Midas stopped in the middle of starting it.".into(),
-            ))
+            Err(EnvError("Midas stopped in the middle of starting it.".into()).into())
         });
         let mut c = self.lock();
         let begun = c.starting.take();
@@ -452,14 +450,15 @@ impl Runner {
                 });
             }
             Err(e) => {
+                let why = e.to_string();
                 let f = c.f(fid);
                 // not kept when the task has moved on meanwhile
                 if f.is(&["built", "approved"]) && begun.is_some_and(|(_, round)| round == f.round)
                 {
                     c.try_failed
-                        .insert(fid.into(), json!({"text": e.0, "at": now()}));
+                        .insert(fid.into(), json!({"text": why, "at": now()}));
                 }
-                let first = head(e.0.lines().next().unwrap_or_default(), 200);
+                let first = head(why.lines().next().unwrap_or_default(), 200);
                 c.event(&format!(
                     "{fid}: could not start ({})",
                     first.trim_end_matches([':', '.'])

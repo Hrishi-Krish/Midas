@@ -263,13 +263,101 @@ pub fn discard(ctx: &Ctx, env: &Env) -> Res<bool> {
     Ok(true)
 }
 
-/// After a merge, drop the copied dependencies to save space. The code stays.
+/// After a merge, drop the copied dependencies and the build caches to save space. The code stays.
 pub fn slim(ctx: &Ctx, env: &Env) {
     for (at, _) in copies(ctx, env) {
         if at.is_dir() {
             let _ = fs::remove_dir_all(at);
         }
     }
+    free_caches(ctx, env);
+}
+
+/// Drop what the checks built: folders that git ignores and that a tool marked as a cache. Saving space must
+/// never hold up a merge, so what cannot be removed stays, with a warning.
+fn free_caches(ctx: &Ctx, env: &Env) {
+    for repo in &ctx.project.repos {
+        let copy = env.repo(&repo.key);
+        // A link may lead out of the task's folder. Without `.git`, git would answer for a repo further up.
+        if !fs::symlink_metadata(&copy).is_ok_and(|m| m.is_dir()) || !copy.join(".git").exists() {
+            continue;
+        }
+        for dir in caches(&copy) {
+            let done = all_ignored(&copy, &dir).and_then(|yes| {
+                if yes {
+                    fs::remove_dir_all(&dir)?;
+                }
+                Ok(())
+            });
+            if let Err(e) = done {
+                tracing::warn!(folder = %dir.display(), error = %e, "a build cache was not removed");
+            }
+        }
+    }
+}
+
+/// The topmost folders in a repo that are marked as a cache. Follows no links, and leaves out `.git`, other repos
+/// and Python environments: uv marks those too, but they do not build themselves again.
+fn caches(repo: &Path) -> Vec<PathBuf> {
+    let (mut found, mut todo) = (vec![], vec![repo.to_path_buf()]);
+    while let Some(dir) = todo.pop() {
+        let all = match fs::read_dir(&dir) {
+            Ok(all) => all,
+            Err(e) => {
+                tracing::warn!(folder = %dir.display(), error = %e, "a folder was not searched for build caches");
+                continue;
+            }
+        };
+        for x in all.flatten() {
+            let at = x.path();
+            // The type is the entry's own, so a link to a folder is not one.
+            if !x.file_type().is_ok_and(|t| t.is_dir())
+                || x.file_name() == ".git"
+                || at.join(".git").exists()
+                || at.join("pyvenv.cfg").exists()
+            {
+                continue;
+            }
+            if tagged(&at) {
+                found.push(at);
+            } else {
+                todo.push(at);
+            }
+        }
+    }
+    found
+}
+
+/// Whether a folder holds a valid `CACHEDIR.TAG` (bford.info/cachedir). A link does not count.
+fn tagged(dir: &Path) -> bool {
+    const SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let (tag, mut start) = (dir.join("CACHEDIR.TAG"), [0; SIGNATURE.len()]);
+    fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file())
+        && fs::File::open(&tag)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start))
+            .is_ok()
+        && start == *SIGNATURE
+}
+
+/// Whether git ignores everything in a folder: nothing there is tracked, new or excepted.
+fn all_ignored(repo: &Path, dir: &Path) -> Res<bool> {
+    let at = dir.strip_prefix(repo).ok().and_then(Path::to_str);
+    let at = at.ok_or_else(|| EnvError("Git cannot be asked about this name.".into()))?;
+    // Upper and lower case count as the same: on a Mac, git may know the folder under the other spelling.
+    let known = git(
+        repo,
+        &[
+            "--noglob-pathspecs",
+            "--icase-pathspecs",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            at,
+        ],
+    )?;
+    Ok(known.is_empty())
 }
 
 /// What a copy was given besides the code: where it is there, and in the user's checkout.
@@ -533,6 +621,16 @@ pub fn new_failures(now: Failures, before: &Failures) -> Failures {
 }
 
 // ---- a running copy ----
+/// Why a copy's services did not start.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum StartError {
+    /// Other programs use these ports: each service's name and port, in the project's order. Never empty.
+    #[error("Port {} is already in use.", .0.first().map_or(0, |x| x.1))]
+    Taken(Vec<(String, u16)>),
+    #[error(transparent)]
+    Failed(#[from] EnvError),
+}
+
 /// A task's services. Stops only the processes it started.
 pub struct Stack {
     slot: Slot,
@@ -571,16 +669,45 @@ pub fn answers(port: u16) -> bool {
     })
 }
 
-impl Stack {
-    pub fn start(ctx: &Ctx, env: &Env, slot: Slot) -> Res<Stack> {
-        let all = &ctx.project.services;
-        let port = |s: &Service| s.port_in(slot);
-        if let Some(p) = all.iter().filter_map(port).find(|p| answers(*p)) {
-            return Err(EnvError(format!("Port {p} is already in use.")));
+/// The services whose port another program uses. A program that just ended can hold its port a moment longer, so this waits up to 10 seconds.
+fn taken(ctx: &Ctx, slot: Slot) -> Vec<(String, u16)> {
+    let end = now() + 10.0;
+    loop {
+        let held: Vec<(String, u16)> = ctx
+            .project
+            .services
+            .iter()
+            .filter_map(|s| Some((s.name.clone(), s.port_in(slot)?)))
+            .filter(|(_, p)| answers(*p))
+            .collect();
+        if held.is_empty() || now() >= end {
+            return held;
         }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+impl Stack {
+    pub fn start(ctx: &Ctx, env: &Env, slot: Slot) -> Result<Stack, StartError> {
+        let free = || match taken(ctx, slot) {
+            held if held.is_empty() => Ok(()),
+            held => Err(StartError::Taken(held)),
+        };
+        free()?;
         for line in &ctx.project.before_services {
             run(ctx, line, env, slot)?;
         }
+        free()?; // the commands can take a while
+        Stack::launch(ctx, env, slot).or_else(|e| {
+            free()?; // taken in the meantime: then the code is not the reason
+            Err(e.into())
+        })
+    }
+
+    /// Starts the services and waits until they answer. On an error, what it started is stopped again.
+    fn launch(ctx: &Ctx, env: &Env, slot: Slot) -> Res<Stack> {
+        let all = &ctx.project.services;
+        let port = |s: &Service| s.port_in(slot);
         let logs = Path::new(&env.ws).join("logs");
         fs::create_dir_all(&logs)?;
         let log = |s: &Service| logs.join(format!("{}-{}.log", slot.name, s.id));
