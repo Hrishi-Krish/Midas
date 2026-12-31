@@ -2,7 +2,7 @@
 //! from that branch is started again. Every step looks at git first and does only what is missing, so this can start over
 //! at any time.
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,16 +14,26 @@ use super::saving::plain;
 use super::settle::{For, few};
 use super::{Core, Dev, Go, Halt, Runner};
 use crate::envs;
+use crate::os::slashes;
 use crate::process::capture;
 use crate::saving::{self, Landed, Pulled};
 use crate::services;
 use crate::state::{Env, Feature, Land, Point, Review, Stop, Texts};
-use crate::util::{field, head, now, number, tail, truthy};
+use crate::util::{field, head, now, number, quoted, tail, truthy};
 
 /// The reviewer's own fields.
 const REVIEWED: &str = r#""must": [{"at": "repo/file:line", "text": "..."}], "remarks": [{"at": "repo/file:line", "text": "..."}]"#;
 const CHANGED: &str = "Try again to have them reviewed as they are now.";
 const BEGUN: &str = "The merge has begun, so this can no longer be turned off.";
+
+/// The commands that show a repo's changed and its new files, from whatever folder they are run in.
+fn to_see(repo: &Path, start: &str) -> [String; 2] {
+    let at = quoted(&slashes(&repo.to_string_lossy()));
+    [
+        format!("git -C {at} diff {start}"),
+        format!("git -C {at} status --short"),
+    ]
+}
 
 /// Why a built task cannot be merged without the user looking at it, if it cannot.
 fn blocked(f: &Feature) -> Option<String> {
@@ -538,9 +548,9 @@ impl Runner {
                 .get(repo)
                 .filter(|x| !x.is_empty())
                 .map_or_else(|| "none".into(), |x| x.join(", "));
+            let [diff, status] = to_see(&env.repo(repo), &env.start(repo));
             let mut text = format!(
-                "- In `{repo}`: `git -C {repo} diff {}` shows the changed files and `git -C {repo} status --short` the new ones. Files: {names}.",
-                env.start(repo)
+                "- In `{repo}`: `{diff}` shows the changed files and `{status}` the new ones. Files: {names}."
             );
             if !never.is_empty() {
                 let _ = write!(
@@ -935,5 +945,53 @@ impl Runner {
         }
         self.shutdown();
         Err(Halt::Stopped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::fs;
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_reviewers_commands_work_from_any_folder_and_the_guard_lets_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("a b/repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.join("changed.txt"), "1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        fs::write(repo.join("changed.txt"), "2\n").unwrap();
+        fs::write(repo.join("new.txt"), "n\n").unwrap();
+
+        for (command, file) in to_see(&repo, "HEAD").iter().zip(["changed.txt", "new.txt"]) {
+            let out = crate::os::shell(command).current_dir("/").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains(file),
+                "{command}: {out:?}"
+            );
+            let call = json!({"tool_name": "Bash", "tool_input": {"command": command}});
+            assert_eq!(
+                crate::guard::check(&call, OsStr::new("/w"), ""),
+                None,
+                "{command}"
+            );
+        }
     }
 }

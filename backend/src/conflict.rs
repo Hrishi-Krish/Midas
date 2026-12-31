@@ -1,6 +1,7 @@
 //! Merging two sides that changed the same places. The merge is done in a folder of its own, so that the task's files
 //! stay as they are until everything is settled. An agent edits the files there; every git step is done here.
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,66 @@ impl Conflict {
     pub fn off_limits(&self) -> bool {
         self.files.iter().any(|x| keep_out(x))
     }
+}
+
+/// A file of the conflict, and where its marks are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marked {
+    pub file: String,
+    /// The first and the last line of each conflict, counted from 1. Empty if the file holds no marks.
+    pub places: Vec<(usize, usize)>,
+}
+
+/// The first and the last line of each conflict in the text. A mark without its partners is a place of its own.
+fn places(text: &str) -> Vec<(usize, usize)> {
+    let mark = re!(r"^(<{7}|\|{7}|>{7})( |\r?$)");
+    let (mut found, mut open) = (Vec::new(), None::<(usize, usize)>);
+    for (at, line) in (1..).zip(text.split('\n')) {
+        if !mark.is_match(line) {
+            continue;
+        }
+        if line.starts_with('<') {
+            found.extend(open.replace((at, at)));
+            continue;
+        }
+        let from = open.map_or(at, |x| x.0);
+        open = Some((from, at));
+        if line.starts_with('>') {
+            found.extend(open.take());
+        }
+    }
+    found.extend(open);
+    found
+}
+
+/// The list of files for the agent, each with the lines of its conflicts under it.
+pub fn listed(files: &[Marked]) -> String {
+    /// More places than this are only counted, to keep the message short.
+    const MOST: usize = 20;
+    let one = |x: &Marked| {
+        let mut out = format!("- `{}`", x.file);
+        let lines: Vec<String> = x
+            .places
+            .iter()
+            .take(MOST)
+            .map(|&(from, to)| {
+                if from == to {
+                    from.to_string()
+                } else {
+                    format!("{from}-{to}")
+                }
+            })
+            .collect();
+        if !lines.is_empty() {
+            out.push_str("\n  Conflicts at lines ");
+            out.push_str(&lines.join(", "));
+            if x.places.len() > MOST {
+                let _ = write!(out, " and {} more", x.places.len() - MOST);
+            }
+        }
+        out
+    };
+    files.iter().map(one).collect::<Vec<_>>().join("\n")
 }
 
 /// The folder in which a conflict is settled.
@@ -106,14 +167,16 @@ impl<'a> Desk<'a> {
         Ok(desk)
     }
 
-    /// The files that still hold the marks of a conflict.
-    pub fn unsettled(&self) -> Vec<String> {
-        let marks = re!(r"(?m)^(<{7}|\|{7}|>{7})( |\r?$)");
-        let open = |x: &&String| {
-            fs::read(self.dir.join(x))
-                .is_ok_and(|raw| marks.is_match(&String::from_utf8_lossy(&raw)))
-        };
-        self.files.iter().filter(open).cloned().collect()
+    /// Every file of the conflict, in order, with the places where it holds the marks now.
+    pub fn marked(&self) -> Vec<Marked> {
+        self.files
+            .iter()
+            .map(|file| Marked {
+                file: file.clone(),
+                places: fs::read(self.dir.join(file))
+                    .map_or_else(|_| vec![], |raw| places(&String::from_utf8_lossy(&raw))),
+            })
+            .collect()
     }
 
     /// Make the merge commit out of the files as they are now. The task's branch does not move.
@@ -168,4 +231,56 @@ pub fn jump(env: &Env, repo: &str, from: &str, to: &str) -> Res<()> {
     }
     git(env, repo, &["reset", "-q", "--keep", to])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_conflict_is_one_place_from_its_first_to_its_last_mark() {
+        let one = "<<<<<<< a\nx\n||||||| b\ny\n=======\nz\n>>>>>>> c\n";
+        assert_eq!(places(&format!("{one}between\n{one}")), [(1, 7), (9, 15)]);
+        assert_eq!(places("a\n=======\nb\n"), []);
+    }
+
+    #[test]
+    fn a_mark_left_alone_is_a_place_of_its_own() {
+        assert_eq!(places("a\n>>>>>>> c\n"), [(2, 2)]);
+        assert_eq!(places("a\n||||||| b\n"), [(2, 2)]);
+        assert_eq!(places("<<<<<<< a\nx\n"), [(1, 1)]);
+        assert_eq!(places("<<<<<<< a\n<<<<<<< a\n>>>>>>> c"), [(1, 1), (2, 3)]);
+    }
+
+    #[test]
+    fn lines_may_end_in_a_return_and_longer_marks_are_not_marks() {
+        assert_eq!(places("<<<<<<<\r\nx\r\n>>>>>>>\r\n"), [(1, 3)]);
+        assert_eq!(places("<<<<<<<<< a\n||||||||| b\n>>>>>>>>> c\n"), []);
+    }
+
+    #[test]
+    fn the_list_names_twenty_places_and_counts_the_rest() {
+        let files = [
+            Marked {
+                file: "a.txt".into(),
+                places: (1..=23).map(|x| (x, x)).collect(),
+            },
+            Marked {
+                file: "gone.txt".into(),
+                places: vec![],
+            },
+            Marked {
+                file: "b.txt".into(),
+                places: vec![(120, 134), (410, 420)],
+            },
+        ];
+        let first = (1..=20).map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            listed(&files),
+            format!(
+                "- `a.txt`\n  Conflicts at lines {} and 3 more\n- `gone.txt`\n- `b.txt`\n  Conflicts at lines 120-134, 410-420",
+                first.join(", ")
+            )
+        );
+    }
 }

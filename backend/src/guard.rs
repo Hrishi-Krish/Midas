@@ -182,6 +182,14 @@ mod tests {
     }
 
     #[test]
+    fn the_rules_warn_of_what_makes_commands_fail() {
+        let rules = include_str!("../prompts/rules.md");
+        for part in ["last `cd`", "cannot be read whole", "quote file patterns"] {
+            assert!(rules.contains(part), "{part} is not in prompts/rules.md");
+        }
+    }
+
+    #[test]
     fn commands() {
         for c in [
             "git commit -m x",

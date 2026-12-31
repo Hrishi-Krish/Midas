@@ -1215,7 +1215,7 @@ mod tests {
             demo: &set.demo,
             ws: &ws,
         };
-        let msg = "Git could not merge these files by itself:\n- `src/Home.tsx`\n- `gone.txt`\n";
+        let msg = "Git could not merge these files by itself:\n- `src/Home.tsx`\n  Conflicts at lines 2-14\n- `gone.txt`\n";
         let mut mem = Memory::default();
         let turn = answer(msg, None, &mut mem, &Now::default(), &at).unwrap();
         assert!(turn.text.contains("Both additions"), "{}", turn.text);
