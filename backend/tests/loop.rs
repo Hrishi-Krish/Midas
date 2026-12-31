@@ -1357,7 +1357,7 @@ fn edited_words_priority_and_waits_are_used() {
     let edit = json!({"title": "New *name*", "text": "First\nsecond", "tier": "Should have",
         "depends_on": ["MV2-010", "nope", "MV2-010"]});
     assert_eq!(w.on("edit", "MV2-003", edit), None);
-    let line = "**MV2-003 New name** First second";
+    let line = "**MV2-003 New name**\nFirst\nsecond";
     let want = (
         "New name".to_string(),
         line.to_string(),
@@ -1390,6 +1390,39 @@ fn edited_words_priority_and_waits_are_used() {
         w.calls()
             .iter()
             .any(|x| x["name"] == "brainstorm" && x["line"] == line)
+    );
+}
+
+#[test]
+fn lines_of_a_description_are_kept() {
+    let mut w = World::new();
+    w.quiet();
+    let text = "- one\n  - sub\n\n- two";
+    let add = json!({"action": "add", "title": "My\ntask", "text": text, "to": "backlog"});
+    assert_eq!(act(&w.r, add), None);
+    let line = format!("**ADD-001 My task**\n{text}");
+    assert_eq!(w.r.lock().f("ADD-001").title, "My task");
+    assert_eq!(w.r.lock().f("ADD-001").line, line);
+    let view = w.r.view();
+    let shown = view["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "ADD-001")
+        .unwrap();
+    assert_eq!(shown["text"], text);
+
+    let events = w.r.lock().s.events.len();
+    let same = json!({"title": "My task", "text": text});
+    assert_eq!(w.on("edit", "ADD-001", same), None);
+    assert_eq!(w.r.lock().f("ADD-001").line, line);
+    assert_eq!(w.r.lock().s.events.len(), events);
+
+    let joined = json!({"text": "- one - sub - two"});
+    assert_eq!(w.on("edit", "ADD-001", joined), None);
+    assert_eq!(
+        w.r.lock().f("ADD-001").line,
+        "**ADD-001 My task** - one - sub - two"
     );
 }
 
@@ -1450,6 +1483,9 @@ fn words_are_fixed_once_agents_have_read_them() {
     );
     assert_eq!(editable(&w, F), before);
     let f = w.f();
+    let broken = midas::panel::words(&f).replacen(' ', "\n", 1);
+    says(w.act("edit", json!({"text": broken})), "Agents have read");
+    assert_eq!(editable(&w, F), before);
     w.ok(
         "edit",
         json!({"title": format!("  {} ", f.title), "text": midas::panel::words(&f).replace(' ', "  "),
@@ -2941,7 +2977,7 @@ fn auto_mode_adds_ideas_only_when_nothing_is_left_and_stops_at_its_limit() {
     let mine = own(&w);
     assert_eq!(mine.len(), 2, "{mine:?}");
     assert!(mine.iter().all(|f| f.status == "built"));
-    assert!(mine[0].line.ends_with("Do *it* well") && mine[0].tier == "Should have");
+    assert!(mine[0].line.ends_with("\nDo *it*\nwell") && mine[0].tier == "Should have");
     assert!(mine[1].title.ends_with(" b") && mine[1].tier == "Must have");
     let asked = w.told("ideas-r0").len() + w.told("ideas").len();
     let calls = w
@@ -3230,4 +3266,281 @@ fn no_daily_limit_pause_without_one_or_while_shutting_down() {
     w.end();
     w.r.watch_day();
     assert_eq!((paused(&w), hit(&w)), (None, None));
+}
+
+// ---- all remaining tasks wait for the user ----
+const A: &str = "MV2-002";
+const B: &str = "MV2-003";
+const C: &str = "MV2-010";
+const D: &str = "MV2-011";
+const E: &str = "MV2-001";
+
+/// A task that is left: id, status and what it waits for.
+type Left<'a> = (&'a str, &'a str, &'a [&'a str]);
+
+/// Exactly these tasks are left. All others are merged.
+/// `backlog`: it runs by itself.
+fn leave(w: &World, backlog: bool, tasks: &[Left]) {
+    let mut c = w.r.lock();
+    for f in c.s.features.values_mut() {
+        f.status = "merged".into();
+        f.depends_on.clear();
+    }
+    for (id, status, waits) in tasks {
+        let f = c.fm(id);
+        f.status = (*status).into();
+        f.depends_on = waits.iter().map(ToString::to_string).collect();
+    }
+    c.s.auto = backlog;
+    c.save(); // wakes the loop
+}
+/// The loop runs and finds only these tasks.
+fn left(tasks: &[Left]) -> World {
+    let mut w = World::new();
+    w.quiet();
+    leave(&w, true, tasks);
+    looks(&mut w);
+    w
+}
+/// The loop has looked for work once more and found none.
+fn looks(w: &mut World) {
+    {
+        let mut c = w.r.lock();
+        c.phase.clear();
+        c.save();
+    }
+    w.go("another look for work", |w| {
+        w.phase("waiting: ") || w.phase("done: ")
+    });
+    ms(100); // alerts come from a thread of their own
+}
+fn still(verb: &str, id: &str, title: &str, waits: &str) -> String {
+    format!(
+        "Building stands still: all remaining tasks wait for others. {verb} {id} {title} first, {waits} for it."
+    )
+}
+
+#[test]
+fn one_alert_when_all_remaining_tasks_wait() {
+    let mut w = left(&[(A, "built", &[]), (B, "ready", &[A]), (C, "ready", &[A])]);
+    let text = still("Review or merge", A, "Two thing", "2 tasks wait");
+    assert_eq!(w.ws.alerts(), [text.as_str()]);
+    for _ in 0..3 {
+        looks(&mut w);
+    }
+    w.again(false);
+    looks(&mut w);
+    assert_eq!(w.ws.alerts(), [text], "also not after a restart");
+}
+
+#[test]
+fn the_stand_still_alert_names_what_holds_up_the_most() {
+    let cases: [(&[Left], String); 5] = [
+        (
+            &[
+                (A, "built", &[]),
+                (D, "approved", &[]),
+                (B, "ready", &[A]),
+                (C, "ready", &[D]),
+                (E, "ready", &[D]),
+            ],
+            still("Merge", D, "Eleven", "2 tasks wait"),
+        ),
+        (
+            &[
+                (D, "built", &[]),
+                (A, "built", &[]),
+                (B, "ready", &[A]),
+                (C, "ready", &[B]),
+                (E, "ready", &[D]),
+            ],
+            still("Review or merge", A, "Two thing", "2 tasks wait"),
+        ),
+        // a tie: the first in the order of the board
+        (
+            &[
+                (D, "built", &[]),
+                (A, "built", &[]),
+                (B, "ready", &[D]),
+                (C, "ready", &[A]),
+            ],
+            still("Review or merge", A, "Two thing", "1 task waits"),
+        ),
+        // under way outside Midas
+        (
+            &[(A, "in_progress", &[]), (B, "ready", &[A])],
+            still("Review or merge", A, "Two thing", "1 task waits"),
+        ),
+        // an unrelated failure does not silence it, and is not forgotten
+        (
+            &[(A, "built", &[]), (B, "ready", &[A]), (D, "failed", &[])],
+            still("Review or merge", A, "Two thing", "1 task waits") + "\n1 other thing needs you.",
+        ),
+    ];
+    for (tasks, text) in cases {
+        assert_eq!(left(tasks).ws.alerts(), [text], "{tasks:?}");
+    }
+}
+
+#[test]
+fn no_stand_still_alert_when_no_merge_would_help() {
+    let cases: [&[Left]; 5] = [
+        &[],
+        &[(A, "built", &[]), (B, "approved", &[A])],
+        &[(A, "failed", &[]), (B, "ready", &[A])],
+        &[
+            (A, "built", &[]),
+            (B, "paused", &[A]),
+            (D, "skipped", &[]),
+            (C, "ready", &[B, D]),
+        ],
+        &[(A, "ready", &[B]), (B, "ready", &[A])],
+    ];
+    for tasks in cases {
+        let w = left(tasks);
+        assert!(w.ws.alerts().is_empty(), "{tasks:?} {:?}", w.ws.alerts());
+        assert!(!w.r.lock().s.stood_still, "{tasks:?}");
+    }
+}
+
+#[test]
+fn a_new_stand_still_alert_only_after_something_was_built() {
+    let mut w = left(&[(A, "built", &[]), (B, "ready", &[A]), (C, "ready", &[B])]);
+    assert_eq!(w.ws.alerts().len(), 1);
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    w.to(B, "built");
+    looks(&mut w);
+    let text = still("Review or merge", B, "Three thing", "1 task waits");
+    assert_eq!(w.ws.alerts()[1..], [text]);
+}
+
+#[test]
+fn no_new_stand_still_alert_after_a_failure() {
+    let mut w = left(&[
+        (A, "built", &[]),
+        (D, "built", &[]),
+        (B, "ready", &[A]),
+        (C, "ready", &[D]),
+    ]);
+    assert_eq!(w.ws.alerts().len(), 1);
+    w.flag("not-installed");
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    w.to(B, "failed");
+    looks(&mut w);
+    let a = w.ws.alerts();
+    assert!(a.len() == 2 && a[1].contains("failed"), "{a:?}");
+}
+
+#[test]
+fn a_change_round_counts_as_built() {
+    let mut w = World::planned();
+    w.r.lock().s.stood_still = true;
+    w.r.lock().s.paused = None;
+    w.ok("start", json!({}));
+    w.done("built");
+    assert!(!w.r.lock().s.stood_still);
+    w.r.lock().s.stood_still = true;
+    w.flag("nothing-planner");
+    w.ok("revise", json!({"text": "Fix this"}));
+    w.go("round 1", |w| w.f().round == 1);
+    w.done("built");
+    assert!(!w.r.lock().s.stood_still);
+}
+
+#[test]
+fn an_open_question_or_summary_comes_before_the_stand_still() {
+    let tasks: &[Left] = &[(A, "built", &[]), (B, "ready", &[A]), (D, "waiting", &[])];
+    let mut w = World::new();
+    w.quiet();
+    w.r.lock().s.questions.push(Question {
+        feature: D.into(),
+        ..waiting_question("q1", "open", now() + 900.0)
+    });
+    leave(&w, true, tasks);
+    looks(&mut w);
+    assert!(w.ws.alerts().is_empty());
+    // the question goes with its task
+    assert_eq!(w.on("delete", D, json!({})), None);
+    looks(&mut w);
+    assert_eq!(w.ws.alerts().len(), 1);
+
+    let mut w = World::new();
+    w.quiet();
+    w.r.lock().fm(D).gate = Some(Gate {
+        key: "0-brainstorm".into(),
+        step: "brainstorm".into(),
+        since: now(),
+        answer: None,
+        text: String::new(),
+        n: 0,
+    });
+    leave(&w, true, tasks);
+    looks(&mut w);
+    assert!(w.ws.alerts().is_empty());
+}
+
+#[test]
+fn alerts_switched_on_later_do_not_tell_of_an_old_stand_still() {
+    let mut w = World::new();
+    w.quiet();
+    assert_eq!(act(&w.r, json!({"action": "alerts", "on": false})), None);
+    leave(&w, true, &[(A, "built", &[]), (B, "ready", &[A])]);
+    looks(&mut w);
+    assert_eq!(act(&w.r, json!({"action": "alerts", "on": true})), None);
+    looks(&mut w);
+    assert!(w.ws.alerts().is_empty());
+}
+
+#[test]
+fn a_backlog_that_may_not_run_does_not_stand_still() {
+    let tasks: &[Left] = &[(A, "built", &[]), (B, "ready", &[A])];
+    let mut w = World::new();
+    w.quiet();
+    leave(&w, false, tasks);
+    looks(&mut w);
+    assert!(w.ws.alerts().is_empty());
+    // what the user queued counts all the same
+    w.r.lock().fm(B).queued = true;
+    looks(&mut w);
+    assert_eq!(w.ws.alerts().len(), 1);
+}
+
+#[test]
+fn the_run_limit_is_not_a_stand_still() {
+    let mut w = World::new();
+    w.only(1);
+    w.go("the limit", |w| w.phase("limit of 1"));
+    leave(&w, true, &[(A, "built", &[]), (B, "ready", &[A])]);
+    looks(&mut w);
+    assert!(w.ws.alerts().is_empty());
+}
+
+#[test]
+fn no_stand_still_alert_while_midas_pushes() {
+    let mut w = World::new();
+    w.quiet();
+    w.r.lock().fm(A).git.busy = true;
+    leave(&w, true, &[(A, "approved", &[]), (B, "ready", &[A])]);
+    looks(&mut w);
+    assert!(w.ws.alerts().is_empty());
+    w.r.lock().fm(A).git.busy = false;
+    looks(&mut w);
+    assert_eq!(w.ws.alerts().len(), 1);
+}
+
+#[test]
+fn a_state_without_the_stand_still_loads() {
+    let mut w = left(&[(A, "built", &[]), (B, "ready", &[A])]);
+    w.end();
+    let file = w.ctx.state();
+    let mut s: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        s.as_object_mut().unwrap().remove("stood_still"),
+        Some(json!(true))
+    );
+    fs::write(&file, s.to_string()).unwrap();
+    w.again(true);
+    assert!(!w.r.lock().s.stood_still);
 }
