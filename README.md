@@ -159,7 +159,7 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
 - **User approved** means finished. The card shows the next step: *Commit*, *Push*, then *Mark merged*. Only the last one moves it to Merged, and tasks that wait for it can start then.
 - **Switch to this branch** runs your own services from that task's folder, Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
-- **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project.
+- **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project. Line breaks in its description are kept, for you and for the agents.
 - **Add several** takes a pasted list, one task per line, as `Title: what it should do`. Bullets, numbers and checkboxes at the start are ignored, and a preview shows what will be added.
 - **New items in your requirements list**: items you write there after the first run are shown above the tasks. *Add to the end of the backlog* makes them tasks. Existing tasks are not changed, and deleted ones are not offered again.
 - **Edit** on a task's page changes its priority and what it waits for until the task is finished, and its title and text until agents have read them. Tasks that would wait for each other are refused. The requirements file is not changed.

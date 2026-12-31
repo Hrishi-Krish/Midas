@@ -1357,7 +1357,7 @@ fn edited_words_priority_and_waits_are_used() {
     let edit = json!({"title": "New *name*", "text": "First\nsecond", "tier": "Should have",
         "depends_on": ["MV2-010", "nope", "MV2-010"]});
     assert_eq!(w.on("edit", "MV2-003", edit), None);
-    let line = "**MV2-003 New name** First second";
+    let line = "**MV2-003 New name**\nFirst\nsecond";
     let want = (
         "New name".to_string(),
         line.to_string(),
@@ -1390,6 +1390,39 @@ fn edited_words_priority_and_waits_are_used() {
         w.calls()
             .iter()
             .any(|x| x["name"] == "brainstorm" && x["line"] == line)
+    );
+}
+
+#[test]
+fn lines_of_a_description_are_kept() {
+    let mut w = World::new();
+    w.quiet();
+    let text = "- one\n  - sub\n\n- two";
+    let add = json!({"action": "add", "title": "My\ntask", "text": text, "to": "backlog"});
+    assert_eq!(act(&w.r, add), None);
+    let line = format!("**ADD-001 My task**\n{text}");
+    assert_eq!(w.r.lock().f("ADD-001").title, "My task");
+    assert_eq!(w.r.lock().f("ADD-001").line, line);
+    let view = w.r.view();
+    let shown = view["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "ADD-001")
+        .unwrap();
+    assert_eq!(shown["text"], text);
+
+    let events = w.r.lock().s.events.len();
+    let same = json!({"title": "My task", "text": text});
+    assert_eq!(w.on("edit", "ADD-001", same), None);
+    assert_eq!(w.r.lock().f("ADD-001").line, line);
+    assert_eq!(w.r.lock().s.events.len(), events);
+
+    let joined = json!({"text": "- one - sub - two"});
+    assert_eq!(w.on("edit", "ADD-001", joined), None);
+    assert_eq!(
+        w.r.lock().f("ADD-001").line,
+        "**ADD-001 My task** - one - sub - two"
     );
 }
 
@@ -1450,6 +1483,9 @@ fn words_are_fixed_once_agents_have_read_them() {
     );
     assert_eq!(editable(&w, F), before);
     let f = w.f();
+    let broken = midas::panel::words(&f).replacen(' ', "\n", 1);
+    says(w.act("edit", json!({"text": broken})), "Agents have read");
+    assert_eq!(editable(&w, F), before);
     w.ok(
         "edit",
         json!({"title": format!("  {} ", f.title), "text": midas::panel::words(&f).replace(' ', "  "),
@@ -2941,7 +2977,7 @@ fn auto_mode_adds_ideas_only_when_nothing_is_left_and_stops_at_its_limit() {
     let mine = own(&w);
     assert_eq!(mine.len(), 2, "{mine:?}");
     assert!(mine.iter().all(|f| f.status == "built"));
-    assert!(mine[0].line.ends_with("Do *it* well") && mine[0].tier == "Should have");
+    assert!(mine[0].line.ends_with("\nDo *it*\nwell") && mine[0].tier == "Should have");
     assert!(mine[1].title.ends_with(" b") && mine[1].tier == "Must have");
     let asked = w.told("ideas-r0").len() + w.told("ideas").len();
     let calls = w

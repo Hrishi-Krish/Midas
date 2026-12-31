@@ -30,6 +30,29 @@ fn no(why: impl Into<String>) -> Refused {
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+/// A description as it is kept: its lines, blank lines and indentation stay, other extra spaces go.
+fn clean_lines(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let words = one_line(line);
+            if words.is_empty() {
+                return words;
+            }
+            let indent = line.strip_suffix(line.trim_start()).unwrap_or_default();
+            format!("{indent}{words}")
+        })
+        .collect();
+    lines.join("\n").trim().to_string()
+}
+
+/// The whole requirement. Several lines start below the title, so that agents see the first point as a point.
+fn line_of(fid: &str, title: &str, text: &str) -> String {
+    let gap = if text.contains('\n') { '\n' } else { ' ' };
+    format!("**{fid} {title}**{gap}{text}")
+}
+
 /// A title as it is kept: one line, without the stars that mark it in the list of requirements.
 pub(super) fn title_of(text: &str) -> String {
     crate::util::head(&one_line(&text.replace('*', "")), 140).to_string()
@@ -524,7 +547,7 @@ impl Core {
 
     /// A new task at the end of the backlog. An unknown tier becomes the first one.
     pub(super) fn create(&mut self, title: &str, text: &str, tier: &str) -> String {
-        let text = one_line(text);
+        let text = clean_lines(text);
         let n = 1 + self
             .s
             .features
@@ -546,13 +569,7 @@ impl Core {
         let fid = format!("ADD-{n:03}");
         self.s.features.insert(
             fid.clone(),
-            Feature::new(
-                &fid,
-                title,
-                &tier,
-                &format!("**{fid} {title}** {text}"),
-                &stops,
-            ),
+            Feature::new(&fid, title, &tier, &line_of(&fid, title, &text), &stops),
         );
         self.s.order.push(fid.clone());
         fid
@@ -566,13 +583,13 @@ impl Core {
         }
 
         // cleaned on both sides, so that saving what is there changes nothing
-        let (old_title, old_text) = (title_of(&f.title), one_line(&panel::words(f)));
+        let (old_title, old_text) = (title_of(&f.title), clean_lines(&panel::words(f)));
         let title = d
             .get("title")
             .map_or_else(|| old_title.clone(), |_| title_of(&field(d, "title")));
         let text = d
             .get("text")
-            .map_or_else(|| old_text.clone(), |_| one_line(&field(d, "text")));
+            .map_or_else(|| old_text.clone(), |_| clean_lines(&field(d, "text")));
         if title.is_empty() {
             return no("Give the task a title.");
         }
@@ -615,7 +632,7 @@ impl Core {
         }
         let f = self.fm(fid);
         if reworded {
-            f.line = format!("**{fid} {title}** {text}");
+            f.line = line_of(fid, &title, &text);
             f.slug = slugify(fid, &title);
             f.title = title;
         }
@@ -749,5 +766,27 @@ impl Core {
         self.place(fid, Some(""));
         self.event(&format!("{fid}: you sent it back to the {step}"));
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_description_keeps_its_lines_and_indentation() {
+        for (typed, kept) in [
+            ("in  blue ", "in blue"),
+            ("- one\n- two\n- three", "- one\n- two\n- three"),
+            (
+                "\n \n  - one  \r\n    -  two\r\n\r\nlast\n\n",
+                "- one\n    - two\n\nlast",
+            ),
+            ("a\n\t- b", "a\n\t- b"),
+            (" \n\t\n", ""),
+        ] {
+            assert_eq!(clean_lines(typed), kept, "{typed:?}");
+            assert_eq!(clean_lines(kept), kept, "cleaned twice: {typed:?}");
+        }
     }
 }
