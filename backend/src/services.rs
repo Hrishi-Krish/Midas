@@ -242,7 +242,7 @@ pub fn log(ctx: &Ctx, f: Option<&Feature>, id: &str) -> String {
     match read() {
         Ok(raw) => last_lines(
             &re!(r"\x1b\[[0-9;?]*[A-Za-z]").replace_all(&String::from_utf8_lossy(&raw), ""),
-            400,
+            2_000,
         )
         .join("\n"),
         Err(_) => "No log yet.".into(),

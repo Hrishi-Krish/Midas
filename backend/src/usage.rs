@@ -1,21 +1,24 @@
 //! Where the agents' tokens, time and commands went. Read from the logs they leave behind, so finished tasks count too.
 //! Claude reports running totals per session, so each run is the difference from the run before it in the same session.
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::ended::Ended;
+use crate::guard;
 use crate::project::Project;
 use crate::re;
-use crate::util::{field, list, local, now, number, round, text, truthy, whole};
+use crate::util::{count, field, head, list, local, now, number, round, text, truthy, whole};
 
-pub const STEP: [(&str, &str); 12] = [
+pub const STEP: [(&str, &str); 16] = [
     ("triage", "Order the queue"),
+    ("ideas", "Think of new tasks"),
     ("spec", "Brainstorm"),
     ("respec", "Redo the brainstorm"),
     ("plan", "Plan"),
@@ -27,16 +30,28 @@ pub const STEP: [(&str, &str); 12] = [
     ("retest", "Test again"),
     ("explain", "Explain to you"),
     ("draft", "Draft commit messages"),
+    ("skill", "Write skills"),
+    ("review", "Review"),
+    ("settle", "Settle conflicts"),
 ];
+/// For a cut-off run whose log does not say why it ended.
+const NO_REASON: (&str, &str) = (
+    "reason not recorded",
+    "Where no reason is recorded, the log is from an older version, or Midas was killed or the computer went off.",
+);
 /// Work that went backwards.
 const BACK: [&str; 5] = ["respec", "replan", "decide", "fix", "retest"];
-const ROLE: [(&str, &str); 6] = [
+const ROLE: [(&str, &str); 10] = [
     ("triage", "Queue planner"),
+    ("ideas", "Idea finder"),
     ("brainstorm", "Brainstormer"),
     ("planner", "Planner"),
     ("tester", "Tester"),
     ("explain", "Explainer"),
     ("draft", "Commit drafter"),
+    ("writer", "Skill writer"),
+    ("reviewer", "Reviewer"),
+    ("settler", "Conflict settler"),
 ];
 
 fn step_name(id: &str) -> &str {
@@ -52,6 +67,17 @@ pub fn role(p: &Project, agent: &str) -> String {
         .find(|x| x.0 == kind)
         .map_or(agent, |x| x.1)
         .into()
+}
+
+/// What a tool was asked to do, on one short line.
+fn example(input: &Value) -> String {
+    let all = crate::util::first(input, &["command", "file_path", "notebook_path"]);
+    let one = join(all.split_whitespace(), " ");
+    let mut cut: String = one.chars().take(80).collect();
+    if cut.len() < one.len() {
+        cut.push('…');
+    }
+    cut
 }
 
 fn step_of(key: &str) -> String {
@@ -109,6 +135,9 @@ pub struct Row {
     pub model: String,
     pub at: Option<f64>,
     pub wait: i64,
+    /// The slowest command and its time. Only for the findings.
+    #[serde(skip)]
+    pub slowest: Option<(String, i64)>,
     pub cost: f64,
     pub ok: bool,
     pub cmds: i64,
@@ -126,6 +155,12 @@ pub struct Row {
     pub part: bool,
     pub live: bool,
     pub back: bool,
+    /// For the findings only: the rule and an example of each blocked try.
+    #[serde(skip)]
+    pub hits: Vec<(&'static str, String)>,
+    /// For the findings only: why a run without a good result ended, if the log says.
+    #[serde(skip)]
+    pub ended: Option<Ended>,
 }
 
 /// What Claude reported for a session so far.
@@ -165,7 +200,6 @@ struct Run {
     at: Option<f64>,
     end: Option<f64>,
     ms: i64,
-    wait: i64,
     tok: Tokens,
     cost: f64,
     part: bool,
@@ -176,7 +210,18 @@ struct Run {
     fails: i64,
     blocked: i64,
     repeats: i64,
+    /// Tool uses that wait for their result: id to the example of what they asked.
+    asked: HashMap<String, String>,
+    /// The rule and the example of each blocked try.
+    hits: Vec<(&'static str, String)>,
+    ended: Option<Ended>,
     files: IndexMap<String, i64>,
+    /// Files looked through with a search, which is the cheap way to read.
+    searches: i64,
+    /// Commands without a result yet: when they began, and what they were.
+    running: IndexMap<String, (f64, String)>,
+    /// Finished commands: from, to, and what they were.
+    spans: Vec<(f64, f64, String)>,
     seen: HashSet<String>,
     /// Per message, as a message can be logged more than once.
     ids: IndexMap<String, Tokens>,
@@ -194,6 +239,9 @@ impl Run {
         self.helpers += i64::from(["Agent", "Task"].contains(&name));
         let what = crate::util::first(i, &["command", "file_path"]);
         self.cmds += i64::from(name == "Bash");
+        if name == "Grep" {
+            self.searches += count(named(&field(i, "path")).len());
+        }
         if !["Bash", "Read"].contains(&name) {
             return;
         }
@@ -208,25 +256,73 @@ impl Run {
         {
             self.repeats += 1;
         }
-        if name == "Read" || re!(r"\b(cat|sed -n|head|grep|rg|less|awk)\b").is_match(&what) {
-            let paths: IndexSet<String> =
-                re!(r"[\w@./-]+\.(?:py|tsx?|jsx?|md|css|html|json|sql|ya?ml|toml)\b")
-                    .find_iter(&what)
-                    .map(|p| {
-                        re!(r"^.*?/(?:features/[^/]+/[^/]+|work/[^/]+)/")
-                            .replace(p.as_str(), "")
-                            .into_owned()
-                    })
-                    .collect();
-            for p in paths {
-                if !p.starts_with(['/', '.']) && p.contains('/')
-                    || ["plan.md", "brief.md", "decisions.md"].contains(&p.as_str())
-                {
-                    *self.files.entry(p).or_default() += 1;
+        let (mut opened, mut searched) = (IndexSet::new(), IndexSet::new());
+        if name == "Read" {
+            opened = named(&what);
+        } else {
+            // Each part of a command by itself. A `|` or `;` inside quotes does not split it.
+            for part in re!(r#"(?:'[^']*'|"(?:\\.|[^"\\])*"|[^'"|;&\n])+"#).find_iter(&what) {
+                let part = part.as_str();
+                match re!(r"\b(cat|sed -n|head|less|awk|grep|rg)\b").find(part) {
+                    Some(by) if ["grep", "rg"].contains(&by.as_str()) => {
+                        searched.extend(named(part));
+                    }
+                    Some(_) => opened.extend(named(part)),
+                    None => {}
                 }
             }
         }
+        self.searches += count(searched.difference(&opened).count());
+        for p in opened {
+            *self.files.entry(p).or_default() += 1;
+        }
     }
+
+    /// Time in which at least one command ran, and the slowest command, both in milliseconds.
+    fn waited(&self) -> (i64, Option<(String, i64)>) {
+        let end = self.end.unwrap_or(0.0);
+        let mut all: Vec<(f64, f64, &str)> = self
+            .spans
+            .iter()
+            .map(|(from, to, what)| (*from, *to, what.as_str()))
+            .chain(
+                self.running
+                    .values()
+                    .map(|(from, what)| (*from, end.max(*from), what.as_str())),
+            )
+            .collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut sum, mut until) = (0.0, f64::MIN);
+        for (from, to, _) in &all {
+            sum += (to - from.max(until)).max(0.0);
+            until = until.max(*to);
+        }
+        let clip = |secs: f64| {
+            let ms = whole(1000.0 * secs);
+            if self.ms > 0 { ms.min(self.ms) } else { ms }
+        };
+        let slowest = all
+            .iter()
+            .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+            .map(|(from, to, what)| ((*what).to_string(), clip(to - from)));
+        (clip(sum), slowest)
+    }
+}
+
+/// The files a command or a tool call names, shortened to their place in the repo.
+fn named(said: &str) -> IndexSet<String> {
+    re!(r"[\w@./-]+\.(?:py|tsx?|jsx?|md|css|html|json|sql|ya?ml|toml)\b")
+        .find_iter(said)
+        .map(|p| {
+            re!(r"^.*?/(?:features/[^/]+/[^/]+|work/[^/]+)/")
+                .replace(p.as_str(), "")
+                .into_owned()
+        })
+        .filter(|p| {
+            !p.starts_with(['/', '.']) && p.contains('/')
+                || ["plan.md", "brief.md", "decisions.md"].contains(&p.as_str())
+        })
+        .collect()
 }
 
 /// One agent's log file. Only what was added since the last look is read.
@@ -317,6 +413,13 @@ impl Log {
             if let Some(step) = d["step"].as_str() {
                 self.key = Some(step.into());
                 self.base = d.get("base").filter(|x| truthy(Some(x))).cloned();
+            } else if let Some(why) = d.get("ended")
+                // Without an `init` since the last step, that run never began: the last one is older.
+                && self.key.is_none()
+                && let Some(r) = self.runs.last_mut().filter(|r| !r.ok)
+            {
+                r.ended = Ended::deserialize(why).ok();
+                self.open = false;
             }
             return;
         }
@@ -349,13 +452,14 @@ impl Log {
         let Some(r) = self.runs.last_mut() else {
             return;
         };
-        if let Some(at) = d["written_at"]
+        let time = d["written_at"]
             .as_str()
+            .or_else(|| d["timestamp"].as_str())
             .and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok())
-        {
-            let at = at.timestamp_micros() as f64 / 1e6;
+            .map(|at| at.timestamp_micros() as f64 / 1e6);
+        if let Some(at) = time {
             r.at.get_or_insert(at);
-            r.end = Some(at);
+            r.end = Some(r.end.map_or(at, |end| end.max(at))); // lines can be slightly out of order
         }
         let content = list(&d["message"], "content");
         match kind {
@@ -373,13 +477,28 @@ impl Log {
                 );
                 for c in content.iter().filter(|c| c["type"] == "tool_use") {
                     r.tool(&field(c, "name"), &c["input"]);
+                    r.asked.insert(field(c, "id"), example(&c["input"]));
+                    if c["name"] == "Bash"
+                        && let Some(at) = time
+                    {
+                        // The same message can be logged twice: the first time counts.
+                        r.running
+                            .entry(field(c, "id"))
+                            .or_insert_with(|| (at, field(&c["input"], "command")));
+                    }
                 }
             }
             "user" => {
-                for c in content
-                    .iter()
-                    .filter(|c| c["type"] == "tool_result" && truthy(c.get("is_error")))
-                {
+                for c in content.iter().filter(|c| c["type"] == "tool_result") {
+                    let id = field(c, "tool_use_id");
+                    let asked = r.asked.remove(&id);
+                    let done = r.running.shift_remove(&id);
+                    if let (Some((from, what)), Some(to)) = (done, time) {
+                        r.spans.push((from, to, what));
+                    }
+                    if !truthy(c.get("is_error")) {
+                        continue;
+                    }
                     let said = match &c["content"] {
                         Value::Array(all) => all
                             .iter()
@@ -388,12 +507,16 @@ impl Log {
                             .join(" "),
                         other => text(other),
                     };
-                    *(if said.contains("Blocked by autobuild") {
-                        &mut r.blocked
+                    if said.contains("Blocked by autobuild") {
+                        r.blocked += 1;
+                        r.hits.push((guard::rule(&said), asked.unwrap_or_default()));
                     } else {
-                        &mut r.fails
-                    }) += 1;
+                        r.fails += 1;
+                    }
                 }
+            }
+            "rate_limit_event" if d["rate_limit_info"]["status"] == "rejected" => {
+                r.ended = Some(Ended::Limit);
             }
             "result" => self.result(d),
             _ => {}
@@ -443,13 +566,17 @@ impl Log {
             tok = tok.less(x.known()); // a run that was cut off is inside this total; what it is known to have used stays with it
             x.part = false;
         }
-        let api = (new.api - old.api).max(0);
         r.tok = tok;
         r.cost = (new.cost - old.cost).max(0.0);
         r.ms = whole(number(d, "duration_ms"));
         r.part = false;
         r.ok = !truthy(d.get("is_error"));
-        r.wait = if api > 0 { (r.ms - api).max(0) } else { 0 };
+        let why = Ended::of(d);
+        if r.ok {
+            r.ended = None;
+        } else if !(why == Some(Ended::Error) && r.ended == Some(Ended::Limit)) {
+            r.ended = why;
+        }
         r.helpers = r.helpers.max(new.helpers - old.helpers);
         self.totals.insert(r.session.clone(), new);
         self.open = false;
@@ -462,6 +589,7 @@ impl Log {
             .enumerate()
             .map(|(i, r)| {
                 let tok = if r.tok.sum() > 0 { r.tok } else { r.known() };
+                let (wait, slowest) = r.waited();
                 Row {
                     task: task.into(),
                     agent: self.agent.clone(),
@@ -469,7 +597,8 @@ impl Log {
                     step: r.step.clone(),
                     model: r.model.clone(),
                     at: r.at,
-                    wait: r.wait,
+                    wait,
+                    slowest,
                     cost: r.cost,
                     ok: r.ok,
                     cmds: r.cmds,
@@ -496,6 +625,8 @@ impl Log {
                     part: !r.ok && r.ms == 0,
                     live: self.open && i == last,
                     back: BACK.contains(&r.step.as_str()),
+                    hits: r.hits.clone(),
+                    ended: r.ended,
                 }
             })
             .collect()
@@ -517,6 +648,7 @@ struct Again<'a> {
     task: &'a str,
     often: Vec<(&'a String, i64)>,
     times: i64,
+    searches: i64,
 }
 
 /// What a refresh found. Swapped in whole, so readers never wait for the reading.
@@ -547,6 +679,14 @@ impl Found {
                 json!({"day": day.to_string(), "cost": round(xs().map(|x| x.cost).sum(), 2), "tokens": xs().map(|x| x.tokens).sum::<i64>()})
             })
             .collect()
+    }
+
+    /// Today's date and what it has cost so far, the same figure as in [`Found::days`].
+    pub fn today(&self) -> (String, f64) {
+        self.days()
+            .last()
+            .map(|d| (field(d, "day"), number(d, "cost")))
+            .unwrap_or_default()
     }
 }
 
@@ -631,7 +771,7 @@ impl Usage {
     fn findings(&self, all: &[Row]) -> Vec<Value> {
         let runs: Vec<&Row> = all
             .iter()
-            .filter(|x| !["explain", "draft"].contains(&x.step.as_str()))
+            .filter(|x| !["explain", "draft", "skill"].contains(&x.step.as_str()))
             .collect();
         let logs = || {
             self.logs.iter().filter(|(_, log)| {
@@ -755,8 +895,18 @@ impl Usage {
                     mins(x.wait),
                     x.task
                 ),
-                format!("{} in all, for {} commands.", mins(x.ms), x.cmds),
-                "It probably ran a whole test suite, which the program runs afterwards anyway. Tell it which tests to run with an input before the build step.",
+                format!(
+                    "{} in all, for {} commands.{}",
+                    mins(x.ms),
+                    x.cmds,
+                    x.slowest.as_ref().map_or_else(String::new, |(what, ms)| {
+                        let line = what.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let short = head(&line, 80);
+                        let cut = if short.len() < line.len() { "…" } else { "" };
+                        format!(" The slowest took {}: {short}{cut}", mins(*ms))
+                    })
+                ),
+                "If the slowest was a whole test suite, the program runs its checks afterwards anyway. Tell the agent which tests to run with an input before that step. If it hung, find out why.",
                 0.2,
                 json!({"task": x.task, "role": x.role}),
             );
@@ -786,6 +936,7 @@ impl Usage {
                         task,
                         often,
                         times,
+                        searches: log.runs.iter().map(|r| r.searches).sum(),
                     });
             }
         }
@@ -801,6 +952,9 @@ impl Usage {
                 .collect();
             if top.times > 0 {
                 parts.push(format!("{} commands were exact repeats", top.times));
+            }
+            if top.searches > 0 {
+                parts.push(format!("{} searches in files, counted apart", top.searches));
             }
             add(
                 "redundant",
@@ -844,15 +998,35 @@ impl Usage {
         for (name, tasks) in &groups {
             let n: i64 = tasks.values().flatten().map(|x| x.blocked).sum();
             if n >= 2 {
+                let mut rules: IndexMap<&str, (i64, &str)> = IndexMap::new();
+                for (rule, asked) in tasks.values().flatten().flat_map(|x| &x.hits) {
+                    let e = rules.entry(rule).or_default();
+                    e.0 += 1;
+                    if e.1.is_empty() {
+                        e.1 = asked;
+                    }
+                }
+                rules.sort_by(|_, a, _, b| b.0.cmp(&a.0));
+                let parts = join(
+                    rules.iter().map(|(rule, (n, asked))| {
+                        if asked.is_empty() {
+                            format!("{n} × {rule}")
+                        } else {
+                            format!("{n} × {rule}, such as \"{asked}\"")
+                        }
+                    }),
+                    "; ",
+                );
                 add(
                     "inefficient",
                     format!(
                         "The {} tried {n} things that are not allowed",
                         name.to_lowercase()
                     ),
-                    "The program blocked them, so nothing happened, but each try cost a turn."
-                        .into(),
-                    "Say the rule more plainly in prompts/rules.md.",
+                    format!(
+                        "The program blocked them, so nothing happened, but each try cost a turn. {parts}."
+                    ),
+                    "Say the rule that was hit most more plainly in prompts/rules.md. If the example only reads, the guard is too strict: mend backend/src/guard.rs.",
                     0.02 * n as f64,
                     json!({"role": name}),
                 );
@@ -860,9 +1034,24 @@ impl Usage {
         }
         let cut: Vec<&&Row> = runs.iter().filter(|x| !x.ok && !x.live).collect();
         if !cut.is_empty() {
-            let places: BTreeSet<String> = cut
-                .iter()
-                .map(|x| format!("{} on {}", x.role.to_lowercase(), x.task))
+            let mut reasons: IndexMap<Option<Ended>, (i64, BTreeSet<String>)> = IndexMap::new();
+            for x in &cut {
+                let e = reasons.entry(x.ended).or_default();
+                e.0 += 1;
+                e.1.insert(format!("{} on {}", x.role.to_lowercase(), x.task));
+            }
+            reasons.sort_by(|_, a, _, b| b.0.cmp(&a.0));
+            let parts = join(
+                reasons.iter().map(|(why, (n, places))| {
+                    let why = why.map_or(NO_REASON.0, Ended::label);
+                    format!("{n} × {why} ({})", join(places, ", "))
+                }),
+                "; ",
+            );
+            // The reasons that the user ends a run for share their advice: give it once.
+            let advice: IndexSet<&str> = reasons
+                .keys()
+                .map(|why| why.map_or(NO_REASON.1, Ended::advice))
                 .collect();
             add(
                 "backwards",
@@ -871,8 +1060,8 @@ impl Usage {
                     cut.len(),
                     if cut.len() > 1 { "s were" } else { " was" }
                 ),
-                join(places, ", ") + ".",
-                "Stop building ends agents mid-sentence. Pause building lets them finish their turn first, so nothing is done twice.",
+                format!("{parts}."),
+                &join(advice, " "),
                 cut.iter().map(|x| x.cost).sum::<f64>() + 0.05,
                 json!({}),
             );
