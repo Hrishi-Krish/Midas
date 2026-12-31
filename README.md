@@ -222,7 +222,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 **Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. For things that were not allowed it names the rule and an example; for runs that were cut off, the reason. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
 
 **Services**
-- *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
+- *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes. One that stops without you says *Ended by itself* until you start or stop it, and a start that fails shows the last lines of its log.
 - *Log* shows the last 2,000 lines of a service. *Find in this log* and *Only problems* hide the other lines, and *Copy* takes exactly what is shown. While you read further up, the log stands still.
 - *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
 - *Test accounts* lists the project's accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
