@@ -68,6 +68,7 @@ main ul:not([class]) li,dialog ul:not([class]) li,main ol:not([class]) li,dialog
 .new,.chg{display:inline-block;font-size:12px;font-weight:640;border-radius:7px;padding:1px 8px;margin-right:8px;background:color-mix(in oklab,var(--live) 13%,var(--card));color:var(--live)}.chg{background:var(--keysoft);color:var(--key)}.plainlist li{padding:3px 0}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.6 var(--mono);max-height:230px;overflow:auto;background:var(--sunk);padding:12px 15px;border-radius:14px;margin:10px 0 0}
 details>summary{color:var(--key);font-weight:600}details>summary.mut{color:var(--mut)}
+.why{min-width:0}.why>div{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-top:10px;overflow-wrap:anywhere}.why pre{margin:4px 0 0}#t-side .why{margin-top:10px}
 .facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px}.facts>div{border-radius:16px;background:var(--sunk);padding:11px 15px;min-width:0}.facts b{display:block;font:740 18px/1.25 var(--display)}.facts span{font-size:12.5px;color:var(--mut)}
 .head{display:flex;gap:12px 14px;align-items:center;flex-wrap:wrap;margin-bottom:var(--gap)}.head>p{flex-basis:100%;color:var(--mut);margin-top:-8px}
 /* frame: a floating sidebar, and `main`, the only part that scrolls */
@@ -369,6 +370,15 @@ const list=(t,xs,f=x=>x)=>xs&&xs.length>0&&el('div',{},el('h4',{},t),el('ul',{},
 const opens=id=>({onclick:e=>{if(!e.target.closest('button,a,input,textarea,select,label,summary,pre')&&!String(getSelection()))openTask(id)}}),nameOf=(id,t)=>el('button',{class:'name-link',onclick:()=>openTask(id)},t)
 const did=(r,k)=>(r.by||[]).includes(k)
 const noCode=r=>r&&r.answer&&el('div',{class:'reply'},el('strong',{},'Your last change needed no code. '),r.answer)
+// Why a built task has problems: one closed fold, or nothing. The tester writes `failures`, so any shape may come. `id` differs per place.
+const plain=v=>(typeof v==='string'?v:v==null?'':JSON.stringify(v)).replace(/\x1b\[[0-9;?]*[A-Za-z]/g,'').trimEnd()
+function whyFailed(r,id){if(!r)return null
+ const x=did(r,'test')?{}:r.test||{},cases=[x.failures??[]].flat().map(c=>{const o=c&&typeof c==='object'?c:{detail:c},[name,repo,text]=[o.case,o.repo,o.detail].map(plain);return{name,repo,text:text||(name||repo||!Object.keys(o).length?'':plain(c))}}).filter(c=>c.name||c.repo||c.text)
+ const n=Math.max(Number(x.failed)||0,cases.length),left=n-cases.length,checks=did(r,'checks')?[]:Object.entries(r.checks||{});if(!n&&!checks.length)return null
+ let i=0;const part=(name,more,text,none)=>el('div',{},el('strong',{},name),more&&el('span',{class:'mut'},' '+more),text?el('pre',{id:`${id}-${i++}`,tabindex:0,role:'group','aria-label':name},text):el('p',{class:'mut'},none))
+ return el('details',{id,class:'why'},el('summary',{id:id+'-s'},'What failed: '+[n&&many(n,'test case'),checks.length&&many(checks.length,'check')].filter(Boolean).join(', ')),el('div',{},
+  cases.map(c=>part(c.name||'Test case',c.repo,c.text,'The tester gave no reason.')),left>0&&el('p',{class:'mut'},`${many(left,cases.length?'more failed test case':'failed test case')} without a reason here. The document "Test cases" may say more.`),
+  checks.map(([k,v])=>part(k,'',[v??[]].flat().map(plain).join('\n').trimEnd(),'It gave no output.'))))}
 // Which key presses a button of the top card, shown on the button.
 const key=(b,k)=>{if(b){b.dataset.key=k;b.append(el('kbd',{},k))}return b},keyed=xs=>{const bs=xs.flat(9).filter(x=>x?.tagName==='BUTTON'),b=bs.at(-1);if(b){b.classList.add('p');key(b,'A')}return xs}
 const nkey=n=>[n.kind,n.feature||'',n.step||'',n.q?.id||''].join(':')
@@ -391,7 +401,7 @@ review(n,s,f){const r=f.result,x=r&&r.test||{},bad=r?Object.keys(r.checks):[],fa
  return{tag:['Ready to review','review'],who:'tester',more:f.round>0&&`Change round ${f.round}`,since:f.since,h:f.title,yes:'Approve',mood:'idle',
   body:[noCode(r),f.text&&el('p',{class:'lead',style:'display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden'},f.text),
    el('div',{class:'facts'},r&&[fact(did(r,'test')?'Done by you':x.incomplete&&!x.passed&&!x.failed?'Not tested':x.failed?`${x.failed} failed`:`${x.passed||0} passed`,x.failed?`test cases, ${x.passed||0} passed`:'test cases',x.failed?'bad':x.passed?'ok':''),
-    fact(did(r,'checks')?'Done by you':r.unchecked?'Skipped':bad.length?'Fail':'Pass',bad.length?bad.join(', '):'lint, tests and builds',bad.length||r.unchecked?'warn':'ok'),x.manual>0&&fact(String(x.manual),'for you to try','warn')],f.tokens>0&&fact(money(f.cost)||'$0',`${big(f.tokens)} tokens`))],
+    fact(did(r,'checks')?'Done by you':r.unchecked?'Skipped':bad.length?'Fail':'Pass',bad.length?bad.join(', '):'lint, tests and builds',bad.length||r.unchecked?'warn':'ok'),x.manual>0&&fact(String(x.manual),'for you to try','warn')],f.tokens>0&&fact(money(f.cost)||'$0',`${big(f.tokens)} tokens`)),whyFailed(r,'why-card-'+f.id)],
   acts:[key(btn('Approve',{action:'approve',feature:f.id},'p','check',approvedMsg(f),'Approved'),'A'),s.try===f.id?[key(btn('Open the try-out',{action:'open',what:'try'},'','link'),'T'),btn('Stop trying it',{action:'untry'})]:f.runnable&&key(btn('Try it',{action:'try',feature:f.id},'','play','Starting it. This takes a minute.'),'T'),'land' in f&&key(landButton(f,`land-${current}-${f.id}`),'M'),f.work&&el('button',{id:`tc${current}-${f.id}`,onclick:()=>read(f.id,'test_cases.md','Test cases')},ic('doc'),'Test cases'),key(el('button',{onclick:()=>openTask(f.id,true)},ic('ask'),'Ask or change'),'R')]}},
 failed(n,s,f){return{tag:['Stuck','bad'],who:'FE',since:f.since,h:n.title,yes:'Try again',mood:'worry',body:[el('p',{},'It failed. This is what it said last:'),el('pre',{},n.text.slice(-900)||'Nothing.')],acts:[key(el('button',{class:'p',onclick:()=>start(f)},ic('redo'),'Try again'),'A')]}},
 unsaved(n){return{tag:['Not saved','bad'],who:'midas',h:'The task list cannot be saved',yes:'Try again',mood:'worry',body:[el('p',{class:'lead',style:WRAP},n.text),el('p',{},n.fix),el('p',{},el('code',{},n.file)),
@@ -851,7 +861,7 @@ function task(s){const f=s.features.find(x=>x.id===taskId),t=T;if(!f||!t||t.id!=
  const tk={fresh:0,write:0,read:0,out:0};let cost=0,ms=0;for(const r of t.runs){for(const k in tk)tk[k]+=r.tok[k];cost+=r.cost;ms+=r.ms}
  const total=tk.fresh+tk.write+tk.read+tk.out,r=f.result,x=r&&r.test
  draw('t-side',[total,r,t.docs,st,t.next_round],()=>[el('div',{class:'card'},el('h2',{},total?`${big(total)} tokens, ${money(cost)}`:'No tokens used yet'),total>0&&el('p',{class:'mut'},`${big(tk.out)} written, ${big(tk.fresh+tk.write)} read for the first time, ${big(tk.read)} re-read from the cache at about a tenth of the price. ${many(t.runs.length,'agent run')}, ${mins(ms)} of agent time.`),total>0&&el('button',{class:'link',onclick:()=>{ufilter={task:f.id};tab('usage')}},'See where they went'),
-   r&&el('p',{class:Object.keys(r.checks).length||x.failed||x.incomplete?'warn':''},`Checks: ${did(r,'checks')?'done by you':r.unchecked?'skipped':Object.keys(r.checks).join(', ')||'no new failures'}. ${did(r,'test')?'Test: done by you.':`Test cases: ${x.passed||0} passed, ${x.failed||0} failed, ${x.manual||0} for you to run.`} ${x.incomplete?cap(x.incomplete)+'.':''}`)),
+   r&&el('p',{class:Object.keys(r.checks).length||x.failed||x.incomplete?'warn':''},`Checks: ${did(r,'checks')?'done by you':r.unchecked?'skipped':Object.keys(r.checks).join(', ')||'no new failures'}. ${did(r,'test')?'Test: done by you.':`Test cases: ${x.passed||0} passed, ${x.failed||0} failed, ${x.manual||0} for you to run.`} ${x.incomplete?cap(x.incomplete)+'.':''}`),whyFailed(r,'why-task-'+f.id)),
   t.docs.length>0&&el('div',{class:'card'},el('h2',{},'Documents'),el('div',{class:'docs'},t.docs.map(d=>el('button',{id:`doc-${f.id}-${d.file}`,onclick:()=>read(f.id,d.file,d.name)},ic('doc'),d.name)))),
   ])
  draw('t-time',[t.steps.map(x=>[x.id,x.state,x.by,x.ms>=1000,Math.round(x.ms/3e4)]),t.usual,etaSay(t.eta)],()=>timeCard(t))
