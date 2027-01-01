@@ -385,6 +385,20 @@ fn a_conflict_is_settled_reviewed_again_and_merged() {
 }
 
 #[test]
+fn settling_a_conflict_waits_until_claude_can_be_reached() {
+    let mut w = World::with(|c| c.pace = 0.001);
+    w.colleague("a.txt", "theirs\n");
+    fs::write(w.d.join("down-settle"), "none 529").unwrap();
+    let files = json!({"a.txt": "2 and theirs\n"}).to_string();
+    fs::write(w.d.join("settle-3"), files).unwrap(); // failed calls count too
+    w.start();
+    w.on();
+    w.merged();
+    assert_eq!(w.counts(), (1, 1));
+    assert!(w.r.lock().s.away.is_none());
+}
+
+#[test]
 fn a_task_paused_while_a_conflict_is_settled_goes_on_later() {
     let mut w = World::new();
     w.colleague("a.txt", "theirs\n");

@@ -852,6 +852,20 @@ fn a_conflict_the_agent_cannot_settle_leaves_everything_as_it_was() {
 }
 
 #[test]
+fn a_push_that_cannot_reach_claude_says_so_and_sends_nothing() {
+    let w = conflicting();
+    let top = w.top(BACKEND);
+    fs::write(w.d.join("down-settle"), "none").unwrap();
+    w.push(&[BACKEND]);
+    w.untouched(&top, "when the connection is back");
+    // nobody would try again for a push, so nothing waits
+    assert!(w.r.lock().s.away.is_none());
+    w.settles(2, "2 and theirs\n");
+    assert_eq!(w.push(&[BACKEND]), None);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+}
+
+#[test]
 fn a_merge_that_breaks_the_checks_is_taken_back() {
     let w = conflicting();
     let top = w.top(BACKEND);

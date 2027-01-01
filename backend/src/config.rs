@@ -424,6 +424,8 @@ pub struct Ctx {
     pub tools: Tools,
     /// This is the made-up project of `midas demo`, with scripted agents.
     pub demo: bool,
+    /// Waits after an error take this part of their time. 1, except in tests.
+    pub pace: f64,
     cfg: RwLock<Config>,
     /// Checks in progress, so that Stop and Skip can end them.
     pub running: Mutex<Vec<Arc<Proc>>>,
@@ -535,6 +537,7 @@ impl Ctx {
             token: None,
             tools,
             demo: demo.is_some(),
+            pace: 1.0,
             cfg: RwLock::new(cfg),
             running: Mutex::default(),
         })

@@ -301,6 +301,7 @@ Only one Midas can run per project. Several projects can run at the same time; t
 - Agents leave their work uncommitted; you commit it. A task that needs an unmerged one waits for you to merge it. Set `local_commits` to `true` to let the program commit on its own branches and build on top of them. It pushes only when you ask: with *Push*, or with *Review and merge for me* on a task.
 - Your `.env` files are not copied, and agents may not read them. That covers `.env` and every `.env.*` in your checkout, in any folder, such as `.env.local` or `apps/web/.env`. Only `.env.example` can be read. A file you add while an agent is working is covered from its next turn. Programs that an agent runs, such as your tests, can still open these files. Give a copy what it needs with `env` or `prepare`.
 - When Claude usage reaches 90% of a limit, it waits for the reset and then carries on.
+- When Claude cannot be reached (no internet, or its service is down), building waits and tries again by itself, at first after 30 seconds and later every 10 minutes. No task fails because of it. *Try now* on the page tries at once.
 - Building pauses when less is free than *Free disk space to keep* under Settings.
 - If the task list cannot be saved (disk full, folder read-only), building waits and a card says what to do. It goes on by itself once saving works. Keep Midas open until then.
 - The $2 testing cap covers a task in total, including later change rounds.
