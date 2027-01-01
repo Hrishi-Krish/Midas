@@ -104,7 +104,7 @@ An example with two repositories in one folder:
 | `spent`, `work_item` | a command that prints what the project's own AI calls cost; one that makes the folder for a task's documents |
 
 - Commands can use `{root}` (your project), `{ws}` (the copy), `{profile}` (the folder of the project file), `{task}`, `{slot}`, `{port:<id>}` and `{program}` (Midas itself), or the same as variables: `MIDAS_ROOT`, `MIDAS_WS`, `MIDAS_PORT_API` and so on.
-- Services in a task's copy get ports of their own: 100 higher for testing, 102 higher for *Try it*.
+- Services in a task's copy get ports of their own: 100 higher for testing, 102 higher for *Try it*. If another program uses a port that the test needs, no agent is started for it: the task comes to you as not tested, and its card names the port and what to do.
 - A `prompts/` folder beside the project file adds to the agents' instructions: `rules.md` for all of them, `spec.md`, `plan.md`, `build.md`, `test.md` and the others for one step.
 - Commands run through `sh` on macOS and Linux and `cmd` on Windows. Midas runs what this file says, so read it first in a project you did not write.
 - `projects/mimir/` is a full example with a database per task, accounts and buttons. It lives outside its project, so `config.json` names it as `profile`.
@@ -134,11 +134,11 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - The stage on top shows King Midas and his crew at work: who is busy, who rests, and the finished tasks as bars of gold. Once two tasks are finished, it also says about how much work is left on the one being built. Click a figure to go there. Below it are the cards that wait for you, and beside them what comes next, today's spending, your Claude usage and the latest events.
 - The cards lie in a pile. *Later* puts one at the back; a swipe to the right takes the gold button, one to the left is *Later*.
 - *Set a limit* beside *Spent today* pauses building when today has cost that much. Agents that are working finish their turn first, so the day can end over it. Going on after that lifts the limit until midnight; the next day it applies again. It is per project and also in *Settings*. Questions you ask, commit drafts, skills written with Claude and conflicts settled for a push count towards the day but are not stopped, and the project's own AI calls during testing are not counted.
-- **Needs you**, the pile, holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. What holds up work comes first.
-- The number on the tab is everything that needs you: gold when work is held up. Desktop alerts come only when work is held up and can be switched off in *Settings*.
+- **Needs you**, the pile, holds questions, summaries to approve, failures, finished tasks to review, and answers to your questions. What holds up work comes first. If test cases or checks failed, *What failed* under a finished task's numbers opens the reasons; the task's own page has it too.
+- The number on the tab is everything that needs you: gold when work is held up. Desktop alerts come only when work is held up and can be switched off in *Settings*. When every remaining task waits for another one to be reviewed or merged, one alert names the task that holds up the most others.
 - **The crew**: one small figure per agent. Open eyes and moving: working. Closed eyes: on standby. A raised "!": it needs you. Every agent takes messages; one that is resting reads yours at its next turn.
 - **Approving a brainstorm**: the summary says what will be built, the features and screens, and everything new or changed. *Approve* starts the plan. *Send back with my reply* returns it with your changes or question, and it comes to you again. No reply is never taken as a yes: after 30 minutes the task is set aside and other work goes on, until three summaries wait (*Summaries that may wait for you* under Settings). Time while the computer sleeps does not count.
-- **Questions**: click an option or type a reply. After 30 minutes the recommendation is used, or the task is set aside if going ahead would be unsafe. Time while the computer sleeps does not count.
+- **Questions**: click an option or type a reply. After 30 minutes the recommendation is used, or the task is set aside if going ahead would be unsafe. Time while the computer sleeps does not count. *Change this answer*, under the questions on a task's page, changes an answer later, also one that was used without you. A finished task then gets another round.
 - **Write a report**, beside *History* on the *Latest* card, makes a short text for a stand-up or a chat: merged, finished, in progress, held up, next, and the cost, since today, yesterday (Friday on a Monday) or for the last 7 days. Edit it, then copy it. It is sent nowhere.
 
 **Ask or change**, on a task's page:
@@ -159,21 +159,21 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
 - **User approved** means finished. The card shows the next step: *Commit*, *Push*, then *Mark merged*. Only the last one moves it to Merged, and tasks that wait for it can start then.
 - **Switch to this branch** runs your own services from that task's folder, Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
-- **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project.
+- **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project. Line breaks in its description are kept, for you and for the agents.
 - **Add several** takes a pasted list, one task per line, as `Title: what it should do`. Bullets, numbers and checkboxes at the start are ignored, and a preview shows what will be added.
 - **New items in your requirements list**: items you write there after the first run are shown above the tasks. *Add to the end of the backlog* makes them tasks. Existing tasks are not changed, and deleted ones are not offered again.
 - **Edit** on a task's page changes its priority and what it waits for until the task is finished, and its title and text until agents have read them. Tasks that would wait for each other are refused. The requirements file is not changed.
 - **Duplicate** opens the *Add a task* window filled in from that task.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
 - The message after approving, marking as merged and deleting offers **Undo**. A deleted task that was in the queue goes back to its place there, also with *Restore*. A task deleted while it was being built comes back On hold. Marking a task as merged removes the dependencies copied into its folder. If you reopen it, they are copied again from your checkout before it is next worked on, tried or switched to.
-- *Try it* starts a finished build on ports of its own, so it does not disturb yours.
+- *Try it* starts a finished build on ports of its own, so it does not disturb yours. The card and the task's page show *Starting* until it is ready. One task starts at a time. If it fails, the reason and the last lines of the service's log stand there, with *Try again*.
 
 **Saving the work**, on a task's page under *Save the work*
 - **Commit**: *Review and commit* shows every changed file with its changes. Untick what should stay out. Each repo gets its own message; *Draft with AI* writes them from the ticked changes with a small model (`draft_model`, at most `draft_budget_usd`, $0.25, per draft; usually well under a cent). What you see is exactly what is committed. If files change while the window is open, it asks you to look again.
 - **Reading the changes**: old and new line numbers and light colouring, none of it copied with the code. *Wrap* breaks long lines. ‹ and › go to the previous and next file. *Read* marks a file as read and opens the next unread one; a file that changes again counts as unread. The marks are kept in this browser and do not affect what is committed.
 - A commit stays on this computer. *Undo* takes back the last one made in Midas as long as it is not pushed; the changes and the message are kept. Tasks that are built, approved, paused or failed can be committed; not while agents work on them.
 - **Push** needs your approval of the task and a confirmation each time, which lists the commits per repo. First the latest of the branch the work is meant for (such as `dev`) is fetched and merged into the task's branch, so that conflicts show up here and not on the server. If both changed the same places, [an agent settles it](#merge-conflicts). After a merge without conflicts the checks are not run again. *Push* sends the task's own branch, never forces, and opens no merge or pull request.
-- **Merge** happens on your git server, unless you use *Review and merge for me*. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged. When all of a task's commits are in this computer's copy of the target branch, the card says *Looks merged* and puts *Mark merged* first; that copy is only as new as the last fetch, and squash or rebase merges are not recognised.
+- **Merge** happens on your git server, unless you use *Review and merge for me*. After a push the card links to its page for a new merge or pull request (GitHub, GitLab, Gitea and Bitbucket). Press *Mark merged* once it is merged. Midas then frees space in the task's folder: it removes the dependencies it copied there, and build caches that git ignores and that carry a `CACHEDIR.TAG`, such as Rust's `target`. The code stays, and a later build makes them again. When all of a task's commits are in this computer's copy of the target branch, the card says *Looks merged* and puts *Mark merged* first; that copy is only as new as the last fetch, and squash or rebase merges are not recognised.
 - `.env` files, keys, `CLAUDE.md`, `AGENTS.md`, `.gitignore`, `.claude/` and `graphify-out/` are always left out.
 - Commits you make in an editor or a terminal show up here too.
 
@@ -222,7 +222,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 **Usage** compares cost, tokens, time, commands, processes and failures by step, agent and task, finished ones included. Click a bar to look closer. *Worth improving* points out agents that cost more than usual, repeat work or go back over it. For things that were not allowed it names the rule and an example; for runs that were cut off, the reason. The coloured tags and the agent and task names filter the findings. *Copy for Claude* and *Download .md* export the findings you see as a brief for another Claude session: what to do, where the prompts and logs are, and the evidence. Costs are Claude's own estimates at API prices.
 
 **Services**
-- *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes.
+- *Start all*, *Restart all*, *Stop all*, each service on its own, the project's own buttons, and the logs. They go on running when Midas closes. One that stops without you says *Ended by itself* until you start or stop it, and a start that fails shows the last lines of its log.
 - *Log* shows the last 2,000 lines of a service. *Find in this log* and *Only problems* hide the other lines, and *Copy* takes exactly what is shown. While you read further up, the log stands still.
 - *What Midas needs* says what is missing on this computer. It opens by itself when something has to be fixed.
 - *Test accounts* lists the project's accounts, each with a *Sign in* button, if its project file says how. Only accounts on that list can be used.
@@ -244,7 +244,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 - *Budgets and limits* changes budgets, limits, the time to answer a question, the rounds of fixing, the free disk space to keep and the usage level at which Midas waits. *Save* writes all changes to `config.json` or, if one value is wrong, none of them. They are used from the next step on, without a restart; an agent that is running keeps its budget. Other projects that are running use them from their next start. Folders, models, priorities and the budgets that are not listed there are changed in `config.json` itself and apply at the next start.
 - The daily spending limit, desktop alerts, auto mode and the list of keys are there too.
 
-**Keys**: ⌘K or Ctrl+K finds a task, page, document or command. `?` lists the others, such as `J` and `K` for the next and previous card, `A` for its gold button, `L` for *Later*, `N` for a new task and `P` to pause. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
+**Keys**: ⌘K or Ctrl+K finds a task, page, document or command. `?` lists the others, such as `1` to `7` for the pages, `/` for the search field on Tasks, `V` for board, list or map, `J` and `K` for the next and previous card or task, `[` and `]` through the tasks of a column, `A` for the gold button of the card on top of Home, `L` for *Later*, `N` for a new task and `P` to pause. The numbers pick an answer only after you go to a question with `J`, `K` or Tab; its answers then show their numbers. Ctrl+R loads the page again, also on macOS; *Refresh Midas* in Settings and in the search does the same.
 
 ### Auto mode
 
@@ -283,6 +283,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 | `backend/prompts/` | the agents' instructions |
 | `backend/tests/` | the tests, with a stand-in for Claude |
 | `projects/` | project files kept outside their projects |
+| `.claude/` | how to work on Midas itself with Claude: skills for each part, three helper agents, and hooks. `CLAUDE.md` says when to use which |
 
 ## Where things are
 

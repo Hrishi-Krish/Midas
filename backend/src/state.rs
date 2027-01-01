@@ -32,6 +32,9 @@ pub struct State {
     pub auto_mode: AutoMode,
     #[serde(default = "yes")]
     pub alerts: bool,
+    /// The user was told that every task left waits for them, and no task was built since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stood_still: bool,
     /// The task the user's own services run from.
     #[serde(default)]
     pub active: Option<String>,
@@ -720,6 +723,7 @@ impl State {
             auto: true,
             auto_mode: AutoMode::default(),
             alerts: true,
+            stood_still: false,
             active: None,
             triage: None,
             craft: None,

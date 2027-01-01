@@ -67,6 +67,19 @@ fn settle(sc: &Path, args: &str, msg: &str) -> ! {
     end();
 }
 
+/// The task's own words. The brainstorm gets all lines of them, up to the queue note.
+fn requirement(msg: &str) -> Option<&str> {
+    let at = if msg.starts_with("**MV2-") {
+        0
+    } else {
+        msg.find("\n**MV2-")? + 1
+    };
+    let rest = msg.get(at..)?;
+    rest.split_once("\nQueue note:")
+        .map(|x| x.0)
+        .or_else(|| rest.lines().next())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let has = |x: &str| args.iter().any(|a| a == x);
@@ -151,7 +164,7 @@ fn main() {
         json!({"f": task, "name": name, "n": st["n"], "resume": has("--resume"), "model": after("--model"), "msg": tail,
             "settings": after("--settings"), "mode": after("--permission-mode"), "budget": after("--max-budget-usd"),
             // the task's own words, which come early in a long message
-            "line": msg.lines().find(|l| l.starts_with("**MV2-"))}),
+            "line": requirement(&msg)}),
     );
     fs::write(&mem, st.to_string()).unwrap();
 

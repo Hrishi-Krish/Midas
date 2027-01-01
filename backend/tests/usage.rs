@@ -65,6 +65,10 @@ fn blocked(id: &str, why: &str) -> Value {
     json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "is_error": true, "content": format!("Blocked by autobuild: {why}")}]}})
 }
 
+fn broke(id: &str, said: &str) -> Value {
+    json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "is_error": true, "content": said}]}})
+}
+
 const GIT: &str = "git state changes are done by the runner only. Leave changes uncommitted.";
 const OUTSIDE: &str = "/etc/hosts is outside this feature's folders (/w).";
 
@@ -91,6 +95,134 @@ fn blocked_tries_name_each_rule_with_an_example() {
         "{detail}"
     );
     assert!(tip.contains("backend/src/guard.rs"), "{tip}");
+}
+
+/// A tester's log with `calls` commands, of which the first ones fail as said.
+fn failing(calls: usize, failures: &[(&str, &str)]) -> Vec<Value> {
+    let mut rows = vec![init()];
+    for n in 0..calls {
+        let id = n.to_string();
+        let (command, said) = failures.get(n).copied().unwrap_or(("ls", ""));
+        rows.push(used(&id, "Bash", &json!({"command": command})));
+        if !said.is_empty() {
+            rows.push(broke(&id, said));
+        }
+    }
+    rows
+}
+
+#[test]
+fn failed_commands_are_named_by_kind_with_an_example() {
+    let gone = "Exit code 1\n(eval):cd:1: no such file or directory: Midas";
+    let none = "Exit code 1\n(eval):1: no matches found: *.rs";
+    let mut rows = failing(
+        20,
+        &[
+            ("grep x *.rs", none),
+            ("cd Midas", gone),
+            ("cd Midas && ls", gone),
+            ("cd Midas && pwd", gone),
+            ("make", "Exit code 2\nboom"),
+        ],
+    );
+    rows.push(used("b", "Bash", &json!({"command": "git push"})));
+    rows.push(blocked("b", GIT));
+    rows.push(broke("unknown", none));
+    rows.push(good());
+    let found = tips(&[("tester", rows)]);
+    let (detail, _) = finding(&found, "% of the tester's commands failed").unwrap();
+    assert_eq!(
+        detail,
+        "6 of 21, most of them on T. 3 × a folder that is not there, such as \"cd Midas\"; \
+         2 × a file pattern without a match, such as \"grep x *.rs\"; 1 × other, such as \"make\"."
+    );
+    assert!(finding(&found, "tried").is_none(), "one try is no finding");
+}
+
+#[test]
+fn a_failure_without_its_call_has_no_example_and_a_long_one_is_cut() {
+    let long = "x".repeat(100);
+    let mut rows = failing(20, &[(long.as_str(), "boom")]);
+    rows.push(broke("unknown", "cd: a: No such file or directory"));
+    rows.push(good());
+    let found = tips(&[("tester", rows)]);
+    let (detail, _) = finding(&found, "commands failed").unwrap();
+    let cut = format!("1 × other, such as \"{}…\"", "x".repeat(80));
+    assert!(detail.contains(&cut), "{detail}");
+    assert!(
+        detail.ends_with("1 × a folder that is not there."),
+        "{detail}"
+    );
+}
+
+#[test]
+fn each_kind_of_failure_is_told_apart() {
+    for (said, kind) in [
+        (
+            "Exit code 1\n(eval):cd:1: no such file or directory: Midas",
+            "a folder that is not there",
+        ),
+        (
+            "fatal: cannot change to 'Midas': No such file or directory",
+            "a folder that is not there",
+        ),
+        (
+            "(eval):1: no matches found: *.rs",
+            "a file pattern without a match",
+        ),
+        (
+            "File content (285.1KB) exceeds maximum allowed size (256KB).",
+            "a file too large to read whole",
+        ),
+        (
+            "cat: a.txt: No such file or directory",
+            "a file that is not there",
+        ),
+        ("File does not exist.", "a file that is not there"),
+        ("sh: foo: command not found", "a program that is not there"),
+        (
+            "Command timed out after 2m 0.0s",
+            "a command that took too long",
+        ),
+        (
+            "String to replace not found in file.",
+            "an edit that did not fit the file",
+        ),
+        (
+            "File has not been read yet. Read it first before writing to it.",
+            "an edit that did not fit the file",
+        ),
+        (
+            "Permission to use Bash with command ls has been denied.",
+            "a call that was not permitted",
+        ),
+        (
+            "Cancelled: parallel tool call Bash(ls) errored",
+            "a call given up because one beside it failed",
+        ),
+    ] {
+        let found = tips(&[("tester", failing(20, &[("a", said), ("b", said)]))]);
+        let (detail, _) = finding(&found, "commands failed").unwrap();
+        let part = format!("2 × {kind}, such as \"a\".");
+        assert!(detail.ends_with(&part), "{said}: {detail}");
+    }
+}
+
+#[test]
+fn words_in_the_middle_of_a_long_output_do_not_name_the_kind() {
+    let said = format!("{0}command not found{0}", "x".repeat(600));
+    let found = tips(&[("tester", failing(20, &[("a", &said), ("b", &said)]))]);
+    let (detail, _) = finding(&found, "commands failed").unwrap();
+    assert!(detail.contains("2 × other"), "{detail}");
+}
+
+#[test]
+fn few_calls_or_few_failures_give_no_finding() {
+    let boom = [("a", "boom"); 3];
+    for rows in [failing(19, &boom), failing(50, &boom)] {
+        let found = tips(&[("tester", rows)]);
+        assert!(finding(&found, "commands failed").is_none(), "{found:?}");
+    }
 }
 
 #[test]

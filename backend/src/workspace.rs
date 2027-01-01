@@ -2,7 +2,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::config::{Ctx, DEV, Slot};
-use crate::envs::{self, Failures, Files, Services, Stack};
+use crate::envs::{self, Failures, Files, Services, Stack, StartError};
 use crate::os;
 use crate::process::{Res, hold};
 use crate::state::Env;
@@ -24,7 +24,7 @@ pub trait Workspace: Send + Sync {
     fn checks(&self, env: &Env, cancelled: &(dyn Fn() -> bool + Sync)) -> Res<Failures>;
     /// Whether what a build runs on is installed. An agent cannot repair that.
     fn ready(&self, env: &Env) -> Res<()>;
-    fn stack(&self, env: &Env, slot: Slot) -> Res<Arc<dyn Services>>;
+    fn stack(&self, env: &Env, slot: Slot) -> Result<Arc<dyn Services>, StartError>;
     fn ai_spend(&self, env: &Env) -> Res<f64>;
     /// A desktop alert. Each one replaces the last, so they never pile up.
     fn notify(&self, text: &str);
@@ -99,7 +99,7 @@ impl Workspace for Real {
     fn ready(&self, env: &Env) -> Res<()> {
         envs::ready(&self.ctx, env)
     }
-    fn stack(&self, env: &Env, slot: Slot) -> Res<Arc<dyn Services>> {
+    fn stack(&self, env: &Env, slot: Slot) -> Result<Arc<dyn Services>, StartError> {
         Ok(Arc::new(Stack::start(&self.ctx, env, slot)?))
     }
     fn ai_spend(&self, env: &Env) -> Res<f64> {

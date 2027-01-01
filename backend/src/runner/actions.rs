@@ -1,4 +1,5 @@
 //! What the page can do. Each action returns the reason if it is not possible.
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -7,8 +8,9 @@ use serde_json::{Value, json};
 use super::choose::Refused;
 use super::{Dev, Held, IDLE, Runner};
 use crate::config::{DEV, TRY};
+use crate::envs::{Services, StartError};
 use crate::os;
-use crate::process::{Proc, Res, detach};
+use crate::process::{EnvError, Proc, Res, detach};
 use crate::services;
 use crate::util::{capital, field, head, now, strings, tail, truthy, which};
 
@@ -16,6 +18,7 @@ use crate::util::{capital, field, head, now, strings, tail, truthy, which};
 type Job = Box<dyn FnOnce() -> Res<(bool, String)> + Send>;
 
 const NOT_NOW: &str = "That is not possible right now.";
+const BEING_PUSHED: &str = "It is being pushed. Wait a moment.";
 /// The longest notes a task keeps, in characters. The box on the page stops at the same number.
 const MEMO_MAX: usize = 20_000;
 
@@ -63,7 +66,9 @@ impl Runner {
                 std::thread::spawn(move || me.shutdown());
             }
             ("answer", _) if !text.is_empty() => {
-                answered_question(c, &field(d, "id"), &text)?;
+                if let Some(why) = answered_question(c, &field(d, "id"), &text)? {
+                    return Ok(Some(why));
+                }
             }
             ("message", Some(f)) if !text.is_empty() => {
                 let agent = d["agent"].as_str().ok_or("no agent was named")?.to_string();
@@ -172,7 +177,7 @@ impl Runner {
             ("revise", Some(f)) if !text.is_empty() => {
                 if c.f(f).git.busy {
                     // a push may be merging in its folder
-                    return Ok(Some("It is being pushed. Wait a moment.".into()));
+                    return Ok(Some(BEING_PUSHED.into()));
                 }
                 c.revise(f, &text);
             }
@@ -211,8 +216,7 @@ impl Runner {
             ("services" | "act" | "switch", f) => return Ok(self.manage(c, &kind, d, f)),
             ("open", f) => return Ok(self.open(c, &field(d, "what"), f)),
             ("try", Some(f)) if c.f(f).env.is_some() && !self.ctx.project.services.is_empty() => {
-                let (me, f) = (self.clone(), f.to_string());
-                std::thread::spawn(move || me.try_build(&f));
+                return Ok(self.try_it(c, f));
             }
             ("untry", _) => {
                 if let Some((_, stack)) = c.trying.take() {
@@ -404,7 +408,28 @@ impl Runner {
         detach(run).err().map(|e| format!("{name}: {e}"))
     }
 
-    fn try_build(&self, fid: &str) {
+    /// Refuses a second start: all try-outs share the same ports.
+    fn try_it(self: &Arc<Self>, c: &mut Held, fid: &str) -> Refused {
+        if let Some((id, _)) = &c.starting {
+            return Some(if id == fid {
+                "It is starting already.".into()
+            } else {
+                format!("{id} is starting now. Wait until it is ready.")
+            });
+        }
+        let (me, id) = (self.clone(), fid.to_string());
+        // It waits for the lock that is held here, so it cannot be done before it is noted.
+        if let Err(e) = std::thread::Builder::new().spawn(move || me.try_build(&id)) {
+            return Some(format!("It could not be started: {e}."));
+        }
+        let round = c.f(fid).round;
+        c.starting = Some((fid.into(), round));
+        c.try_failed.remove(fid);
+        None
+    }
+
+    /// Ends the try-out that runs and starts this task's.
+    fn start_try(&self, fid: &str) -> Result<Arc<dyn Services>, StartError> {
         let old = {
             let mut c = self.lock();
             let old = c.trying.take();
@@ -414,13 +439,20 @@ impl Runner {
         if let Some((_, stack)) = old {
             stack.stop();
         }
-        let Some(env) = self.read(fid, |f| f.env.clone()) else {
-            return;
-        };
-        let started = self
-            .restore(fid, &env)
-            .and_then(|()| self.ws.stack(&env, TRY));
+        let env = self
+            .read(fid, |f| f.env.clone())
+            .ok_or_else(|| EnvError("This task has no folder of its own.".into()))?;
+        self.restore(fid, &env)?;
+        self.ws.stack(&env, TRY)
+    }
+
+    fn try_build(&self, fid: &str) {
+        // whatever happens, "starting" has to end
+        let started = catch_unwind(AssertUnwindSafe(|| self.start_try(fid))).unwrap_or_else(|_| {
+            Err(EnvError("Midas stopped in the middle of starting it.".into()).into())
+        });
         let mut c = self.lock();
+        let begun = c.starting.take();
         match started {
             Ok(stack) => {
                 let web = stack.front();
@@ -434,7 +466,21 @@ impl Runner {
                     None => format!("{fid}: its services run now"),
                 });
             }
-            Err(e) => c.event(&format!("{fid}: could not start ({})", head(&e.0, 200))),
+            Err(e) => {
+                let why = e.to_string();
+                let f = c.f(fid);
+                // not kept when the task has moved on meanwhile
+                if f.is(&["built", "approved"]) && begun.is_some_and(|(_, round)| round == f.round)
+                {
+                    c.try_failed
+                        .insert(fid.into(), json!({"text": why, "at": now()}));
+                }
+                let first = head(why.lines().next().unwrap_or_default(), 200);
+                c.event(&format!(
+                    "{fid}: could not start ({})",
+                    first.trim_end_matches([':', '.'])
+                ));
+            }
         }
     }
 }
@@ -443,12 +489,39 @@ fn end(p: Arc<Proc>) {
     std::thread::spawn(move || p.kill());
 }
 
-fn answered_question(c: &mut Held, id: &str, text: &str) -> Result<(), String> {
-    let q =
-        c.s.questions
-            .iter_mut()
-            .find(|q| q.id == id)
-            .ok_or("that question is not there any more")?;
+/// Take the user's answer to a question. A refusal changes nothing.
+fn answered_question(c: &mut Held, id: &str, text: &str) -> Result<Refused, String> {
+    let state = &mut c.s; // the question is changed while its task is looked at
+    let q = state
+        .questions
+        .iter_mut()
+        .find(|q| q.id == id)
+        .ok_or("that question is not there any more")?;
+    if q.state == "dropped" {
+        return Ok(Some(
+            "That question was dropped, so it needs no answer any more.".into(),
+        ));
+    }
+    // an answer that was given already is changed, not given for the first time
+    if ["auto", "answered"].contains(&q.state.as_str()) {
+        let changeable = [
+            "ready", "waiting", "building", "paused", "built", "failed", "approved",
+        ];
+        let Some(f) = state.features.get(&q.feature).filter(|f| f.is(&changeable)) else {
+            return Ok(Some(
+                "This task is finished or not being built here, so its answers cannot be changed any more."
+                    .into(),
+            ));
+        };
+        if f.git.busy {
+            return Ok(Some(BEING_PUSHED.into()));
+        }
+        if q.answer.as_deref() == Some(text) {
+            return Ok(Some(
+                "That is already the answer, so nothing was changed.".into(),
+            ));
+        }
+    }
     let was = std::mem::replace(&mut q.state, "answered".into());
     q.answer = Some(text.into());
     let (fid, question) = (q.feature.clone(), q.question.clone());
@@ -468,5 +541,5 @@ fn answered_question(c: &mut Held, id: &str, text: &str) -> Result<(), String> {
         }
     }
     c.event(&format!("{fid}: you answered a question"));
-    Ok(())
+    Ok(None)
 }

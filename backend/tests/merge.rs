@@ -83,6 +83,7 @@ impl World {
             for (f, t) in [
                 ("a.txt", "1\n"),
                 ("old.txt", "x\n"),
+                ("long.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n"),
                 (".gitignore", ".env\n"),
             ] {
                 fs::write(w.join(f), t).unwrap();
@@ -803,6 +804,42 @@ fn the_agent_hears_what_is_still_wrong() {
         "{asked:?}"
     );
     assert!(asked[2].contains("bad line"), "{asked:?}");
+}
+
+#[test]
+fn the_agent_is_told_where_the_conflicts_are() {
+    let w = World::new();
+    w.write("long.txt", "1\nours\n3\n4\n5\n6\n7\nours\n9\n");
+    w.commit(&["naïve new.py"], "feat(x): do it");
+    w.act("approve", json!({}));
+    w.colleague("long.txt", "1\ntheirs\n3\n4\n5\n6\n7\ntheirs\n9\n");
+    let answer = |n: usize, text: &str| {
+        let files = json!({"long.txt": text}).to_string();
+        fs::write(w.d.join(format!("settle-{n}")), files).unwrap();
+    };
+    // the first answer settles only the first conflict
+    answer(
+        1,
+        "1\nboth\n3\n4\n5\n6\n7\n<<<<<<< HEAD\nours\n||||||| base\n8\n=======\ntheirs\n>>>>>>> new\n9\n",
+    );
+    answer(2, "1\nboth\n3\n4\n5\n6\n7\nboth\n9\n");
+    w.push(&[BACKEND]);
+    assert!(w.f().git.error.is_empty(), "{:?}", w.f().git.error);
+    let asked = w.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    for part in [
+        "- `long.txt`\\n  Conflicts at lines 2-8, 14-20\\n",
+        "from the bottom up",
+        "one file at a time",
+        "cannot be read whole",
+    ] {
+        assert!(asked[0].contains(part), "{part}: {}", asked[0]);
+    }
+    assert!(
+        asked[1].contains("- `long.txt`\\n  Conflicts at lines 8-14\\n"),
+        "{}",
+        asked[1]
+    );
 }
 
 #[test]

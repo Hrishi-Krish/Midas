@@ -10,11 +10,13 @@ use crate::util::{home, which};
 
 #[cfg(unix)]
 pub use unix::{
-    awake, end_group, free_disk, group, link, listen_for_quit, may_run, private, replace, started,
+    awake, booted, end_group, free_disk, group, link, listen_for_quit, may_run, private, replace,
+    started,
 };
 #[cfg(windows)]
 pub use windows::{
-    awake, end_group, free_disk, group, link, listen_for_quit, may_run, private, replace, started,
+    awake, booted, end_group, free_disk, group, link, listen_for_quit, may_run, private, replace,
+    started,
 };
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -485,7 +487,7 @@ mod unix {
     use std::process::Command;
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicI32, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use super::Quit;
 
@@ -569,6 +571,34 @@ mod unix {
         START.elapsed().as_secs_f64()
     }
 
+    /// When the computer last started, if the system says so.
+    #[cfg(target_os = "macos")]
+    pub fn booted() -> Option<SystemTime> {
+        // SAFETY: a timeval is plain numbers. The call writes at most `size` bytes into it, and it is
+        // only read when the call says that it did.
+        let secs = unsafe {
+            let mut at: libc::timeval = std::mem::zeroed();
+            let mut size = size_of::<libc::timeval>();
+            let done = libc::sysctlbyname(
+                c"kern.boottime".as_ptr(),
+                (&raw mut at).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            ) == 0;
+            (done && at.tv_sec > 0).then_some(at.tv_sec)
+        }?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(secs).ok()?))
+    }
+
+    /// When the computer last started, if the system says so.
+    #[cfg(not(target_os = "macos"))]
+    pub fn booted() -> Option<SystemTime> {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let secs = stat.lines().find_map(|l| l.strip_prefix("btime "))?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs.trim().parse().ok()?))
+    }
+
     /// These sizes are 32 bits wide on macOS and 64 on Linux.
     fn size(n: impl Into<u64>) -> u64 {
         n.into()
@@ -594,6 +624,7 @@ mod windows {
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, SystemTime};
 
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, WAIT_TIMEOUT};
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -604,7 +635,9 @@ mod windows {
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetProcessTimes, OpenProcess,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
-    use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+    use windows_sys::Win32::System::WindowsProgramming::{
+        QueryInterruptTime, QueryUnbiasedInterruptTime,
+    };
     use windows_sys::core::BOOL;
 
     use super::Quit;
@@ -699,6 +732,15 @@ mod windows {
         t as f64 / 1e7 // it counts in units of 100 ns
     }
 
+    /// When the computer last started, if the system says so.
+    pub fn booted() -> Option<SystemTime> {
+        let mut t = 0u64;
+        // SAFETY: the call only writes one number, to a place that is ours.
+        unsafe { QueryInterruptTime(&raw mut t) };
+        // Units of 100 ns since the start, time asleep included.
+        SystemTime::now().checked_sub(Duration::from_micros(t / 10))
+    }
+
     pub fn free_disk(dir: &Path) -> Option<u64> {
         let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
         let mut free = 0;
@@ -717,6 +759,8 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
 
     #[test]
@@ -756,7 +800,7 @@ mod tests {
         fs::create_dir_all(a.join("in")).unwrap();
         fs::write(a.join("in/x"), "1").unwrap();
         link(Path::new("in/x"), &a.join("l")).unwrap();
-        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let file = OpenOptions::new()
             .append(true)
             .open(a.join("in/x"))
@@ -776,6 +820,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let passed = awake() - before;
         assert!((0.19..5.0).contains(&passed), "{passed} seconds");
+    }
+
+    #[test]
+    fn the_last_start_of_the_computer_is_known() {
+        let (first, second) = (booted().unwrap(), booted().unwrap());
+        assert!(first < SystemTime::now());
+        let apart = second
+            .duration_since(first)
+            .unwrap_or_else(|e| e.duration());
+        assert!(apart < Duration::from_secs(5), "{apart:?}");
     }
 
     #[test]
