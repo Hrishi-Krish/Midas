@@ -16,6 +16,10 @@ pub trait Workspace: Send + Sync {
     fn changed(&self, env: &Env, whole: bool) -> Res<Files>;
     fn discard(&self, env: &Env) -> Res<bool>;
     fn slim(&self, env: &Env);
+    /// Whether copied dependencies are gone that the user's checkout still has.
+    fn lacks(&self, env: &Env) -> bool;
+    /// Copies them again. What is there stays as it is.
+    fn restore(&self, env: &Env) -> Res<()>;
     fn commit(&self, env: &mut Env, message: &str) -> Res<()>;
     fn checks(&self, env: &Env, cancelled: &(dyn Fn() -> bool + Sync)) -> Res<Failures>;
     /// Whether what a build runs on is installed. An agent cannot repair that.
@@ -79,6 +83,12 @@ impl Workspace for Real {
     }
     fn slim(&self, env: &Env) {
         envs::slim(&self.ctx, env);
+    }
+    fn lacks(&self, env: &Env) -> bool {
+        envs::lacks(&self.ctx, env)
+    }
+    fn restore(&self, env: &Env) -> Res<()> {
+        envs::restore(&self.ctx, env)
     }
     fn commit(&self, env: &mut Env, message: &str) -> Res<()> {
         envs::commit(env, message)

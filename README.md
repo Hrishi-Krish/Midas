@@ -138,7 +138,7 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - The number on the tab is everything that needs you: gold when work is held up. Desktop alerts come only when work is held up and can be switched off in *Settings*. When every remaining task waits for another one to be reviewed or merged, one alert names the task that holds up the most others.
 - **The crew**: one small figure per agent. Open eyes and moving: working. Closed eyes: on standby. A raised "!": it needs you. Every agent takes messages; one that is resting reads yours at its next turn.
 - **Approving a brainstorm**: the summary says what will be built, the features and screens, and everything new or changed. *Approve* starts the plan. *Send back with my reply* returns it with your changes or question, and it comes to you again. No reply is never taken as a yes: after 30 minutes the task is set aside and other work goes on, until three summaries wait (*Summaries that may wait for you* under Settings). Time while the computer sleeps does not count.
-- **Questions**: click an option or type a reply. After 30 minutes the recommendation is used, or the task is set aside if going ahead would be unsafe. Time while the computer sleeps does not count.
+- **Questions**: click an option or type a reply. After 30 minutes the recommendation is used, or the task is set aside if going ahead would be unsafe. Time while the computer sleeps does not count. *Change this answer*, under the questions on a task's page, changes an answer later, also one that was used without you. A finished task then gets another round.
 - **Write a report**, beside *History* on the *Latest* card, makes a short text for a stand-up or a chat: merged, finished, in progress, held up, next, and the cost, since today, yesterday (Friday on a Monday) or for the last 7 days. Edit it, then copy it. It is sent nowhere.
 
 **Ask or change**, on a task's page:
@@ -165,7 +165,7 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - **Edit** on a task's page changes its priority and what it waits for until the task is finished, and its title and text until agents have read them. Tasks that would wait for each other are refused. The requirements file is not changed.
 - **Duplicate** opens the *Add a task* window filled in from that task.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
-- The message after approving, marking as merged and deleting offers **Undo**. A deleted task that was in the queue goes back to its place there, also with *Restore*. A task deleted while it was being built comes back On hold.
+- The message after approving, marking as merged and deleting offers **Undo**. A deleted task that was in the queue goes back to its place there, also with *Restore*. A task deleted while it was being built comes back On hold. Marking a task as merged removes the dependencies copied into its folder. If you reopen it, they are copied again from your checkout before it is next worked on, tried or switched to.
 - *Try it* starts a finished build on ports of its own, so it does not disturb yours. The card and the task's page show *Starting* until it is ready. One task starts at a time. If it fails, the reason and the last lines of the service's log stand there, with *Try again*.
 
 **Saving the work**, on a task's page under *Save the work*

@@ -423,15 +423,6 @@ impl Core {
                 f.git.error.clear();
                 by_hand_now(f);
                 self.event(&format!("{fid}: marked by you as merged to development"));
-                if let Some(env) = self
-                    .f(fid)
-                    .env
-                    .clone()
-                    .filter(|_| self.s.active.as_deref() != Some(fid))
-                {
-                    let ws = self.ws.clone();
-                    std::thread::spawn(move || ws.slim(&env));
-                }
             }
             // the Undo of a message: only the step it was shown for
             "reopen" if !field(d, "undo").is_empty() && field(d, "undo") != st => {
@@ -679,6 +670,9 @@ impl Core {
     }
 
     /// Feedback on a feature: finished ones get another round, running ones hear it straight away.
+    /// Otherwise it goes with a summary that waits, joins the change round that is not planned yet,
+    /// is left for an agent that still reads its mail, or waits for the next round. A task that has
+    /// not begun gets it as a note.
     pub(super) fn revise(&mut self, fid: &str, text: &str) {
         if self.f(fid).status == "building" {
             let keys: Vec<super::Key> = self
@@ -697,23 +691,31 @@ impl Core {
                 return;
             }
         }
-        let f = self.fm(fid);
-        if f.is(&["ready", "paused"])
-            && f.round > 0
-            && f.plan(f.round).is_none()
-            && !f.feedback.is_empty()
-        {
-            // the change round it joins has not been planned yet
-            if let Some(last) = f.feedback.last_mut() {
-                last.push('\n');
-                last.push_str(text);
-            }
-        } else if f.waiting().is_some() {
+        if self.f(fid).waiting().is_some() {
             self.answer_gate(fid, false, text);
-        } else if f.is(&["built", "failed", "building", "paused", "ready", "approved"])
-            && f.steps.contains_key("spec")
+            return;
+        }
+        let hears = self.hears(fid);
+        let f = self.fm(fid);
+        let unplanned = f.round > 0 && f.plan(f.round).is_none();
+        // once the planner's step has begun, the text it was given is fixed
+        let begun = f.pending.contains_key(&format!("plan-{}", f.round));
+        let joins = unplanned && !begun && !f.next_round && f.is(&["ready", "paused", "waiting"]);
+        if let Some(last) = f.feedback.last_mut().filter(|_| joins) {
+            join(last, text);
+        } else if let Some(agent) = hears {
+            f.mail.entry(agent.into()).or_default().push(text.into());
+        } else if f.is(&[
+            "built", "failed", "building", "paused", "ready", "approved", "waiting",
+        ]) && (f.steps.contains_key("spec")
+            || f.status == "building" && f.agents.contains_key("brainstorm"))
         {
-            f.feedback.push(text.into());
+            // the planner is given only the last text, so what waits for one round is one text
+            let lined_up = f.next_round || f.status == "failed" && unplanned;
+            match f.feedback.last_mut().filter(|_| lined_up) {
+                Some(last) => join(last, text),
+                None => f.feedback.push(text.into()),
+            }
             f.next_round = true; // a running or paused feature takes this up once it is built
             if f.is(&["built", "failed", "approved"]) {
                 self.start_round(fid);
@@ -721,6 +723,46 @@ impl Core {
         } else {
             f.note = format!("{}\nUser: {text}", f.note).trim().into();
         }
+    }
+
+    /// The agent that reads its mail before it goes on, so that no other round is needed.
+    fn hears(&self, fid: &str) -> Option<&'static str> {
+        let f = self.f(fid);
+        // a summary that was sent back and is not reworked yet
+        let back = f
+            .gate
+            .as_ref()
+            .filter(|g| g.answer.as_deref() == Some("change"))
+            .and_then(|g| match g.step.as_str() {
+                "brainstorm" => Some(("brainstorm", format!("spec-{}", g.n + 1))),
+                "plan" => Some(("planner", format!("plan-{}-{}", f.round, g.n + 1))),
+                _ => None,
+            });
+        let sent_back = back.is_some();
+        let (agent, step) = match back {
+            Some(x) => x,
+            None if f.round == 0 && !f.steps.contains_key("spec") => ("brainstorm", "spec".into()),
+            None if f.plan(f.round).is_none() => ("planner", format!("plan-{}", f.round)),
+            None => return None,
+        };
+        let brainstorm = agent == "brainstorm";
+        if brainstorm && !f.agents.contains_key(agent) {
+            return None; // not begun: its first prompt has the note
+        }
+        let begun = f.pending.contains_key(&step);
+        // its answers have not been sent to it yet
+        let asks = self
+            .s
+            .questions
+            .iter()
+            .any(|q| q.feature == fid && q.agent == agent && panel::open(&q.state));
+        match f.status.as_str() {
+            "ready" | "paused" | "waiting" => brainstorm || sent_back || asks || !begun,
+            "building" => asks || !begun,
+            "failed" => !f.steps.contains_key("spec"),
+            _ => false,
+        }
+        .then_some(agent)
     }
 
     /// Do a finished step, and everything after it, again. Code already written stays; the agents continue from it.
@@ -768,6 +810,12 @@ impl Core {
         self.event(&format!("{fid}: you sent it back to the {step}"));
         None
     }
+}
+
+/// Add the user's words to a text that waits to be read, on a line of their own.
+fn join(to: &mut String, text: &str) {
+    to.push('\n');
+    to.push_str(text);
 }
 
 #[cfg(test)]

@@ -104,6 +104,11 @@ pub struct Scripted {
     pub bad: Mutex<Vec<Failures>>,
     /// Runs before each check.
     pub before_checks: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Runs at the start of each removal of the dependencies.
+    pub before_slim: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// "removed" or "copied", each time that really happens to the folder `deps` of a task.
+    /// Only with the file `own-deps` is there anything to remove or copy.
+    pub deps: Mutex<Vec<&'static str>>,
     /// Runs before services are started; its error is the start's.
     pub before_stack: Mutex<Option<BeforeStack>>,
     /// How the next starts of the services end; `None` is a start that works. None left: they all work.
@@ -119,9 +124,16 @@ impl Scripted {
             alerts: Mutex::default(),
             bad: Mutex::default(),
             before_checks: Mutex::new(None),
+            before_slim: Mutex::new(None),
+            deps: Mutex::default(),
             before_stack: Mutex::new(None),
             starts: Mutex::default(),
         })
+    }
+    fn copy(ws: &Path) -> Res<()> {
+        fs::create_dir_all(ws.join("deps"))?;
+        fs::write(ws.join("deps/x"), "x")?;
+        Ok(())
     }
     pub fn fail(&self, name: &str, line: &str) {
         self.bad
@@ -143,6 +155,9 @@ impl Workspace for Scripted {
     fn create(&self, fid: &str, slug: &str, _: Option<&str>) -> Res<Env> {
         let ws = self.d.join(fid);
         fs::create_dir_all(&ws)?;
+        if self.d.join("own-deps").exists() {
+            Self::copy(&ws)?;
+        }
         let bases: IndexMap<String, String> = REPOS
             .iter()
             .map(|r| (r.to_string(), "c0".to_string()))
@@ -173,7 +188,30 @@ impl Workspace for Scripted {
     fn discard(&self, _: &Env) -> Res<bool> {
         Ok(true)
     }
-    fn slim(&self, _: &Env) {}
+    fn slim(&self, env: &Env) {
+        if let Some(f) = self.before_slim.lock().unwrap().as_mut() {
+            f();
+        }
+        let deps = Path::new(&env.ws).join("deps");
+        if self.d.join("own-deps").exists() && deps.exists() {
+            fs::remove_dir_all(deps).unwrap();
+            self.deps.lock().unwrap().push("removed");
+        }
+    }
+    fn lacks(&self, env: &Env) -> bool {
+        self.d.join("own-deps").exists() && !Path::new(&env.ws).join("deps").exists()
+    }
+    fn restore(&self, env: &Env) -> Res<()> {
+        if !self.lacks(env) {
+            return Ok(());
+        }
+        if self.d.join("no-space").exists() {
+            return Err(EnvError("No space left on device.".into()));
+        }
+        Self::copy(Path::new(&env.ws))?;
+        self.deps.lock().unwrap().push("copied");
+        Ok(())
+    }
     fn commit(&self, _: &mut Env, _: &str) -> Res<()> {
         Ok(())
     }
@@ -253,7 +291,15 @@ impl Workspace for OnlyGit {
     fn discard(&self, env: &Env) -> Res<bool> {
         self.0.discard(env)
     }
-    fn slim(&self, _: &Env) {}
+    fn slim(&self, env: &Env) {
+        self.0.slim(env);
+    }
+    fn lacks(&self, env: &Env) -> bool {
+        self.0.lacks(env)
+    }
+    fn restore(&self, env: &Env) -> Res<()> {
+        self.0.restore(env)
+    }
     fn commit(&self, env: &mut Env, message: &str) -> Res<()> {
         envs::commit(env, message)
     }

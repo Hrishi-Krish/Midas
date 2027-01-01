@@ -682,6 +682,10 @@ impl Feature {
     pub fn here(&self) -> bool {
         self.env.as_ref().is_some_and(Env::exists)
     }
+    /// Whether its folder should hold the copied dependencies. They are removed after a merge.
+    pub fn keeps_copies(&self) -> bool {
+        !self.is(&["merged", "deleted"])
+    }
     pub fn work(&self) -> PathBuf {
         PathBuf::from(
             self.work
@@ -767,7 +771,7 @@ pub fn keep_newest(events: &mut Vec<String>) {
 /// Which step a stage belongs to.
 pub fn stage_step(text: &str) -> &'static str {
     let steps: [(&regex::Regex, &str); 13] = [
-        (re!(r"^setting up"), "setup"),
+        (re!(r"^(setting up|copying its dependencies)"), "setup"),
         (re!(r"^waiting for your OK"), "you"),
         (re!(r"^(re)?(working the )?brainstorm"), "brainstorm"),
         (re!(r"^(changing the )?plan"), "plan"),
@@ -1026,6 +1030,7 @@ mod tests {
     #[test]
     fn stages_belong_to_steps() {
         for (text, step) in [
+            ("copying its dependencies back", "setup"),
             ("brainstorm (Opus)", "brainstorm"),
             ("reworking the brainstorm (Opus)", "brainstorm"),
             ("changing the plan (Opus)", "plan"),

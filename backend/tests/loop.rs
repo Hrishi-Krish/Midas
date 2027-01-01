@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::time::Duration;
 
@@ -2183,6 +2183,284 @@ fn message_to_idle_agent_waits_for_its_turn() {
     assert!(w.told("tester")[0].contains("check mobile"));
 }
 
+// ---- changing an answer ----
+/// A question of this task that was answered with A without the user.
+fn answered(w: &World, id: &str) {
+    let mut q = waiting_question(id, "auto", 0.0);
+    (q.feature, q.answer) = (F.into(), Some("A".into()));
+    w.r.lock().s.questions.push(q);
+}
+
+fn answer(w: &World, id: &str, text: &str) -> Option<String> {
+    w.act("answer", json!({"id": id, "text": text}))
+}
+
+fn question_now(w: &World, id: &str) -> (String, Option<String>) {
+    let c = w.r.lock();
+    let q = c.s.questions.iter().find(|q| q.id == id).unwrap();
+    (q.state.clone(), q.answer.clone())
+}
+
+/// Every message to an agent, in full, that holds this.
+fn prompts(w: &World, part: &str) -> Vec<String> {
+    lines(&w.d.join("told.log"))
+        .iter()
+        .filter_map(|x| x["msg"].as_str())
+        .filter(|x| x.contains(part))
+        .map(String::from)
+        .collect()
+}
+
+const CHANGE_ROUND: &str = "The user now asks for this change";
+
+#[test]
+fn changing_an_automatic_answer_starts_a_round_that_names_it() {
+    let mut w = World::new();
+    w.quiet();
+    w.ctx.set(|c| c.reply_minutes = 0.01);
+    w.flag("ask-brainstorm");
+    w.ok("start", json!({}));
+    w.done("built");
+    assert!(w.report().contains("Went with: A"));
+    let id = w.r.lock().s.questions[0].id.clone();
+    assert_eq!(answer(&w, &id, "B"), None);
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    let asked = prompts(&w, CHANGE_ROUND);
+    assert!(
+        asked[0].contains("Question: A or B? New answer: B"),
+        "{asked:?}"
+    );
+    assert_eq!(question_now(&w, &id), ("answered".into(), Some("B".into())));
+    assert!(!w.report().contains("Went with: A"));
+}
+
+#[test]
+fn the_answer_already_given_or_an_empty_one_changes_nothing() {
+    let w = World::planned();
+    w.edit(|f| f.status = "built".into());
+    answered(&w, "q");
+    says(answer(&w, "q", "A"), "already the answer");
+    assert!(answer(&w, "q", "").is_some());
+    let f = w.f();
+    assert_eq!((f.round, f.feedback.len(), f.note.as_str()), (0, 0, ""));
+    assert_eq!(question_now(&w, "q"), ("auto".into(), Some("A".into())));
+}
+
+#[test]
+fn a_finished_task_keeps_its_answers() {
+    let w = World::planned();
+    answered(&w, "q");
+    for status in [
+        "merged",
+        "deleted",
+        "already_done",
+        "skipped",
+        "in_progress",
+    ] {
+        w.edit(|f| f.status = status.into());
+        says(answer(&w, "q", "B"), "finished or not being built");
+        assert_eq!(question_now(&w, "q"), ("auto".into(), Some("A".into())));
+        assert_eq!(w.f().note, "", "{status}");
+    }
+}
+
+#[test]
+fn an_answer_is_not_changed_during_a_push_or_after_it_was_dropped() {
+    let w = World::planned();
+    w.edit(|f| (f.status, f.git.busy) = ("built".into(), true));
+    answered(&w, "q");
+    says(answer(&w, "q", "B"), "being pushed");
+    assert_eq!(question_now(&w, "q"), ("auto".into(), Some("A".into())));
+    w.edit(|f| f.git.busy = false);
+    w.r.lock().s.questions[0].state = "dropped".into();
+    says(answer(&w, "q", "B"), "was dropped");
+    assert_eq!(question_now(&w, "q"), ("dropped".into(), Some("A".into())));
+}
+
+#[test]
+fn two_changes_on_a_built_task_reach_the_planner_in_one_round() {
+    let mut w = World::new();
+    w.quiet();
+    w.ok("start", json!({}));
+    w.done("built");
+    act(&w.r, json!({"action": "pause"}));
+    answered(&w, "one");
+    answered(&w, "two");
+    assert_eq!(answer(&w, "one", "first"), None);
+    assert_eq!(answer(&w, "two", "second"), None);
+    act(&w.r, json!({"action": "resume"}));
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    let asked = prompts(&w, CHANGE_ROUND);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("New answer: first") && asked[0].contains("New answer: second"));
+    assert!(!w.f().next_round);
+}
+
+#[test]
+fn two_changes_on_a_paused_task_wait_for_the_same_round() {
+    let mut w = World::new();
+    w.held("FE-1");
+    answered(&w, "one");
+    answered(&w, "two");
+    assert_eq!(answer(&w, "one", "first"), None);
+    assert_eq!(answer(&w, "two", "second"), None);
+    assert_eq!(w.f().feedback.len(), 1);
+    w.ok("start", json!({}));
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    let asked = prompts(&w, CHANGE_ROUND);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("New answer: first") && asked[0].contains("New answer: second"));
+    assert!(!w.f().next_round);
+}
+
+#[test]
+fn a_working_agent_hears_a_changed_answer_at_once() {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("hang-FE-1");
+    w.go("the builder", |w| w.heard_from(F, "FE-1"));
+    answered(&w, "q");
+    assert_eq!(answer(&w, "q", "B"), None);
+    w.to(F, "built");
+    let heard = fs::read_to_string(w.d.join("heard")).unwrap();
+    assert!(heard.contains("New answer: B"), "{heard}");
+    assert_eq!(w.f().round, 0);
+}
+
+#[test]
+fn a_brainstorm_on_hold_hears_a_changed_answer_when_it_goes_on() {
+    let mut w = World::new();
+    w.quiet();
+    w.flag("ask-brainstorm");
+    w.ok("start", json!({}));
+    let id = w.question();
+    w.flag("hang-brainstorm");
+    assert_eq!(answer(&w, &id, "A"), None);
+    w.go("its next turn", |w| !w.d.join("hang-brainstorm").exists());
+    w.ok("hold", json!({}));
+    w.done("paused");
+    assert_eq!(answer(&w, &id, "B"), None);
+    w.ok("start", json!({}));
+    w.done("built");
+    assert!(w.told("brainstorm")[2].contains("New answer: B"));
+    assert_eq!(w.f().round, 0);
+}
+
+/// On hold in the middle of the brainstorm's turn, with the result written as if it had just finished.
+fn held_with_result(w: &mut World, step: &str, result: &Value) {
+    w.go("the agent at work", |w| {
+        w.f().pending.get(step).is_some_and(|p| p.sent) && !w.d.join("hang-brainstorm").exists()
+    });
+    w.ok("hold", json!({}));
+    w.done("paused");
+    let out = w.f().work().join("out/brainstorm.json");
+    fs::write(out, result.to_string()).unwrap();
+}
+
+#[test]
+fn a_finished_result_does_not_hide_a_changed_answer() {
+    for result in [
+        json!({"status": "done", "verdict": "build", "summary": "old"}),
+        json!({"status": "failed", "summary": "old"}),
+    ] {
+        let mut w = World::new();
+        w.quiet();
+        w.flag("hang-brainstorm");
+        w.ok("start", json!({}));
+        held_with_result(&mut w, "spec", &result);
+        answered(&w, "q");
+        assert_eq!(answer(&w, "q", "B"), None);
+        w.ok("start", json!({}));
+        w.done("built");
+        let told = w.told("brainstorm");
+        assert!(told.last().unwrap().contains("New answer: B"), "{result}");
+        assert_eq!(told.len(), 2, "{result}");
+        let f = w.f();
+        assert!(!f.mail.contains_key("brainstorm"), "{result}");
+        assert_eq!((f.round, f.next_round), (0, false), "{result}");
+    }
+}
+
+#[test]
+fn a_finished_rework_of_a_summary_does_not_hide_a_changed_answer() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.stops = vec!["brainstorm".into()]);
+    w.quiet();
+    w.ok("start", json!({}));
+    w.go("the summary", World::gated);
+    w.flag("hang-brainstorm");
+    w.ok("change", json!({"text": "why not Y?"}));
+    let result = json!({"status": "done", "verdict": "build", "summary": "old"});
+    held_with_result(&mut w, "spec-1", &result);
+    answered(&w, "q");
+    assert_eq!(answer(&w, "q", "B"), None);
+    w.ok("start", json!({}));
+    w.go("the new summary", |w| w.gated() && w.f().passed.len() == 1);
+    let told = w.told("brainstorm");
+    assert!(told.last().unwrap().contains("New answer: B"));
+    let f = w.f();
+    assert!(!f.mail.contains_key("brainstorm"));
+    assert_eq!(f.round, 0);
+}
+
+#[test]
+fn a_question_in_a_finished_result_is_kept_beside_a_changed_answer() {
+    let mut w = World::new();
+    w.quiet();
+    w.flag("hang-brainstorm");
+    w.ok("start", json!({}));
+    let result = json!({"status": "question", "questions": [{"question": "C or D?",
+        "options": ["C", "D"], "recommended": "C", "on_timeout": "recommended"}]});
+    held_with_result(&mut w, "spec", &result);
+    answered(&w, "q");
+    assert_eq!(answer(&w, "q", "B"), None);
+    w.ok("start", json!({}));
+    let open = |w: &World| {
+        let c = w.r.lock();
+        let q = c.s.questions.iter().find(|q| q.state == "open");
+        q.map(|q| q.id.clone())
+    };
+    w.go("the question", |w| open(w).is_some());
+    let id = open(&w).unwrap();
+    assert_eq!(answer(&w, &id, "D"), None);
+    w.done("built");
+    let told = w.told("brainstorm");
+    assert_eq!(told.len(), 2);
+    assert!(told[1].contains("The user says: D"), "{}", told[1]);
+    assert!(told[1].contains("New answer: B"), "{}", told[1]);
+}
+
+#[test]
+fn a_task_that_failed_in_its_brainstorm_keeps_the_change_for_it() {
+    let mut w = World::new();
+    w.quiet();
+    w.flag("budget-brainstorm");
+    w.ok("start", json!({}));
+    w.done("failed");
+    answered(&w, "q");
+    assert_eq!(answer(&w, "q", "B"), None);
+    let f = w.f();
+    assert_eq!((f.status.as_str(), f.round), ("failed", 0));
+    assert!(f.mail["brainstorm"][0].contains("New answer: B"));
+}
+
+#[test]
+fn a_summary_that_waits_goes_back_with_both_changes() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.stops = vec!["brainstorm".into()]);
+    w.go("the summary", World::gated);
+    act(&w.r, json!({"action": "pause"}));
+    answered(&w, "one");
+    answered(&w, "two");
+    assert_eq!(answer(&w, "one", "first"), None);
+    assert_eq!(answer(&w, "two", "second"), None);
+    act(&w.r, json!({"action": "resume"}));
+    w.go("the new summary", |w| w.gated() && w.f().passed.len() == 1);
+    let asked = prompts(&w, "The user read your summary");
+    assert!(asked[0].contains("New answer: first") && asked[0].contains("New answer: second"));
+    assert_eq!(w.f().round, 0);
+}
+
 #[test]
 fn old_state_is_upgraded_without_asking_again() {
     let mut w = World::new();
@@ -3348,6 +3626,136 @@ fn no_daily_limit_pause_without_one_or_while_shutting_down() {
     w.end();
     w.r.watch_day();
     assert_eq!((paused(&w), hit(&w)), (None, None));
+}
+
+// ---- the dependencies of a task that was reopened ----
+
+/// MV2-002, built, approved and marked as merged, in a world whose tasks have dependencies.
+/// The queue is left quiet, so that no other task runs.
+fn merged_with_deps() -> World {
+    let w = built_with_deps();
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    w
+}
+
+fn built_with_deps() -> World {
+    let mut w = World::new();
+    w.flag("own-deps");
+    w.quiet();
+    w.ok("start", json!({}));
+    w.done("built");
+    w
+}
+
+/// The dependencies in the task's folder.
+fn deps(w: &World) -> PathBuf {
+    w.d.join(F).join("deps/x")
+}
+
+fn copying(t: &Trail) -> bool {
+    t.text.contains("copying")
+}
+
+/// Holds up each removal until the sender is used or dropped. The receiver hears when one began.
+fn hold_removals(w: &World) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (began, heard) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *w.ws.before_slim.lock().unwrap() = Some(Box::new(move || {
+        let _ = began.send(());
+        let _ = wait.recv();
+    }));
+    (heard, go)
+}
+
+#[test]
+fn dependencies_are_back_before_a_change_round() {
+    let mut w = merged_with_deps();
+    w.go("the removal", |w| !deps(w).exists());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (at, noted) = (deps(&w), seen.clone());
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        noted.lock().unwrap().push(at.exists());
+    }));
+    w.ok("reopen", json!({}));
+    w.ok("revise", json!({"text": "make it blue"}));
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty() && seen.iter().all(|x| *x), "{seen:?}");
+    let trail = w.f().trail;
+    let copied = trail.iter().position(copying).unwrap();
+    let planned = trail.iter().rposition(|t| t.step == "plan").unwrap();
+    assert!(copied < planned, "{trail:?}");
+    w.done("built");
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    w.go("the second removal", |w| !deps(w).exists());
+}
+
+#[test]
+fn undo_waits_for_a_removal_that_is_running() {
+    let mut w = built_with_deps();
+    let (began, go) = hold_removals(&w);
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    began.recv_timeout(Duration::from_secs(10)).unwrap();
+    let planned = w.count("planner");
+    w.ok("reopen", json!({"undo": "merged"}));
+    w.ok("revise", json!({"text": "make it blue"}));
+    ms(300);
+    assert_eq!(w.count("planner"), planned);
+    go.send(()).unwrap();
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    assert!(w.count("planner") > planned);
+    assert!(deps(&w).exists());
+}
+
+#[test]
+fn a_removal_that_comes_too_late_does_nothing() {
+    let w = built_with_deps();
+    let (began, go) = hold_removals(&w);
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    began.recv_timeout(Duration::from_secs(10)).unwrap();
+    w.ok("reopen", json!({}));
+    w.ok("merged", json!({})); // its removal waits for its turn
+    w.ok("reopen", json!({}));
+    drop(go);
+    until(&w.r, "the removal", 10, || {
+        !w.ws.deps.lock().unwrap().is_empty()
+    });
+    ms(300);
+    assert_eq!(*w.ws.deps.lock().unwrap(), ["removed"]);
+}
+
+#[test]
+fn no_agent_starts_if_the_dependencies_cannot_be_copied() {
+    let mut w = merged_with_deps();
+    w.go("the removal", |w| !deps(w).exists());
+    w.flag("no-space");
+    let calls = w.calls().len();
+    w.ok("reopen", json!({}));
+    w.ok("revise", json!({"text": "make it blue"}));
+    w.done("failed");
+    let note = w.f().note;
+    assert!(
+        note.contains("could not be copied back") && note.contains("No space left"),
+        "{note}"
+    );
+    assert_eq!(w.calls().len(), calls);
+    fs::remove_file(w.d.join("no-space")).unwrap();
+    w.ok("queue", json!({}));
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    assert!(deps(&w).exists());
+}
+
+#[test]
+fn nothing_is_copied_when_nothing_is_missing() {
+    let mut w = built_with_deps();
+    w.ok("revise", json!({"text": "make it blue"}));
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    assert!(w.ws.deps.lock().unwrap().is_empty());
+    assert!(!w.f().trail.iter().any(copying));
 }
 
 // ---- all remaining tasks wait for the user ----

@@ -595,16 +595,23 @@ impl Runner {
             .or_default()
             .clone();
         let _mine = hold(&turn);
-        let (pend, session) = self.read(fid, |f| {
+        let (pend, session, mail) = self.read(fid, |f| {
             (
                 f.pending.get(&key).cloned(),
                 f.agents.get(&agent).is_some_and(|a| a.session.is_some()),
+                f.mail.get(&agent).is_some_and(|m| !m.is_empty()),
             )
         });
         let mut out = None;
         let mut msg = if let Some(p) = pend {
             // restarted in the middle of this step
-            out = p.sent.then(read).flatten();
+            // Mail is read only before a turn, so a result written before it does not
+            // count. A question still does: the mail goes along with its answers.
+            out = p
+                .sent
+                .then(read)
+                .flatten()
+                .filter(|o| !mail || o["status"] == "question");
             if p.sent && session {
                 CONTINUE.into()
             } else {
