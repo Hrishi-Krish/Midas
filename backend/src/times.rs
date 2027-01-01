@@ -57,7 +57,8 @@ pub fn usual(f: &Feature, s: &State) -> Option<IndexMap<&'static str, f64>> {
 
 /// Seconds of work left on the task being built.
 pub fn eta(f: &Feature, s: &State) -> Option<f64> {
-    let held = s.paused.is_some() || s.unsaved.is_some() || s.limit.until() > now();
+    let held =
+        s.paused.is_some() || s.unsaved.is_some() || s.away.is_some() || s.limit.until() > now();
     if f.status != "building" || held {
         return None;
     }
@@ -307,6 +308,9 @@ mod tests {
         s.limit.until = Some(now() + 60.0);
         assert_eq!(eta(&f, &s), None, "at the usage limit");
         s.limit.until = None;
+        s.away = Some(crate::away::Away::default());
+        assert_eq!(eta(&f, &s), None, "Claude cannot be reached");
+        s.away = None;
         let e = std::io::Error::other("odd");
         s.unsaved = Some(Unsaved::new("state.json".into(), &e));
         assert_eq!(eta(&f, &s), None, "the task list cannot be saved");

@@ -4034,3 +4034,200 @@ fn a_state_without_the_stand_still_loads() {
     w.again(true);
     assert!(!w.r.lock().s.stood_still);
 }
+
+/// The next calls to this agent fail in these ways: see `down` in the stand-in for Claude.
+fn down(w: &World, agent: &str, how: &str) {
+    fs::write(w.d.join(format!("down-{agent}")), how).unwrap();
+}
+
+fn away(w: &World) -> bool {
+    w.r.lock().s.away.is_some()
+}
+
+/// A world with short waits.
+fn fast() -> World {
+    let w = World::with(|c| c.pace = 0.001);
+    w.only(1);
+    w
+}
+
+/// A world with waits of the usual length, held at the brainstorm that cannot reach Claude.
+fn waiting() -> World {
+    let mut w = World::new();
+    w.only(1);
+    down(&w, "brainstorm", "none");
+    w.go("the wait", away);
+    w
+}
+
+fn events(w: &World, part: &str) -> usize {
+    let c = w.r.lock();
+    c.s.events.iter().filter(|x| x.contains(part)).count()
+}
+
+fn until_of(w: &World) -> f64 {
+    w.r.lock().s.away.as_ref().unwrap().until
+}
+
+fn calls_of(w: &World, agent: &str) -> Vec<Value> {
+    w.calls()
+        .into_iter()
+        .filter(|x| x["name"] == agent)
+        .collect()
+}
+
+#[test]
+fn a_task_waits_through_an_outage_in_one_conversation() {
+    let mut w = fast();
+    down(&w, "brainstorm", "none none none none none none");
+    w.to(F, "built");
+    let calls = calls_of(&w, "brainstorm");
+    assert_eq!(calls.len(), 7, "{calls:?}");
+    for x in &calls[1..] {
+        assert_eq!((&x["sid"], &x["resume"]), (&calls[0]["sid"], &json!(true)));
+        assert!(x["msg"].as_str().unwrap().contains("You were interrupted"));
+    }
+    assert_eq!(events(&w, "cannot be reached"), 1);
+    assert_eq!(events(&w, "answers again"), 1);
+    assert_eq!((events(&w, "failed"), events(&w, "could not run")), (0, 0));
+    assert_eq!(ended(&w, "brainstorm"), ["unreachable"; 6]);
+}
+
+#[test]
+fn an_overloaded_or_broken_service_is_waited_for_too() {
+    let mut w = fast();
+    down(&w, "brainstorm", "529 503");
+    w.to(F, "built");
+    assert_eq!(w.count("brainstorm"), 3);
+}
+
+#[test]
+fn other_errors_still_fail_the_task_at_the_fourth() {
+    for how in ["400 400 400 400", "crash crash crash crash"] {
+        let mut w = fast();
+        down(&w, "brainstorm", how);
+        w.to(F, "failed");
+        assert_eq!(w.count("brainstorm"), 4, "{how}");
+    }
+}
+
+#[test]
+fn an_outage_between_errors_neither_counts_nor_starts_over() {
+    let mut w = fast();
+    down(&w, "brainstorm", "400 none 400 none 400");
+    w.to(F, "built");
+    assert_eq!(w.count("brainstorm"), 6);
+    let mut w = fast();
+    down(&w, "brainstorm", "400 none 400 none 400 400");
+    w.to(F, "failed");
+    assert_eq!(w.count("brainstorm"), 6);
+}
+
+#[test]
+fn try_now_goes_on_at_once() {
+    let mut w = waiting();
+    let shown = w.r.view()["away"].clone();
+    assert!(
+        shown["why"].as_str().unwrap().contains("ECONNREFUSED"),
+        "{shown}"
+    );
+    assert!(shown["until"].as_f64().unwrap() > now() + 10.0, "{shown}");
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.to(F, "built");
+    assert_eq!(w.r.view()["away"], Value::Null);
+    assert_eq!(events(&w, "Resumed"), 0);
+}
+
+#[test]
+fn pause_skip_delete_and_stop_work_during_the_wait() {
+    for action in ["hold", "skip", "delete"] {
+        let mut w = waiting();
+        w.ok(action, json!({}));
+        w.go(action, |w| w.r.lock().current.as_deref() != Some(F));
+        assert_eq!(w.count("brainstorm"), 1, "{action}");
+    }
+    let mut w = waiting();
+    assert_eq!(act(&w.r, json!({"action": "pause"})), None);
+    assert!(w.r.lock().s.paused.is_some());
+    let asked = now();
+    w.end();
+    assert!(now() - asked < 15.0, "stopping waited for the next try");
+}
+
+#[test]
+fn no_other_task_starts_during_the_wait() {
+    let mut w = World::new();
+    w.only(2);
+    down(&w, "brainstorm", "none");
+    w.go("the wait", away);
+    let first = w.r.lock().current.clone();
+    assert_eq!(first.as_deref(), Some(F));
+    assert_eq!(w.st("MV2-003"), "ready");
+    assert_eq!(w.r.lock().s.paused, None);
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.to(F, "built");
+    w.to("MV2-003", "built");
+}
+
+#[test]
+fn builders_that_fail_together_make_one_wait() {
+    let mut w = World::new();
+    w.only(1);
+    down(&w, "BE-1", "none");
+    down(&w, "FE-1", "none");
+    w.go("both builders", |w| {
+        away(w)
+            && w.r.lock().s.features[F].agents.contains_key("FE-1")
+            && ["BE-1", "FE-1"].iter().all(|x| {
+                w.f().work().join(format!("logs/{x}.jsonl")).exists() && ended(w, x).len() == 1
+            })
+    });
+    assert_eq!(events(&w, "cannot be reached"), 1);
+    assert!(until_of(&w) < now() + 31.0);
+}
+
+#[test]
+fn a_restart_during_the_wait_goes_on_in_the_same_conversation() {
+    let mut w = waiting();
+    w.again(false);
+    assert!(!away(&w));
+    w.to(F, "built");
+    let calls = calls_of(&w, "brainstorm");
+    assert_eq!(
+        (&calls[1]["sid"], &calls[1]["resume"]),
+        (&calls[0]["sid"], &json!(true))
+    );
+}
+
+#[test]
+fn a_step_stands_still_while_claude_cannot_be_reached() {
+    let mut w = waiting();
+    let ms_of = |w: &World| w.step("brainstorm")["ms"].as_i64().unwrap();
+    w.go("the hold", |w| w.f().trail.iter().any(|t| t.held.is_some()));
+    let before = ms_of(&w);
+    ms(2500);
+    let after = ms_of(&w);
+    assert!(after - before < 1500, "{before} became {after}");
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.to(F, "built");
+}
+
+#[test]
+fn an_outage_after_a_usage_limit_is_waited_out_too() {
+    let mut w = fast();
+    w.flag("limit-brainstorm");
+    down(&w, "planner", "none");
+    w.to(F, "built");
+    assert_eq!(ended(&w, "brainstorm"), ["limit"]);
+    assert_eq!(ended(&w, "planner"), ["unreachable"]);
+}
+
+#[test]
+fn no_wait_stays_behind_when_there_is_nothing_left_to_do() {
+    let mut w = waiting();
+    w.r.lock().s.auto = false;
+    w.ok("delete", json!({}));
+    w.go("the task to be left", |w| w.r.lock().current.is_none());
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.go("no wait", |w| !away(w));
+}

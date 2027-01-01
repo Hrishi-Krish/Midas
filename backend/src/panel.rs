@@ -275,6 +275,8 @@ pub fn agents(f: &Feature, s: &State, logs: &Logs) -> Vec<Value> {
                     "Building is paused".into()
                 } else if s.limit.until() > now() {
                     "Claude usage limit reached".into()
+                } else if s.away.is_some() {
+                    "Claude cannot be reached. Midas tries again by itself".into()
                 } else if deciding && n != "planner" {
                     "The planner is settling its question".into()
                 } else if let Some(e) = a.error.as_deref().filter(|e| !e.is_empty()) {
@@ -626,6 +628,7 @@ pub fn program_runs(s: &State) -> Vec<Row> {
             part: false,
             live: t.end.is_none(),
             back: false,
+            away: false,
             hits: vec![],
             failed: vec![],
             ended: None,
