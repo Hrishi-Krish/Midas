@@ -377,6 +377,10 @@ impl Runner {
             let Some(settled) = self.bring_in(fid)? else {
                 return Ok(false);
             };
+            // the commands after the merge run in its folder, and may follow no checks
+            if !self.ctx.project.after_merge.is_empty() {
+                self.restore_for(fid, &self.env(fid)?, For::Landing)?;
+            }
             // nobody has read what an agent made of a conflict
             if settled && (!self.review(fid)? || !self.commit_reviewed(fid)?)
                 || !self.go_on(fid, "push")?
@@ -878,9 +882,7 @@ impl Runner {
 
     /// All done. If the commands replaced the Midas program, it starts again.
     fn landed_for_good(&self, fid: &str, env: &Env) -> Go<()> {
-        if self.lock().s.active.as_deref() != Some(fid) {
-            self.ws.slim(env);
-        }
+        self.slim(fid, env);
         let replaced = {
             let mut c = self.lock();
             let f = c.fm(fid);

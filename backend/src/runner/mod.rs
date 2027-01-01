@@ -7,6 +7,7 @@ mod agents;
 mod alone;
 mod build;
 mod choose;
+mod copies;
 mod craft;
 mod daily;
 mod explain;

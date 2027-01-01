@@ -259,7 +259,8 @@ impl Runner {
         Ok(self.ws.assert_untouched(&self.env(fid)?)?)
     }
 
-    fn set_up(&self, fid: &str) -> Go<()> {
+    /// Pauses first if the disk is too full to copy a task's dependencies.
+    pub(super) fn room(&self, fid: &str) -> Go<()> {
         let free = os::free_disk(&self.ctx.data).map_or(f64::MAX, |x| x as f64);
         if free < self.ctx.cfg().min_free_disk_gb * 1e9 {
             self.lock().pause(
@@ -268,6 +269,11 @@ impl Runner {
             );
             self.gate(Some(fid))?;
         }
+        Ok(())
+    }
+
+    fn set_up(&self, fid: &str) -> Go<()> {
+        self.room(fid)?;
         self.stage(fid, "setting up its branch and dependencies");
         self.savable(fid)?;
         let (slug, work) = self.read(fid, |f| (f.slug.clone(), f.work.clone()));
@@ -303,6 +309,8 @@ impl Runner {
         };
         if self.read(fid, |f| f.env.is_none()) {
             self.set_up(fid)?;
+        } else {
+            self.restore_for_round(fid)?;
         }
         let work = self.read(fid, |f| f.work.clone()).unwrap_or_default();
         let mine = |step: &str| self.read(fid, |f| f.mark(step).is_some()); // the user did it, so it is passed over
