@@ -4,16 +4,22 @@
     clippy::unwrap_used,
     reason = "a test should stop at the first surprise"
 )]
+mod common;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+
+use common::{Scripted, ctx};
+use midas::runner::Runner;
+use midas::state::Feature;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -203,6 +209,108 @@ fn a_chrome_that_does_not_shut_down_is_stopped_and_the_script_goes_on() {
     let mut child =
         b.start("const p = await open('about:blank')\nawait p.close()\nconsole.log('after close')");
     assert_eq!(said(&mut child), "after close\n");
+    assert_eq!(ended(&mut child, Duration::from_secs(5)).code(), Some(0));
+    b.no_chrome_is_left();
+}
+
+/// Opens the two built tasks on the real page: MV2-900 has problems, MV2-901 has none.
+const REVIEW: &str = r#"
+import assert from 'node:assert/strict'
+const p = await open(URL)
+try {
+  const card = '#why-card-MV2-900', label = 'What failed: 2 test cases, 1 check'
+  const q = (s) => `document.querySelector('${s}')`
+  const shows = async (id) => {
+    const fold = await p.evaluate(`${q(id)}.textContent`)
+    for (const part of ['TC-1', '<b>x</b>', 'mimir-backend', 'tests (backend)', 'FAILED here', '1 more failed test case']) assert.ok(fold.includes(part), part)
+    assert.ok(!fold.includes('[31m'), 'colour codes')
+    assert.equal(await p.evaluate(`document.querySelectorAll('${id} b').length`), 0)
+  }
+
+  await p.waitFor('#need .ask')
+  await p.evaluate(`seeCard('review:MV2-900::')`)
+  await p.waitFor(card)
+  assert.equal(await p.evaluate(`${q(card)}.open`), false)
+  assert.equal(await p.evaluate(`${q(card + '-s')}.textContent`), label)
+  await p.click(card + '-s')
+  assert.equal(await p.evaluate(`${q(card)}.open`), true)
+  await shows(card)
+
+  // a redraw keeps it open and keeps the focus
+  await p.evaluate(`${q(card + '-s')}.focus();window.old=${q(card)};S.features.find(f=>f.id==='MV2-900').cost=1;inbox(S)`)
+  assert.equal(await p.evaluate(`window.old!==${q(card)}`), true, 'not drawn again')
+  assert.equal(await p.evaluate(`${q(card)}.open`), true)
+  assert.equal(await p.evaluate(`document.activeElement.id`), 'why-card-MV2-900-s')
+
+  // 375 px wide: Chrome's window does not get that narrow, and the server refuses to be framed
+  await p.evaluate(`(async()=>{const html=await(await fetch('/')).text(),f=document.createElement('iframe')
+    f.id='narrow';f.style.cssText='position:fixed;left:0;top:0;width:375px;height:800px;border:0;z-index:99'
+    f.srcdoc=html.replace('token=location.hash.slice(1)','token='+JSON.stringify(token));document.body.append(f)})()`)
+  const inner = `document.getElementById('narrow').contentWindow`
+  await p.waitFor('#narrow')
+  for (let i = 0; i < 75 && !(await p.evaluate(`!!${inner}.document.querySelector('#need .ask')`)); i++) await p.sleep(200)
+  await p.evaluate(`${inner}.eval("seeCard('review:MV2-900::')")`)
+  const wide = await p.evaluate(`(()=>{const d=${inner}.document,why=d.querySelector('${card}');why.open=true
+    return{width:${inner}.innerWidth,over:[d.documentElement,d.getElementById('main'),...why.querySelectorAll('pre')].filter(e=>e.scrollWidth>e.clientWidth).map(e=>e.id||e.tagName),texts:why.querySelectorAll('pre').length}})()`)
+  assert.deepEqual(wide, { width: 375, over: [], texts: 2 })
+  await p.evaluate(`document.getElementById('narrow').remove()`)
+
+  // the task's page
+  await p.evaluate(`openTask('MV2-900')`)
+  await p.waitFor('#t-side #why-task-MV2-900')
+  assert.equal(await p.evaluate(`${q('#why-task-MV2-900')}.open`), false)
+  assert.equal(await p.evaluate(`${q('#why-task-MV2-900-s')}.textContent`), label)
+  await shows('#why-task-MV2-900')
+
+  // a task without problems
+  await p.evaluate(`tab('dash');seeCard('review:MV2-901::')`)
+  await p.waitFor('#tc' + 'dash-MV2-901')
+  assert.equal(await p.evaluate(`document.querySelectorAll('#need .why').length`), 0)
+  await p.evaluate(`openTask('MV2-901')`)
+  await p.waitText('Test cases: 1 passed')
+  assert.equal(await p.evaluate(`document.querySelectorAll('#t-side .why').length`), 0)
+
+  // whatever shape the tester writes
+  const text = (r) => p.evaluate(`whyFailed(${JSON.stringify(r)},'w')?.textContent ?? null`)
+  const odd = await text({ checks: { a: [], b: null }, test: { failed: '1', failures: 'it broke' } })
+  assert.ok(odd.includes('it broke') && odd.includes('It gave no output.'), odd)
+  assert.ok((await text({ test: { failures: [null, 5, {}, []] } })).startsWith('What failed: 1 test case'))
+  assert.equal(await text({ by: ['checks', 'test'], checks: { a: ['x'] }, test: { failed: 1, failures: ['y'] } }), null)
+  assert.deepEqual(p.errors, [])
+} finally {
+  await p.close()
+}
+console.log('done')"#;
+
+#[test]
+fn the_review_says_what_failed() {
+    let Some(b) = Bench::new() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let runner = Runner::new(Arc::new(ctx(&root)), Scripted::new(&root), true).unwrap();
+    let long = "x".repeat(500);
+    let bad = json!({
+        "checks": {"tests (backend)": [format!("\u{1b}[31mFAILED here\u{1b}[0m {long}")]},
+        "test": {"passed": 3, "failed": 2, "manual": 0, "failures": [
+            {"repo": "mimir-backend", "case": "TC-1", "detail": format!("<b>x</b> {long}")},
+        ]},
+    });
+    let good =
+        json!({"checks": {}, "test": {"passed": 1, "failed": 0, "manual": 0, "failures": []}});
+    {
+        let mut core = runner.lock();
+        for (id, result) in [("MV2-900", bad), ("MV2-901", good)] {
+            let mut f = Feature::new(id, "Look at me", "Must have", "text", &[]);
+            f.status = "built".into();
+            f.result = Some(result);
+            f.work = Some(root.display().to_string()); // for the "Test cases" button
+            core.s.features.insert(id.into(), f);
+            core.s.order.push(id.into());
+        }
+    }
+    let url = midas::server::serve(&runner, 0).unwrap();
+    let mut child = b.start(&format!("const URL = {}{REVIEW}", json!(url)));
+    assert_eq!(said(&mut child), "done\n");
     assert_eq!(ended(&mut child, Duration::from_secs(5)).code(), Some(0));
     b.no_chrome_is_left();
 }

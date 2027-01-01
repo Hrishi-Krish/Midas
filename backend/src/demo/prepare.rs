@@ -12,7 +12,7 @@ use super::parts::sample_log;
 use super::project::{API, WEB, make};
 use super::{LAYOUT, READY};
 use crate::config::{Ctx, Slot, find_home};
-use crate::envs::{Failures, Files, Services};
+use crate::envs::{Failures, Files, Services, StartError};
 use crate::process::Res;
 use crate::runner::{Core, Runner};
 use crate::saving;
@@ -99,7 +99,7 @@ impl Workspace for Quick {
     fn ready(&self, _: &Env) -> Res<()> {
         Ok(())
     }
-    fn stack(&self, _: &Env, _: Slot) -> Res<Arc<dyn Services>> {
+    fn stack(&self, _: &Env, _: Slot) -> Result<Arc<dyn Services>, StartError> {
         Ok(Arc::new(NoServices))
     }
     fn ai_spend(&self, _: &Env) -> Res<f64> {

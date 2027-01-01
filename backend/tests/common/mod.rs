@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use midas::config::{Config, Ctx, Slot};
-use midas::envs::{self, Failures, Files, Services};
+use midas::envs::{self, Failures, Files, Services, StartError};
 use midas::process::{EnvError, Res};
 use midas::runner::Runner;
 use midas::state::Env;
@@ -104,7 +104,13 @@ pub struct Scripted {
     pub bad: Mutex<Vec<Failures>>,
     /// Runs before each check.
     pub before_checks: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Runs before services are started; its error is the start's.
+    pub before_stack: Mutex<Option<BeforeStack>>,
+    /// How the next starts of the services end; `None` is a start that works. None left: they all work.
+    pub starts: Mutex<Vec<Option<StartError>>>,
 }
+
+pub type BeforeStack = Box<dyn FnMut() -> Res<()> + Send>;
 
 impl Scripted {
     pub fn new(d: &Path) -> Arc<Scripted> {
@@ -113,6 +119,8 @@ impl Scripted {
             alerts: Mutex::default(),
             bad: Mutex::default(),
             before_checks: Mutex::new(None),
+            before_stack: Mutex::new(None),
+            starts: Mutex::default(),
         })
     }
     pub fn fail(&self, name: &str, line: &str) {
@@ -187,7 +195,17 @@ impl Workspace for Scripted {
             Ok(())
         }
     }
-    fn stack(&self, _: &Env, _: Slot) -> Res<Arc<dyn Services>> {
+    fn stack(&self, _: &Env, _: Slot) -> Result<Arc<dyn Services>, StartError> {
+        // `hold`: a stand-in that panicked once stays usable
+        if let Some(f) = midas::process::hold(&self.before_stack).as_mut() {
+            f()?;
+        }
+        let mut starts = self.starts.lock().unwrap();
+        if !starts.is_empty()
+            && let Some(e) = starts.remove(0)
+        {
+            return Err(e);
+        }
         Ok(Arc::new(Quiet))
     }
     fn ai_spend(&self, _: &Env) -> Res<f64> {
@@ -245,7 +263,7 @@ impl Workspace for OnlyGit {
     fn ready(&self, _: &Env) -> Res<()> {
         Ok(())
     }
-    fn stack(&self, env: &Env, slot: Slot) -> Res<Arc<dyn Services>> {
+    fn stack(&self, env: &Env, slot: Slot) -> Result<Arc<dyn Services>, StartError> {
         self.0.stack(env, slot)
     }
     fn ai_spend(&self, env: &Env) -> Res<f64> {
