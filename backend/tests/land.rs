@@ -732,3 +732,32 @@ fn a_reviewer_out_of_budget_or_not_understood_is_replaced_by_a_new_one() {
     w.merged();
     assert_eq!(w.reviewers(), ["reviewer-1", "reviewer-2", "reviewer-3"]);
 }
+
+/// The task's folder here has no `deps`, as after a merge and a reopening.
+#[test]
+fn a_reopened_task_has_its_dependencies_for_the_checks_and_the_commands() {
+    // development moved, so the checks run again
+    let mut w = World::new();
+    w.flag("own-deps");
+    w.colleague("b.txt", "theirs\n");
+    let (at, seen) = (w.d.join("ws/deps/x"), Arc::new(AtomicBool::new(false)));
+    let (there, noted) = (at.clone(), seen.clone());
+    *w.seen.before_checks.lock().unwrap() = Some(Box::new(move || {
+        noted.store(there.exists(), Ordering::SeqCst);
+    }));
+    w.start();
+    assert_eq!(w.on(), None);
+    w.merged();
+    assert!(seen.load(Ordering::SeqCst) && !at.exists());
+
+    // nothing came in, so there are no checks, but a command runs in the task's folder
+    let mut w = World::with(|ctx| {
+        Arc::make_mut(&mut ctx.project).after_merge = vec!["test -f deps/x".into()];
+    });
+    w.flag("own-deps");
+    w.start();
+    assert_eq!(w.on(), None);
+    w.merged();
+    assert!(w.land().stop.is_none());
+    assert_eq!(*w.seen.deps.lock().unwrap(), ["copied", "removed"]);
+}

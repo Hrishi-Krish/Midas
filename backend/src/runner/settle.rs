@@ -215,6 +215,7 @@ impl Runner {
         if passed_over {
             return Ok(Failures::new());
         }
+        self.restore_for(fid, env, by)?;
         let doing = format!(
             "running lint, tests and builds again, with the latest {} (no AI)",
             devs(env)
@@ -245,7 +246,7 @@ impl Runner {
     }
 
     /// Say on the page what is going on.
-    fn doing(&self, fid: &str, by: For, text: &str) {
+    pub(super) fn doing(&self, fid: &str, by: For, text: &str) {
         let mut c = self.lock();
         match by {
             For::Push => {

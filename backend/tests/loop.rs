@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::time::Duration;
 
@@ -3626,6 +3626,136 @@ fn no_daily_limit_pause_without_one_or_while_shutting_down() {
     w.end();
     w.r.watch_day();
     assert_eq!((paused(&w), hit(&w)), (None, None));
+}
+
+// ---- the dependencies of a task that was reopened ----
+
+/// MV2-002, built, approved and marked as merged, in a world whose tasks have dependencies.
+/// The queue is left quiet, so that no other task runs.
+fn merged_with_deps() -> World {
+    let w = built_with_deps();
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    w
+}
+
+fn built_with_deps() -> World {
+    let mut w = World::new();
+    w.flag("own-deps");
+    w.quiet();
+    w.ok("start", json!({}));
+    w.done("built");
+    w
+}
+
+/// The dependencies in the task's folder.
+fn deps(w: &World) -> PathBuf {
+    w.d.join(F).join("deps/x")
+}
+
+fn copying(t: &Trail) -> bool {
+    t.text.contains("copying")
+}
+
+/// Holds up each removal until the sender is used or dropped. The receiver hears when one began.
+fn hold_removals(w: &World) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (began, heard) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    *w.ws.before_slim.lock().unwrap() = Some(Box::new(move || {
+        let _ = began.send(());
+        let _ = wait.recv();
+    }));
+    (heard, go)
+}
+
+#[test]
+fn dependencies_are_back_before_a_change_round() {
+    let mut w = merged_with_deps();
+    w.go("the removal", |w| !deps(w).exists());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (at, noted) = (deps(&w), seen.clone());
+    *w.ws.before_checks.lock().unwrap() = Some(Box::new(move || {
+        noted.lock().unwrap().push(at.exists());
+    }));
+    w.ok("reopen", json!({}));
+    w.ok("revise", json!({"text": "make it blue"}));
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty() && seen.iter().all(|x| *x), "{seen:?}");
+    let trail = w.f().trail;
+    let copied = trail.iter().position(copying).unwrap();
+    let planned = trail.iter().rposition(|t| t.step == "plan").unwrap();
+    assert!(copied < planned, "{trail:?}");
+    w.done("built");
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    w.go("the second removal", |w| !deps(w).exists());
+}
+
+#[test]
+fn undo_waits_for_a_removal_that_is_running() {
+    let mut w = built_with_deps();
+    let (began, go) = hold_removals(&w);
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    began.recv_timeout(Duration::from_secs(10)).unwrap();
+    let planned = w.count("planner");
+    w.ok("reopen", json!({"undo": "merged"}));
+    w.ok("revise", json!({"text": "make it blue"}));
+    ms(300);
+    assert_eq!(w.count("planner"), planned);
+    go.send(()).unwrap();
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    assert!(w.count("planner") > planned);
+    assert!(deps(&w).exists());
+}
+
+#[test]
+fn a_removal_that_comes_too_late_does_nothing() {
+    let w = built_with_deps();
+    let (began, go) = hold_removals(&w);
+    w.ok("approve", json!({}));
+    w.ok("merged", json!({}));
+    began.recv_timeout(Duration::from_secs(10)).unwrap();
+    w.ok("reopen", json!({}));
+    w.ok("merged", json!({})); // its removal waits for its turn
+    w.ok("reopen", json!({}));
+    drop(go);
+    until(&w.r, "the removal", 10, || {
+        !w.ws.deps.lock().unwrap().is_empty()
+    });
+    ms(300);
+    assert_eq!(*w.ws.deps.lock().unwrap(), ["removed"]);
+}
+
+#[test]
+fn no_agent_starts_if_the_dependencies_cannot_be_copied() {
+    let mut w = merged_with_deps();
+    w.go("the removal", |w| !deps(w).exists());
+    w.flag("no-space");
+    let calls = w.calls().len();
+    w.ok("reopen", json!({}));
+    w.ok("revise", json!({"text": "make it blue"}));
+    w.done("failed");
+    let note = w.f().note;
+    assert!(
+        note.contains("could not be copied back") && note.contains("No space left"),
+        "{note}"
+    );
+    assert_eq!(w.calls().len(), calls);
+    fs::remove_file(w.d.join("no-space")).unwrap();
+    w.ok("queue", json!({}));
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    assert!(deps(&w).exists());
+}
+
+#[test]
+fn nothing_is_copied_when_nothing_is_missing() {
+    let mut w = built_with_deps();
+    w.ok("revise", json!({"text": "make it blue"}));
+    w.go("round 1", |w| w.f().round == 1 && w.st(F) == "built");
+    assert!(w.ws.deps.lock().unwrap().is_empty());
+    assert!(!w.f().trail.iter().any(copying));
 }
 
 // ---- all remaining tasks wait for the user ----

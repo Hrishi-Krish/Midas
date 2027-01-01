@@ -16,7 +16,7 @@ use crate::process::{EnvError, Out, Proc, Res, capture, hold};
 use crate::project::{Check, Service};
 use crate::re;
 use crate::state::Env;
-use crate::util::{head, last_lines, log_lines, now, tail, which};
+use crate::util::{head, last_lines, log_lines, now, random_hex, tail, which};
 
 /// Check name to its failure lines. Empty: everything passed.
 pub type Failures = IndexMap<String, Vec<String>>;
@@ -75,34 +75,52 @@ fn commit_at(repo: &Path) -> Res<String> {
 }
 
 // ---- a task's folder ----
-/// Copies what git ignores and a build needs. It is put in place whole, so an interrupted copy is never used.
-fn copy_deps(src: &Path, dst: &Path) -> Res<()> {
+/// Holds what is being copied or removed: in the task's folder, but outside its repos, so that git never lists it.
+const ASIDE: &str = ".aside";
+
+/// Deletes what an interrupted copy or removal left.
+fn clear_aside(ws: &Path) {
+    let _ = fs::remove_dir_all(ws.join(ASIDE));
+}
+
+/// A place there for one folder or file. A new name each time, in case an old leftover could not be deleted.
+fn aside(ws: &Path, at: &Path) -> std::io::Result<PathBuf> {
+    let dir = ws.join(ASIDE);
+    fs::create_dir_all(&dir)?;
+    let name = at.file_name().unwrap_or_default().to_string_lossy();
+    Ok(dir.join(format!("{name}-{}", random_hex(4))))
+}
+
+/// Copies what git ignores and a build needs. It is built outside the repos and put in place whole,
+/// so git never lists an unfinished copy and it is never used.
+fn copy_deps(ws: &Path, src: &Path, dst: &Path) -> Res<()> {
     if dst.exists() || !src.exists() {
         return Ok(());
     }
     if let Some(dir) = dst.parent() {
         fs::create_dir_all(dir)?;
     }
+    // Earlier versions built the copy here, in the repo.
+    let _ = fs::remove_dir_all(format!("{}.part", dst.display()));
+    let part = aside(ws, dst)?;
     if src.is_file() {
-        fs::copy(src, dst)?;
-        return Ok(());
-    }
-    let part = PathBuf::from(format!("{}.part", dst.display()));
-    let _ = fs::remove_dir_all(&part);
-    os::copy_tree(src, &part)?;
-    let _ = fs::remove_dir_all(part.join(".vite"));
-    if part.join("pyvenv.cfg").exists()
-        && let Ok(bin) = fs::read_dir(part.join(os::VENV))
-    {
-        // Scripts and activate carry the original's path; left alone, the copy's pip would change the user's own.
-        let (from, to) = (src.to_string_lossy(), dst.to_string_lossy());
-        for x in bin
-            .flatten()
-            .filter(|x| x.file_type().is_ok_and(|t| t.is_file()))
+        fs::copy(src, &part)?;
+    } else {
+        os::copy_tree(src, &part)?;
+        let _ = fs::remove_dir_all(part.join(".vite"));
+        if part.join("pyvenv.cfg").exists()
+            && let Ok(bin) = fs::read_dir(part.join(os::VENV))
         {
-            let data = fs::read(x.path())?;
-            if let Some(new) = swap(&data, from.as_bytes(), to.as_bytes()) {
-                fs::write(x.path(), new)?;
+            // Scripts and activate carry the original's path; left alone, the copy's pip would change the user's own.
+            let (from, to) = (src.to_string_lossy(), dst.to_string_lossy());
+            for x in bin
+                .flatten()
+                .filter(|x| x.file_type().is_ok_and(|t| t.is_file()))
+            {
+                let data = fs::read(x.path())?;
+                if let Some(new) = swap(&data, from.as_bytes(), to.as_bytes()) {
+                    fs::write(x.path(), new)?;
+                }
             }
         }
     }
@@ -131,6 +149,7 @@ pub fn create(ctx: &Ctx, fid: &str, slug: &str, base: Option<&str>) -> Res<Env> 
     let (ws, branch) = (ctx.features.join(fid), format!("feat/{slug}"));
     fs::create_dir_all(&ws)?;
     let (mut bases, mut from) = (IndexMap::new(), IndexMap::new());
+    clear_aside(&ws);
     for repo in &ctx.project.repos {
         let (src, dst) = (ctx.repo(repo), ws.join(&repo.key));
         if !dst.exists() {
@@ -153,9 +172,10 @@ pub fn create(ctx: &Ctx, fid: &str, slug: &str, base: Option<&str>) -> Res<Env> 
         bases.insert(repo.key.clone(), commit_at(&dst)?);
         from.insert(repo.key.clone(), repo.base.clone());
         for x in &repo.copy {
-            copy_deps(&src.join(x), &dst.join(x))?;
+            copy_deps(&ws, &src.join(x), &dst.join(x))?;
         }
     }
+    clear_aside(&ws);
     let (own, seen) = (ctx.root.join(".claude"), ws.join(".claude"));
     if own.exists() && !seen.exists() && os::link(&own, &seen).is_err() {
         os::copy_tree(&own, &seen)?;
@@ -264,12 +284,19 @@ pub fn discard(ctx: &Ctx, env: &Env) -> Res<bool> {
 }
 
 /// After a merge, drop the copied dependencies and the build caches to save space. The code stays.
+/// Each folder of dependencies is moved aside in one step first, so none is ever left half there.
 pub fn slim(ctx: &Ctx, env: &Env) {
+    let ws = Path::new(&env.ws);
+    clear_aside(ws);
     for (at, _) in copies(ctx, env) {
-        if at.is_dir() {
-            let _ = fs::remove_dir_all(at);
+        if !at.is_dir() {
+            continue;
+        }
+        if let Err(e) = aside(ws, &at).and_then(|to| fs::rename(&at, to)) {
+            tracing::warn!(folder = %at.display(), error = %e, "copied dependencies were not removed");
         }
     }
+    clear_aside(ws);
     free_caches(ctx, env);
 }
 
@@ -360,14 +387,50 @@ fn all_ignored(repo: &Path, dir: &Path) -> Res<bool> {
     Ok(known.is_empty())
 }
 
-/// What a copy was given besides the code: where it is there, and in the user's checkout.
+/// The copies that are gone and that the user's checkout still has. A repo that is gone itself is left alone.
+fn lost(ctx: &Ctx, env: &Env) -> Vec<(PathBuf, PathBuf)> {
+    ctx.project
+        .repos
+        .iter()
+        .filter(|r| env.repo(&r.key).is_dir())
+        .flat_map(|r| copies_of(ctx, env, r))
+        .filter(|(at, own)| own.exists() && !at.exists())
+        .collect()
+}
+
+/// Whether copied dependencies are gone that the user's checkout still has.
+pub fn lacks(ctx: &Ctx, env: &Env) -> bool {
+    !lost(ctx, env).is_empty()
+}
+
+/// Copies them again. What is there stays as it is.
+///
+/// # Errors
+/// Which folder could not be copied, and why.
+pub fn restore(ctx: &Ctx, env: &Env) -> Res<()> {
+    let ws = Path::new(&env.ws);
+    clear_aside(ws);
+    for (at, own) in lost(ctx, env) {
+        if let Err(e) = copy_deps(ws, &own, &at) {
+            clear_aside(ws);
+            let short = at.strip_prefix(ws).unwrap_or(&at);
+            return Err(EnvError(format!("{}: {}", short.display(), e.0)));
+        }
+    }
+    clear_aside(ws);
+    Ok(())
+}
+
+/// What one repo of a copy was given besides the code: where it is there, and in the user's checkout.
+fn copies_of(ctx: &Ctx, env: &Env, r: &crate::project::Repo) -> Vec<(PathBuf, PathBuf)> {
+    let (own, copy) = (ctx.repo(r), env.repo(&r.key));
+    let both = |x: &String| (copy.join(x), own.join(x));
+    r.copy.iter().map(both).collect()
+}
+
 fn copies(ctx: &Ctx, env: &Env) -> Vec<(PathBuf, PathBuf)> {
-    let of = |r: &crate::project::Repo| -> Vec<(PathBuf, PathBuf)> {
-        let (own, copy) = (ctx.repo(r), env.repo(&r.key));
-        let both = |x: &String| (copy.join(x), own.join(x));
-        r.copy.iter().map(both).collect()
-    };
-    ctx.project.repos.iter().flat_map(of).collect()
+    let all = ctx.project.repos.iter();
+    all.flat_map(|r| copies_of(ctx, env, r)).collect()
 }
 
 /// Whether everything is still there that the copy needs to run.

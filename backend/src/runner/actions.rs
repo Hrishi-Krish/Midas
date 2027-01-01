@@ -192,7 +192,14 @@ impl Runner {
                     ids.extend(task.clone());
                 }
                 ids.retain(|i| c.s.features.contains_key(i));
-                let why: Vec<String> = ids.iter().filter_map(|f| c.organise(&kind, f, d)).collect();
+                let one = |f: &String| {
+                    let why = c.organise(&kind, f, d);
+                    if kind == "merged" && why.is_none() {
+                        self.slim_later(c, f);
+                    }
+                    why
+                };
+                let why: Vec<String> = ids.iter().filter_map(one).collect();
                 c.save(); // some of them may have moved
                 c.report();
                 return Ok(Some(why.join(" ")).filter(|x| !x.is_empty()));
@@ -342,6 +349,12 @@ impl Runner {
         old: Option<&crate::state::Feature>,
         new: Option<&crate::state::Feature>,
     ) -> Res<(bool, String)> {
+        // before anything is stopped
+        if let Some(f) = new
+            && let Some(env) = &f.env
+        {
+            self.restore(&f.id, env)?;
+        }
         let all = self.ctx.project.services.iter();
         let was: Vec<String> = all
             .filter(|s| services::alive(&self.ctx, old, s))
@@ -429,6 +442,7 @@ impl Runner {
         let env = self
             .read(fid, |f| f.env.clone())
             .ok_or_else(|| EnvError("This task has no folder of its own.".into()))?;
+        self.restore(fid, &env)?;
         self.ws.stack(&env, TRY)
     }
 

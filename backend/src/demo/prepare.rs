@@ -90,6 +90,12 @@ impl Workspace for Quick {
     fn slim(&self, env: &Env) {
         self.0.slim(env);
     }
+    fn lacks(&self, env: &Env) -> bool {
+        self.0.lacks(env)
+    }
+    fn restore(&self, env: &Env) -> Res<()> {
+        self.0.restore(env)
+    }
     fn commit(&self, env: &mut Env, message: &str) -> Res<()> {
         self.0.commit(env, message)
     }

@@ -5,17 +5,18 @@
     reason = "a test should stop at the first surprise"
 )]
 mod common;
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
 use common::{act, script, until};
-use midas::config::{Config, Ctx, TEST};
+use midas::config::{Config, Ctx, TEST, TRY};
 use midas::envs::{Services, StartError};
 use midas::runner::Runner;
 use midas::state::{Env, Feature};
@@ -34,15 +35,25 @@ fn git(d: &Path, args: &[&str]) {
     assert!(ok.status.success(), "{args:?}: {ok:?}");
 }
 
-/// Two free ports `n` and `n + 100`, for the user's own copy and the test copy.
+/// A port that is free for the user's own copy, and with the shifts of `TEST` and `TRY` for the others.
+/// No two tests get the same ones: these run at once, and one test's `TRY` could be the `TEST` of another.
+/// They are below those that the system gives to any program that asks.
 fn ports() -> u16 {
-    loop {
-        let p = TcpListener::bind("127.0.0.1:0").unwrap();
-        let p = p.local_addr().unwrap().port();
-        if p < 60_000 && TcpListener::bind(("127.0.0.1", p + 100)).is_ok() {
-            return p;
-        }
-    }
+    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    // another run of these tests, in another folder, most likely begins elsewhere
+    let first = 20_000 + u16::try_from(std::process::id() % 40).unwrap() * 300;
+    let free = |p: u16| !envs::answers(p) && TcpListener::bind(("127.0.0.1", p)).is_ok();
+    let mut given = midas::process::hold(&GIVEN);
+    let port = (first..first + 300 - TRY.shift)
+        .find(|p| {
+            [0, TEST.shift, TRY.shift]
+                .into_iter()
+                .map(|x| p + x)
+                .all(|x| !given.contains(&x) && free(x))
+        })
+        .unwrap();
+    given.extend([port, port + TEST.shift, port + TRY.shift]);
+    port
 }
 
 fn project(d: &Path, file: Option<&Value>) -> PathBuf {
@@ -96,6 +107,7 @@ fn a_task_gets_its_own_copy_and_leaves_nothing_behind() {
     };
     let env = ws.create("ADD-001", "add-001-x", None).unwrap();
     let copy = env.repo("shop");
+    assert!(!Path::new(&env.ws).join(".aside").exists());
     assert_eq!(env.target("shop"), "trunk");
     assert_eq!(fs::read_to_string(copy.join("deps/x")).unwrap(), "x");
     assert_eq!(
@@ -108,7 +120,7 @@ fn a_task_gets_its_own_copy_and_leaves_nothing_behind() {
     ws.ready(&env).unwrap();
     let stack = envs::Stack::start(&ctx, &env, TEST).unwrap();
     let at = stack.places()[0].1.clone();
-    let text = envs::http(std::time::Duration::from_secs(5))
+    let text = envs::http(Duration::from_secs(5))
         .get(format!("{at}/page.html"))
         .call()
         .unwrap()
@@ -535,6 +547,198 @@ fn a_task_is_built_from_start_to_finish() {
     ));
     r.shutdown();
     run.join().unwrap();
+}
+
+/// A task's copy of the shop, in a folder of its own.
+fn copied(d: &Path, file: &Value) -> (PathBuf, Arc<Ctx>, Arc<Real>, Env) {
+    let root = project(d, Some(file));
+    let ctx = open(d, &root);
+    let ws = Real::new(ctx.clone());
+    let env = ws.create("ADD-001", "add-001-x", None).unwrap();
+    (root, ctx, ws, env)
+}
+
+#[test]
+fn removed_dependencies_come_back_and_code_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (_, _, ws, env) = copied(&d, &shop(ports()));
+    let copy = env.repo("shop");
+    fs::write(copy.join("page.html"), "hello, changed").unwrap();
+    fs::write(copy.join("new.html"), "new").unwrap();
+    let status = || envs::git(&copy, &["status", "--porcelain"]).unwrap();
+    let before = status();
+    assert!(!ws.lacks(&env));
+    ws.slim(&env);
+    assert!(!copy.join("deps").exists() && !Path::new(&env.ws).join(".aside").exists());
+    assert!(ws.lacks(&env));
+    let why = ws.ready(&env).unwrap_err();
+    assert!(why.0.contains("is missing"), "{}", why.0);
+    // unfinished copies, also where an earlier version left them
+    let left = [
+        Path::new(&env.ws).join(".aside/deps-old"),
+        copy.join("deps.part"),
+    ];
+    for at in &left {
+        fs::create_dir_all(at).unwrap();
+        fs::write(at.join("y"), "y").unwrap();
+    }
+    ws.restore(&env).unwrap();
+    assert!(!left[1].exists() && !Path::new(&env.ws).join(".aside").exists());
+    assert_eq!(fs::read_to_string(copy.join("deps/x")).unwrap(), "x");
+    ws.ready(&env).unwrap();
+    assert!(!ws.lacks(&env));
+    assert_eq!(fs::read(copy.join("page.html")).unwrap(), b"hello, changed");
+    assert_eq!(fs::read(copy.join("new.html")).unwrap(), b"new");
+    assert_eq!(status(), before);
+}
+
+#[test]
+fn what_is_still_there_is_not_copied_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (_, _, ws, env) = copied(&d, &shop(ports()));
+    let x = env.repo("shop").join("deps/x");
+    fs::write(&x, "installed by an agent").unwrap();
+    // what a removal left when the program ended halfway
+    let left = Path::new(&env.ws).join(".aside");
+    fs::create_dir_all(left.join("old")).unwrap();
+    fs::write(left.join("old/y"), "y").unwrap();
+    ws.restore(&env).unwrap();
+    assert_eq!(fs::read_to_string(x).unwrap(), "installed by an agent");
+    assert!(!left.exists());
+}
+
+#[test]
+fn a_failed_copy_leaves_nothing_in_the_repo() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (root, _, ws, env) = copied(&d, &shop(ports()));
+    ws.slim(&env);
+    let own = root.join("deps/x");
+    let mode = |m: u32| fs::set_permissions(&own, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    let unreadable = fs::read(&own).is_err();
+    let done = ws.restore(&env);
+    mode(0o644);
+    if !unreadable {
+        return; // root reads everything
+    }
+    let why = done.unwrap_err();
+    assert!(why.0.starts_with("shop/deps: "), "{}", why.0);
+    let copy = env.repo("shop");
+    assert!(!copy.join("deps").exists() && !copy.join("deps.part").exists());
+}
+
+#[test]
+fn git_lists_nothing_while_a_copy_is_unfinished() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let (root, _, ws, env) = copied(&d, &shop(ports()));
+    let copy = env.repo("shop");
+    fs::write(copy.join("page.html"), "hello, changed").unwrap();
+    let listed = || {
+        let status = envs::git(&copy, &["status", "--porcelain"]).unwrap();
+        (status, midas::saving::left(&env, "shop").unwrap())
+    };
+    let before = listed();
+    ws.slim(&env);
+    // opening a named pipe waits for a writer, so it holds the copy up
+    let pipe = root.join("deps/pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // not in a scope, so that a failed check cannot hang the run
+    let (other, same) = (ws.clone(), env.clone());
+    let restoring = std::thread::spawn(move || other.restore(&same));
+    let aside = Path::new(&env.ws).join(".aside");
+    let unfinished = || Some(fs::read_dir(&aside).ok()?.next()?.ok()?.path());
+    let end = Instant::now() + Duration::from_secs(30);
+    let part = loop {
+        if let Some(part) = unfinished().filter(|x| x.is_dir()) {
+            break part;
+        }
+        assert!(Instant::now() < end, "no copy began in {}", aside.display());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // something to list, whatever the copy has reached
+    fs::write(part.join("half"), "half").unwrap();
+    let during = listed();
+    let placed = copy.join("deps").exists() || copy.join("deps.part").exists();
+    // Open for both, which does not wait. A pipe is no regular file, so the copy now fails.
+    let writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .unwrap();
+    let done = restoring.join().unwrap();
+    drop(writer);
+    assert_eq!(during, before);
+    assert!(!placed, "an unfinished copy was in the repo");
+    let why = done.unwrap_err();
+    assert!(why.0.starts_with("shop/deps: "), "{}", why.0);
+    assert!(!aside.exists());
+    fs::remove_file(&pipe).unwrap();
+    ws.restore(&env).unwrap();
+    assert_eq!(fs::read_to_string(copy.join("deps/x")).unwrap(), "x");
+    assert_eq!(listed(), before);
+}
+
+#[test]
+fn a_reopened_task_can_be_tried_and_switched_to() {
+    const F: &str = "ADD-001";
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    // a service without a port, so that it cannot meet the servers of the other tests
+    let mut file = shop(ports());
+    file["services"] =
+        json!([{"id": "web", "name": "Web", "repo": "shop", "run": "exec sleep 30"}]);
+    let (_, ctx, ws, env) = copied(&d, &file);
+    let deps = env.repo("shop").join("deps");
+    let r = Runner::new(ctx, ws, true).unwrap();
+    {
+        let mut c = r.lock();
+        c.s.alerts = false; // no pop-ups on the computer that runs the tests
+        let mut f = Feature::new(F, "T", "", "a line", &[]);
+        (f.status, f.before, f.env) = ("approved".into(), Some("built".into()), Some(env));
+        c.s.features.insert(F.into(), f);
+        c.s.order.push(F.into());
+    }
+    let on = |kind: &str| act(&r, json!({"action": kind, "feature": F}));
+    let runnable = || {
+        let v = r.view();
+        let all = v["features"].as_array().unwrap();
+        all.iter().find(|f| f["id"] == F).unwrap()["runnable"] == true
+    };
+    assert_eq!(on("merged"), None);
+    until(&r, "the removal", 30, || !deps.exists());
+    assert!(!runnable());
+    let why = on("switch");
+    common::says(why, "were removed after it was merged");
+    assert_eq!((on("reopen"), on("reopen")), (None, None));
+    assert_eq!(r.lock().f(F).status, "built");
+    assert!(runnable() && !deps.exists());
+    assert_eq!(on("try"), None);
+    until(&r, "the services", 60, || r.view()["try"] == F);
+    assert_eq!(fs::read_to_string(deps.join("x")).unwrap(), "x");
+    assert_eq!(on("untry"), None);
+    assert_eq!((on("approve"), on("merged")), (None, None));
+    until(&r, "the second removal", 30, || !deps.exists());
+    assert_eq!((on("reopen"), on("switch")), (None, None));
+    until(&r, "the switch", 30, || r.view()["dev"]["busy"].is_null());
+    let dev = r.view()["dev"].clone();
+    assert_eq!(
+        (&dev["last"]["ok"], &dev["active"]),
+        (&json!(true), &json!(F)),
+        "{dev}"
+    );
+    assert_eq!(fs::read_to_string(deps.join("x")).unwrap(), "x");
+    r.shutdown();
 }
 
 /// A copy of a project described by `file`, ready to have its services started.

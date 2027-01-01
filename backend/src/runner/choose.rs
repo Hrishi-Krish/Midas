@@ -423,15 +423,6 @@ impl Core {
                 f.git.error.clear();
                 by_hand_now(f);
                 self.event(&format!("{fid}: marked by you as merged to development"));
-                if let Some(env) = self
-                    .f(fid)
-                    .env
-                    .clone()
-                    .filter(|_| self.s.active.as_deref() != Some(fid))
-                {
-                    let ws = self.ws.clone();
-                    std::thread::spawn(move || ws.slim(&env));
-                }
             }
             // the Undo of a message: only the step it was shown for
             "reopen" if !field(d, "undo").is_empty() && field(d, "undo") != st => {

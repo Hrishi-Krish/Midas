@@ -166,8 +166,13 @@ pub fn branches(ctx: &Ctx, f: Option<&Feature>) -> Value {
     Value::Object(ctx.project.repos.iter().map(one).collect())
 }
 
+/// Whether the task's services can be started from its folder. Copied dependencies that are
+/// missing are copied when it is used, unless it is merged or deleted.
 pub fn runnable(ctx: &Ctx, f: &Feature) -> bool {
-    !ctx.project.services.is_empty() && f.env.as_ref().is_some_and(|e| envs::whole(ctx, e))
+    !ctx.project.services.is_empty()
+        && f.env
+            .as_ref()
+            .is_some_and(|e| f.keeps_copies() && e.exists() || envs::whole(ctx, e))
 }
 
 /// How the start of one service began.
