@@ -466,7 +466,9 @@ impl Runner {
             f.was = Some(std::mem::replace(&mut f.status, "deleted".into())); // asked for just as it finished
             f.was_queued = std::mem::take(&mut f.queued);
         }
-        if f.next_round && (f.is(&["built", "failed"]) || landing && f.status == "approved") {
+        // a task that failed in its brainstorm has no brief for a change round yet
+        let failed = f.status == "failed" && f.steps.contains_key("spec");
+        if f.next_round && (failed || f.status == "built" || landing && f.status == "approved") {
             c.start_round(fid);
         }
         c.save();

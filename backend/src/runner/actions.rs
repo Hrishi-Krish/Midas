@@ -18,6 +18,7 @@ use crate::util::{capital, field, head, now, strings, tail, truthy, which};
 type Job = Box<dyn FnOnce() -> Res<(bool, String)> + Send>;
 
 const NOT_NOW: &str = "That is not possible right now.";
+const BEING_PUSHED: &str = "It is being pushed. Wait a moment.";
 /// The longest notes a task keeps, in characters. The box on the page stops at the same number.
 const MEMO_MAX: usize = 20_000;
 
@@ -65,7 +66,9 @@ impl Runner {
                 std::thread::spawn(move || me.shutdown());
             }
             ("answer", _) if !text.is_empty() => {
-                answered_question(c, &field(d, "id"), &text)?;
+                if let Some(why) = answered_question(c, &field(d, "id"), &text)? {
+                    return Ok(Some(why));
+                }
             }
             ("message", Some(f)) if !text.is_empty() => {
                 let agent = d["agent"].as_str().ok_or("no agent was named")?.to_string();
@@ -174,7 +177,7 @@ impl Runner {
             ("revise", Some(f)) if !text.is_empty() => {
                 if c.f(f).git.busy {
                     // a push may be merging in its folder
-                    return Ok(Some("It is being pushed. Wait a moment.".into()));
+                    return Ok(Some(BEING_PUSHED.into()));
                 }
                 c.revise(f, &text);
             }
@@ -472,12 +475,39 @@ fn end(p: Arc<Proc>) {
     std::thread::spawn(move || p.kill());
 }
 
-fn answered_question(c: &mut Held, id: &str, text: &str) -> Result<(), String> {
-    let q =
-        c.s.questions
-            .iter_mut()
-            .find(|q| q.id == id)
-            .ok_or("that question is not there any more")?;
+/// Take the user's answer to a question. A refusal changes nothing.
+fn answered_question(c: &mut Held, id: &str, text: &str) -> Result<Refused, String> {
+    let state = &mut c.s; // the question is changed while its task is looked at
+    let q = state
+        .questions
+        .iter_mut()
+        .find(|q| q.id == id)
+        .ok_or("that question is not there any more")?;
+    if q.state == "dropped" {
+        return Ok(Some(
+            "That question was dropped, so it needs no answer any more.".into(),
+        ));
+    }
+    // an answer that was given already is changed, not given for the first time
+    if ["auto", "answered"].contains(&q.state.as_str()) {
+        let changeable = [
+            "ready", "waiting", "building", "paused", "built", "failed", "approved",
+        ];
+        let Some(f) = state.features.get(&q.feature).filter(|f| f.is(&changeable)) else {
+            return Ok(Some(
+                "This task is finished or not being built here, so its answers cannot be changed any more."
+                    .into(),
+            ));
+        };
+        if f.git.busy {
+            return Ok(Some(BEING_PUSHED.into()));
+        }
+        if q.answer.as_deref() == Some(text) {
+            return Ok(Some(
+                "That is already the answer, so nothing was changed.".into(),
+            ));
+        }
+    }
     let was = std::mem::replace(&mut q.state, "answered".into());
     q.answer = Some(text.into());
     let (fid, question) = (q.feature.clone(), q.question.clone());
@@ -497,5 +527,5 @@ fn answered_question(c: &mut Held, id: &str, text: &str) -> Result<(), String> {
         }
     }
     c.event(&format!("{fid}: you answered a question"));
-    Ok(())
+    Ok(None)
 }
