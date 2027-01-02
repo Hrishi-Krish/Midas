@@ -801,11 +801,27 @@ function waitMap(s){const c=chains(s),all=[...c.by.values()],none=all.length>0&&
 function sends(request,done){const line=el('p',{class:'warn say',role:'alert'});let on=false
  const say=t=>{if(!line.isConnected||!$('dlg').open)return toast(t);line.textContent=t;line.scrollIntoView({block:'nearest'})}
  return{line,submit:async e=>{e.preventDefault();if(on)return;on=true;line.textContent='';await post(request(),done,say);on=false}}}
+// What was typed for a new task stays in this browser until the task is added. Each project and each window has its own.
+function keeps(name,fields,pr){const root=PROJ().root,key=`menu-${name}:${root}`,usual=pr.value;let mine='',line=null
+ const texts=()=>fields.map(f=>f.value),drop=()=>{try{localStorage.removeItem(key)}catch{}}
+ const read=()=>{try{const k=JSON.parse(localStorage.getItem(key));return Array.isArray(k?.text)&&k.text.length===fields.length&&k.text.every(t=>typeof t==='string')?k:null}catch{return null}}
+ // If it cannot be saved, the older text goes too: it is no longer what was typed.
+ const save=()=>{if(!root)return;try{localStorage.setItem(key,JSON.stringify({text:texts(),tier:pr.value}))}catch{drop()}}
+ const typed=()=>texts().some(t=>t.trim()),was=root?read():null
+ for(const f of fields)f.addEventListener('input',()=>typed()?save():drop())
+ pr.addEventListener('input',()=>{if(typed())save()})
+ // The event forgets the text and lets the window follow, such as the preview.
+ const empty=()=>{for(const f of fields)f.value='';pr.value=usual;line.remove();fields[0].dispatchEvent(new Event('input'));fields[0].focus()}
+ if(was){fields.forEach((f,i)=>f.value=was.text[i]);if(S.tiers.includes(was.tier))pr.value=was.tier
+  line=el('div',{class:'row',id:'a-kept'},el('span',{class:'mut'},'Your unsent text is back.'),el('button',{type:'button',onclick:empty},'Start empty'))}
+ // Forgotten only if it is still what was sent: it can have changed meanwhile, also in another tab.
+ return{line,sending:()=>{mine=JSON.stringify(texts())},added:()=>{const k=read();if(k&&JSON.stringify(k.text)===mine)drop()}}}
 // With a task given, the window starts as a copy of it. Nothing is added before 'Add task'.
 function addTask(from){const ti=el('input',{required:'',maxlength:140,id:'a-title'}),tx=el('textarea',{rows:5}),pr=el('select',{},S.tiers.map(x=>el('option',{},x))),to=el('select',{},el('option',{value:'queue'},'End of the queue'),el('option',{value:'backlog'},'Top of the backlog'),el('option',{value:'start'},'Start now, and pause what is running'))
- const{line,submit}=sends(()=>({action:'add',title:ti.value,text:tx.value,tier:pr.value,to:to.value}),'Task added.')
+ const kept=from?null:keeps('new-task',[ti,tx],pr)
+ const{line,submit}=sends(()=>{kept?.sending();return{action:'add',title:ti.value,text:tx.value,tier:pr.value,to:to.value}},()=>{kept?.added();return'Task added.'})
  if(from){ti.value=[...'Copy of '+from.title].slice(0,140).join('');tx.value=from.text;if(S.tiers.includes(from.tier))pr.value=from.tier}
- popup(0,el('form',{onsubmit:submit},el('h2',{style:'margin:0'},'Add a task'),el('label',{class:'b'},'Title',ti),el('label',{class:'b'},'What should it do? The brainstorm works out the rest and shows you a summary.',tx),el('label',{class:'b'},'Priority',pr),el('label',{class:'b'},'Where',to),line,el('div',{class:'row'},el('button',{class:'p'},'Add task'),el('button',{type:'button',onclick:()=>$('dlg').close()},'Cancel'))));ti.focus()}
+ popup(0,el('form',{onsubmit:submit},el('h2',{style:'margin:0'},'Add a task'),kept?.line,el('label',{class:'b'},'Title',ti),el('label',{class:'b'},'What should it do? The brainstorm works out the rest and shows you a summary.',tx),el('label',{class:'b'},'Priority',pr),el('label',{class:'b'},'Where',to),line,el('div',{class:'row'},el('button',{class:'p'},'Add task'),el('button',{type:'button',onclick:()=>$('dlg').close()},'Cancel'))));ti.focus()}
 // Title and text can change until agents have read them; priority and waits until the task is finished.
 function editTask(f){const fixed=!!(f.branch||f.work)||f.status==='building',words={readonly:fixed?'':null,'aria-describedby':fixed&&'a-fixed'}
  const ti=el('input',{required:'',maxlength:140,id:'a-title',...words}),tx=el('textarea',{rows:5,...words}),pr=el('select',{},[...new Set([...S.tiers,f.tier])].map(x=>el('option',{},x)))
@@ -827,13 +843,14 @@ const rowsOf=t=>t.split('\n').flatMap(l=>{l=l.replace(/\s+/g,' ').trim().replace
 function addSeveral(){let rows=[],sending=false
  const box=el('textarea',{rows:8,id:'a-title',placeholder:'- Export to Excel: the numbers as a file\n- Remember the last open tab',oninput:()=>sync()}),list=el('ol',{class:'preview',tabindex:0,'aria-label':'Preview'}),pr=el('select',{},S.tiers.map(x=>el('option',{},x))),to=el('select',{},el('option',{value:'queue'},'End of the queue'),el('option',{value:'backlog'},'Top of the backlog')),bad=el('p',{class:'warn',role:'alert'}),go=el('button',{class:'p'})
  const sync=()=>{rows=rowsOf(box.value);list.hidden=!rows.length;list.replaceChildren(...rows.map(r=>el('li',{},el('strong',{},r.title),r.text&&el('span',{class:'mut'},' '+r.text))));go.textContent=rows.length?'Add '+many(rows.length,'task'):'Add';go.disabled=sending||!rows.length}
- const send=async e=>{e.preventDefault();if(sending||!rows.length)return;const n=rows.length;sending=true;box.readOnly=true;bad.textContent='';go.disabled=true
+ const send=async e=>{e.preventDefault();if(sending||!rows.length)return;const n=rows.length;kept.sending();sending=true;box.readOnly=true;bad.textContent='';go.disabled=true
   const why=await api({action:'add',tasks:rows,tier:pr.value,to:to.value})
-  if(!why){if(go.isConnected)$('dlg').close();toast(many(n,'task')+' added.')}
+  if(!why){kept.added();if(go.isConnected)$('dlg').close();toast(many(n,'task')+' added.')}
   else{sending=false;box.readOnly=false;sync();bad.textContent=why==='Not connected.'?'Not connected. Look at the list of tasks before you try again: they may have been added.':why
    if(go.isConnected){if(!$('dlg').open)popup(0,form);go.focus()}else toast(bad.textContent)}
   await tick()}
- const form=el('form',{onsubmit:send},el('h2',{style:'margin:0'},'Add several tasks'),el('label',{class:'b'},'One per line. After a colon you can say what it should do.',box),list,el('div',{class:'row'},el('label',{class:'b'},'Priority',pr),el('label',{class:'b'},'Where',to)),bad,el('div',{class:'row'},go,el('button',{type:'button',onclick:()=>$('dlg').close()},'Cancel')));sync();popup(0,form);box.focus()}
+ const kept=keeps('new-tasks',[box],pr)
+ const form=el('form',{onsubmit:send},el('h2',{style:'margin:0'},'Add several tasks'),kept.line,el('label',{class:'b'},'One per line. After a colon you can say what it should do.',box),list,el('div',{class:'row'},el('label',{class:'b'},'Priority',pr),el('label',{class:'b'},'Where',to)),bad,el('div',{class:'row'},go,el('button',{type:'button',onclick:()=>$('dlg').close()},'Cancel')));sync();popup(0,form);box.focus()}
 
 // ---- One task ----
 const STEP={setup:['Set up','Its own branch and packages'],brainstorm:['Brainstorm','Decides what exactly to build'],plan:['Plan','Splits the work for the builders'],build:['Build','The code is written'],checks:['Checks','Lint, tests and builds, without AI'],test:['Test','Tries it on a local build'],review:['Your review','Try it, approve it or ask for changes']}
