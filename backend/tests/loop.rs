@@ -1120,6 +1120,98 @@ fn add_delete_restore() {
     assert_eq!(w.st("ADD-001"), "built");
 }
 
+/// Adds a task that waits for these.
+fn add_waiting(w: &World, to: &str, waits: &Value) -> Option<String> {
+    act(
+        &w.r,
+        json!({"action": "add", "title": "Later", "to": to, "depends_on": waits}),
+    )
+}
+
+#[test]
+fn a_task_added_with_a_wait_starts_after_the_merge() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.local_commits = false);
+    w.quiet();
+    leave(&w, false, &[(A, "built", &[])]);
+    assert_eq!(add_waiting(&w, "queue", &json!([A])), None);
+    let held = |w: &World| {
+        assert_eq!(w.st("ADD-001"), "ready");
+        assert!(w.r.lock().f("ADD-001").queued);
+        let view = w.r.view();
+        let shown = view["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "ADD-001")
+            .unwrap();
+        assert_eq!(shown["waits"], json!([A]));
+    };
+    looks(&mut w);
+    held(&w);
+    w.again(false);
+    looks(&mut w);
+    held(&w);
+
+    assert_eq!(w.on("approve", A, json!({})), None);
+    assert_eq!(w.on("merged", A, json!({})), None);
+    w.to("ADD-001", "built");
+}
+
+#[test]
+fn start_now_with_an_open_wait_adds_nothing() {
+    let w = World::planned();
+    w.ctx.set(|c| c.local_commits = false);
+    w.edit(|f| f.status = "building".into());
+    let counts = |w: &World| {
+        let c = w.r.lock();
+        (c.s.features.len(), c.s.order.clone(), c.s.events.len())
+    };
+    let before = counts(&w);
+    assert_eq!(
+        add_waiting(&w, "start", &json!([F])).as_deref(),
+        Some(
+            "A task that waits for others cannot start now. Choose the queue or the backlog, or remove the waits."
+        )
+    );
+    assert_eq!(counts(&w), before);
+    assert_eq!((w.st(F), w.f().skip), ("building".into(), None));
+
+    w.edit(|f| f.status = "merged".into());
+    assert_eq!(add_waiting(&w, "start", &json!([F])), None);
+    assert_eq!(w.st("ADD-001"), "ready");
+    assert_eq!(w.st("ADD-002"), "");
+}
+
+#[test]
+fn start_now_may_build_on_one_finished_task() {
+    let w = World::planned();
+    w.ctx.set(|c| c.local_commits = true);
+    w.edit(|f| f.status = "built".into());
+    assert_eq!(add_waiting(&w, "start", &json!([F])), None);
+    assert_eq!(w.r.lock().f("ADD-001").depends_on, [F]);
+}
+
+#[test]
+fn waits_of_a_new_task_are_cleaned() {
+    let w = World::planned();
+    let waits = |id: &str| w.r.lock().f(id).depends_on.clone();
+    assert_eq!(add_waiting(&w, "backlog", &json!([C, "nope", C])), None);
+    assert_eq!(waits("ADD-001"), [C]);
+    assert!(!w.r.lock().f("ADD-001").queued);
+
+    assert_eq!(add_waiting(&w, "queue", &json!(C)), None);
+    assert!(waits("ADD-002").is_empty(), "not a list");
+    let plain = json!({"action": "add", "title": "Plain"});
+    assert_eq!(act(&w.r, plain), None);
+    assert!(waits("ADD-003").is_empty(), "no field");
+    let several = json!({"action": "add", "tasks": [{"title": "One"}], "depends_on": [C]});
+    assert_eq!(act(&w.r, several), None);
+    assert!(waits("ADD-004").is_empty(), "several at once");
+
+    assert_eq!(w.r.view()["add_waits"], json!(true));
+}
+
 fn three() -> Value {
     json!([{"title": "First"}, {"title": "The *second*", "text": "in  blue"}, {"title": "Third"}])
 }

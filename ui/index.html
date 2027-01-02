@@ -801,23 +801,29 @@ function waitMap(s){const c=chains(s),all=[...c.by.values()],none=all.length>0&&
 function sends(request,done){const line=el('p',{class:'warn say',role:'alert'});let on=false
  const say=t=>{if(!line.isConnected||!$('dlg').open)return toast(t);line.textContent=t;line.scrollIntoView({block:'nearest'})}
  return{line,submit:async e=>{e.preventDefault();if(on)return;on=true;line.textContent='';await post(request(),done,say);on=false}}}
+// The tasks to wait for, in Edit and Add: a search field and a list. `on` holds the ticked ids and follows each tick.
+function waitList(on,self,ticked){const box=el('div',{class:'pickdeps',role:'group','aria-label':'Wait until these are merged'}),find=el('input',{type:'search',placeholder:'Find a task','aria-label':'Find a task to wait for',onkeydown:e=>{if(e.key==='Enter')e.preventDefault()}})
+ // Filled on opening and on searching, not on ticking, so that the keyboard stays where it is.
+ const fill=()=>{const q=find.value.trim().toLowerCase(),rows=S.features.filter(x=>x.id!==self&&(on.has(x.id)||!['merged','already_done','deleted'].includes(x.status))&&(x.id+' '+x.title).toLowerCase().includes(q)).sort((a,b)=>on.has(b.id)-on.has(a.id))
+  box.replaceChildren(...rows.map(x=>el('label',{class:'c'},Object.assign(el('input',{type:'checkbox',onchange:e=>{e.target.checked?on.add(x.id):on.delete(x.id);ticked?.()}}),{checked:on.has(x.id)}),el('span',{class:'id'},x.id),el('span',{},x.title))));if(!rows.length)box.append(el('p',{class:'mut'},'No match.'))}
+ find.oninput=fill;fill();return[find,box]}
 // With a task given, the window starts as a copy of it. Nothing is added before 'Add task'.
 function addTask(from){const ti=el('input',{required:'',maxlength:140,id:'a-title'}),tx=el('textarea',{rows:5}),pr=el('select',{},S.tiers.map(x=>el('option',{},x))),to=el('select',{},el('option',{value:'queue'},'End of the queue'),el('option',{value:'backlog'},'Top of the backlog'),el('option',{value:'start'},'Start now, and pause what is running'))
- const{line,submit}=sends(()=>({action:'add',title:ti.value,text:tx.value,tier:pr.value,to:to.value}),'Task added.')
+ // Offered only if the program that answers can take waits: an older one would drop them.
+ const open=x=>!over(x)&&x.status!=='deleted',can=S.add_waits&&S.features.some(open)
+ const on=new Set((can&&from?.depends_on||[]).filter(i=>S.features.some(x=>x.id===i&&open(x))))
+ const sum=el('summary',{}),count=()=>{sum.textContent='Wait until these are merged'+(on.size?` (${on.size})`:'')};count()
+ const{line,submit}=sends(()=>({action:'add',title:ti.value,text:tx.value,tier:pr.value,to:to.value,...(on.size?{depends_on:[...on]}:{})}),'Task added.')
  if(from){ti.value=[...'Copy of '+from.title].slice(0,140).join('');tx.value=from.text;if(S.tiers.includes(from.tier))pr.value=from.tier}
- popup(0,el('form',{onsubmit:submit},el('h2',{style:'margin:0'},'Add a task'),el('label',{class:'b'},'Title',ti),el('label',{class:'b'},'What should it do? The brainstorm works out the rest and shows you a summary.',tx),el('label',{class:'b'},'Priority',pr),el('label',{class:'b'},'Where',to),line,el('div',{class:'row'},el('button',{class:'p'},'Add task'),el('button',{type:'button',onclick:()=>$('dlg').close()},'Cancel'))));ti.focus()}
+ popup(0,el('form',{onsubmit:submit},el('h2',{style:'margin:0'},'Add a task'),el('label',{class:'b'},'Title',ti),el('label',{class:'b'},'What should it do? The brainstorm works out the rest and shows you a summary.',tx),el('label',{class:'b'},'Priority',pr),can&&el('details',{id:'a-waits',style:'margin:13px 0'},sum,el('div',{class:'waits'},...waitList(on,null,count))),el('label',{class:'b'},'Where',to),line,el('div',{class:'row'},el('button',{class:'p'},'Add task'),el('button',{type:'button',onclick:()=>$('dlg').close()},'Cancel'))));ti.focus()}
 // Title and text can change until agents have read them; priority and waits until the task is finished.
 function editTask(f){const fixed=!!(f.branch||f.work)||f.status==='building',words={readonly:fixed?'':null,'aria-describedby':fixed&&'a-fixed'}
  const ti=el('input',{required:'',maxlength:140,id:'a-title',...words}),tx=el('textarea',{rows:5,...words}),pr=el('select',{},[...new Set([...S.tiers,f.tier])].map(x=>el('option',{},x)))
  ti.value=f.title;tx.value=f.text;pr.value=f.tier
- const was=new Set(f.depends_on),on=new Set(was),box=el('div',{class:'pickdeps',role:'group','aria-label':'Wait until these are merged'}),find=el('input',{type:'search',placeholder:'Find a task','aria-label':'Find a task to wait for',onkeydown:e=>{if(e.key==='Enter')e.preventDefault()}})
- // Filled on opening and on searching, not on ticking, so that the keyboard stays where it is.
- const fill=()=>{const q=find.value.trim().toLowerCase(),rows=S.features.filter(x=>x.id!==f.id&&(on.has(x.id)||!['merged','already_done','deleted'].includes(x.status))&&(x.id+' '+x.title).toLowerCase().includes(q)).sort((a,b)=>on.has(b.id)-on.has(a.id))
-  box.replaceChildren(...rows.map(x=>el('label',{class:'c'},Object.assign(el('input',{type:'checkbox',onchange:e=>e.target.checked?on.add(x.id):on.delete(x.id)}),{checked:on.has(x.id)}),el('span',{class:'id'},x.id),el('span',{},x.title))));if(!rows.length)box.append(el('p',{class:'mut'},'No match.'))}
- find.oninput=fill;fill()
+ const was=new Set(f.depends_on),on=new Set(was)
  const{line,submit}=sends(()=>({action:'edit',feature:f.id,tier:pr.value,...(fixed?{}:{title:ti.value,text:tx.value}),...(on.size!==was.size||[...on].some(x=>!was.has(x))?{depends_on:[...on]}:{})}),'Saved.')
  popup(0,el('form',{onsubmit:submit},el('h2',{style:'margin:0'},'Edit '+f.id),fixed&&el('p',{class:'mut',id:'a-fixed'},'Agents have read the title and text already, so those are fixed. To change what is built, use Request a change or add input before a step.'),
-  el('label',{class:'b'},'Title',ti),el('label',{class:'b'},'What should it do?',tx),el('label',{class:'b'},'Priority',pr),f.depends_on&&el('div',{class:'waits'},el('span',{},'Wait until these are merged'),find,box),line,el('div',{class:'row'},el('button',{class:'p'},'Save'),el('button',{type:'button',onclick:()=>$('dlg').close()},'Cancel'))));(fixed?pr:ti).focus()}
+  el('label',{class:'b'},'Title',ti),el('label',{class:'b'},'What should it do?',tx),el('label',{class:'b'},'Priority',pr),f.depends_on&&el('div',{class:'waits'},el('span',{},'Wait until these are merged'),...waitList(on,f.id)),line,el('div',{class:'row'},el('button',{class:'p'},'Save'),el('button',{type:'button',onclick:()=>$('dlg').close()},'Cancel'))));(fixed?pr:ti).focus()}
 
 // Several at once: one task per line, pasted from notes or a ticket. Titles are cleaned as the program does it.
 const rowsOf=t=>t.split('\n').flatMap(l=>{l=l.replace(/\s+/g,' ').trim().replace(/^(?:[-*+•–]|\d+[.)])(?: |$)/,'').replace(/^(?:\[[ xX]\]|[☐☑]\uFE0F?) ?/,'')
