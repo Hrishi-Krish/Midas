@@ -24,6 +24,7 @@ const TIME: Duration = Duration::from_secs(3600);
 const AGENT: &str = "settler";
 const LIMIT: &str =
     "Claude usage is used up for now, so the conflict was not settled. Try again after the reset.";
+const AWAY: &str = "Claude cannot be reached, so the conflict was not settled. Try again when the connection is back.";
 
 /// Who asked for the merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +46,8 @@ struct Talk {
 enum Said {
     Done(String),
     Limit,
+    /// With what Claude Code said.
+    Unreachable(String),
 }
 
 impl Runner {
@@ -265,7 +268,8 @@ impl Runner {
         c.save();
     }
 
-    /// One answer of the agent. Waits for the usage limit only where nobody is waiting for the result.
+    /// One answer of the agent. Waits for the usage limit, and until Claude can be reached, only where nobody is
+    /// waiting for the result.
     fn hear_settler(
         &self,
         fid: &str,
@@ -280,11 +284,22 @@ impl Runner {
             } else if self.lock().s.limit.until() > now() {
                 return Err(Halt::Failed(LIMIT.into()));
             }
+            let from = now();
             match self.run_settler(fid, desk, talk, &ask)? {
                 Said::Done(text) => return Ok(text),
                 Said::Limit if by == For::Push => return Err(Halt::Failed(LIMIT.into())),
                 Said::Limit if talk.begun => ask = CONTINUE.into(),
                 Said::Limit => {}
+                Said::Unreachable(why) if by == For::Push => {
+                    return Err(Halt::Failed(format!("{AWAY} It said: {why}")));
+                }
+                Said::Unreachable(why) => {
+                    // the gate at the top of the loop waits
+                    self.lock().unreachable(from, &why);
+                    if talk.begun {
+                        ask = CONTINUE.into();
+                    }
+                }
             }
         }
     }
@@ -342,35 +357,38 @@ impl Runner {
             c.procs.insert(key.clone(), p.clone());
             (p, pipe)
         };
-        let begun = Instant::now();
+        let (begun, from) = (Instant::now(), now());
         let timer = p.end_after(TIME);
         begin(&p, ask);
         let (mut limited, mut out, mut cost) = (false, None, talk.cost);
-        let rest = follow(pipe, &mut raw, |d| match d["type"].as_str().unwrap_or("") {
-            "system" if d["subtype"] == "init" => talk.begun = true,
-            "assistant" => {
-                for x in list(&d["message"], "content") {
-                    let what = first(&x["input"], &["description", "file_path", "pattern"]);
-                    let said = field(x, "text");
-                    let line = if x["type"] == "text" { &said } else { &what };
-                    if let Some(line) = line.lines().find(|x| !x.trim().is_empty()) {
-                        self.lock().fm(fid).git.last = head(line.trim(), 200).into();
+        let rest = follow(pipe, &mut raw, |d| {
+            self.lock().reached(from, d);
+            match d["type"].as_str().unwrap_or("") {
+                "system" if d["subtype"] == "init" => talk.begun = true,
+                "assistant" => {
+                    for x in list(&d["message"], "content") {
+                        let what = first(&x["input"], &["description", "file_path", "pattern"]);
+                        let said = field(x, "text");
+                        let line = if x["type"] == "text" { &said } else { &what };
+                        if let Some(line) = line.lines().find(|x| !x.trim().is_empty()) {
+                            self.lock().fm(fid).git.last = head(line.trim(), 200).into();
+                        }
                     }
                 }
+                "rate_limit_event" => limited |= self.lock().note_limit(&d["rate_limit_info"]),
+                "result" => {
+                    cost = cost.max(number(d, "total_cost_usd"));
+                    out = Some(d.clone());
+                    p.close();
+                }
+                _ => {}
             }
-            "rate_limit_event" => limited |= self.lock().note_limit(&d["rate_limit_info"]),
-            "result" => {
-                cost = cost.max(number(d, "total_cost_usd"));
-                out = Some(d.clone());
-                p.close();
-            }
-            _ => {}
         });
         p.wait();
         drop(timer);
         let late = (begun.elapsed() >= TIME).then_some(Ended::Late);
         let said = match out.as_ref().map_or(Some(Ended::Error), Ended::of) {
-            Some(Ended::Error) if limited => Some(Ended::Limit),
+            Some(Ended::Error | Ended::Unreachable) if limited => Some(Ended::Limit),
             x => x,
         };
         let mut c = self.lock();
@@ -391,6 +409,9 @@ impl Runner {
             )));
         };
         let text = field(&d, "result");
+        if said == Some(Ended::Unreachable) {
+            return Ok(Said::Unreachable(head(&text, 300).into()));
+        }
         if field(&d, "subtype").contains("budget") {
             return Err(spent());
         }

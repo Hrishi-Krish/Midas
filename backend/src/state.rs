@@ -7,6 +7,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::away::Away;
 use crate::config::Config;
 use crate::project::Project;
 use crate::re;
@@ -52,6 +53,9 @@ pub struct State {
     /// There while this file cannot be written.
     #[serde(skip)]
     pub unsaved: Option<Unsaved>,
+    /// There while Claude cannot be reached. Not saved: after a restart Midas simply tries again.
+    #[serde(skip)]
+    pub away: Option<Away>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -745,6 +749,7 @@ impl State {
             recovered: None,
             project: Arc::default(),
             unsaved: None,
+            away: None,
             other: Map::new(),
         }
     }
@@ -1028,6 +1033,14 @@ mod tests {
         s.unsaved = Some(Unsaved::new("state.json".into(), &e));
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v.get("unsaved"), None, "{v}");
+    }
+
+    #[test]
+    fn the_wait_for_claude_is_not_written_to_the_file() {
+        let mut s = State::empty();
+        s.away = Some(Away::default());
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v.get("away"), None, "{v}");
     }
 
     #[test]

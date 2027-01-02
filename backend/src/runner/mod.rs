@@ -27,8 +27,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tracing::{error, warn};
 
+use crate::away::Away;
 use crate::config::{Ctx, TRY};
 use crate::conflict;
+use crate::ended::{Ended, from_claude_code};
 use crate::envs::{Files, Services};
 use crate::panel;
 use crate::process::{EnvError, Proc, hold};
@@ -262,8 +264,8 @@ impl Runner {
         c
     }
 
-    /// Every agent turn passes here: stop, skip, pause, usage limits, the user's daily spending limit and a task list
-    /// that cannot be saved.
+    /// Every agent turn passes here: stop, skip, pause, usage limits, the user's daily spending limit, a task list
+    /// that cannot be saved and Claude out of reach.
     fn gate(&self, fid: Option<&str>) -> Go<()> {
         self.wait_until_open(fid, true)
     }
@@ -285,7 +287,10 @@ impl Runner {
             }
             c.halted_now(fid)?;
             let open = c.s.unsaved.is_none()
-                && (!ai || c.s.paused.is_none() && now() >= c.s.limit.until());
+                && (!ai
+                    || c.s.paused.is_none()
+                        && now() >= c.s.limit.until()
+                        && !c.s.away.as_ref().is_some_and(Away::waits));
             if open {
                 if ai && !counted && c.s.limit.daily.is_some() {
                     drop(c); // reading the logs must not hold up the page
@@ -377,6 +382,7 @@ impl Runner {
             } else {
                 "waiting: nothing can be built until you review, merge or answer something".into()
             };
+            c.s.away = None; // nothing is left that would try again
             c.stand_still(auto && !full);
             c.report();
             drop(self.nap(c, Duration::from_secs(10)));
@@ -573,8 +579,8 @@ impl Runner {
             .into_iter()
             .map(|[id, title, tier, _]| json!({"id": id, "title": title, "tier": tier}))
             .collect();
-        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
-            "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
+        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "away": c.s.away.as_ref().map(|a| json!({"why": a.why, "until": a.until})), "features": fs,
+            "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "add_waits": true, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
             "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "eta": cur.filter(|f| f.id != "QUEUE").and_then(|f| times::eta(f, &c.s)).map(util::whole), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "starting": c.starting.as_ref().map(|x| &x.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
     }
 
@@ -1006,6 +1012,34 @@ impl Core {
         }
     }
 
+    /// A run that began at `began` could not reach Claude: everything waits, and tries again later.
+    fn unreachable(&mut self, began: f64, why: &str) {
+        let (first, pace) = (self.s.away.is_none(), self.ctx.pace);
+        self.s
+            .away
+            .get_or_insert_default()
+            .failed(began, now(), why, pace);
+        if first {
+            self.event(&format!(
+                "Claude cannot be reached: {}. Midas waits and tries again by itself.",
+                why.trim_end_matches('.')
+            ));
+        }
+    }
+
+    /// Ends the wait if this line of a run that began at `began` shows that Claude answered.
+    fn reached(&mut self, began: f64, line: &Value) {
+        let answered = match line["type"].as_str() {
+            Some("assistant") => !from_claude_code(line),
+            Some("result") => Ended::of(line) != Some(Ended::Unreachable),
+            _ => false,
+        };
+        if answered && self.s.away.as_ref().is_some_and(|a| a.ended_by(began)) {
+            self.s.away = None;
+            self.event("Claude answers again.");
+        }
+    }
+
     /// Remember what Claude says about its limits. True if it refused.
     pub fn note_limit(&mut self, info: &Value) -> bool {
         let none = serde_json::Map::new();
@@ -1249,10 +1283,11 @@ fn records(step: &str, r: usize) -> Vec<String> {
     }
 }
 
-/// The user's requirement list as tasks: id, title, tier and line.
+/// The user's requirement list as tasks: id, title, tier and line, with the indented lines below it.
 fn requirements(text: &str, tiers: &[String]) -> Vec<[String; 4]> {
     let (mut out, mut tier) = (vec![], None);
-    for line in text.lines() {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
         if line.starts_with("## ") {
             tier = re!(r"^## (.+?)(?: \(\d+\))?$")
                 .captures(line)
@@ -1262,15 +1297,41 @@ fn requirements(text: &str, tiers: &[String]) -> Vec<[String; 4]> {
             &tier,
             re!(r"^- \*\*([A-Z][A-Z0-9]*-\d+) (.+?)\*\*").captures(line),
         ) {
-            out.push([
-                m[1].into(),
-                m[2].into(),
-                t.clone(),
-                line.trim_start_matches("- ").into(),
-            ]);
+            let mut below = vec![];
+            while let Some(x) = lines.next_if(|x| x.starts_with([' ', '\t']) || x.trim().is_empty())
+            {
+                below.push(x.trim_end());
+            }
+            let mut whole = vec![line.trim_start_matches("- ")];
+            whole.extend(unindented(below));
+            out.push([m[1].into(), m[2].into(), t.clone(), whole.join("\n")]);
         }
     }
     out
+}
+
+/// The lines below an item without the indentation they share and without blank lines at the end.
+fn unindented(mut lines: Vec<&str>) -> Vec<&str> {
+    while lines.last().is_some_and(|x| x.is_empty()) {
+        lines.pop();
+    }
+    let shared = lines
+        .iter()
+        .filter(|x| !x.is_empty())
+        .map(|x| {
+            x.strip_suffix(x.trim_start_matches([' ', '\t']))
+                .unwrap_or_default()
+        })
+        .reduce(|a, b| {
+            // only spaces and tabs, so bytes are characters
+            let same = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+            a.get(..same).unwrap_or_default()
+        })
+        .unwrap_or_default();
+    lines
+        .iter()
+        .map(|x| x.strip_prefix(shared).unwrap_or(x))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1298,6 +1359,126 @@ mod tests {
             let r = Runner::new(ctx.clone(), Real::new(ctx), true).unwrap();
             let about = r.about();
             assert_eq!(about.get("demo").is_some(), marked, "{about}");
+        }
+    }
+
+    fn listed(text: &str) -> Vec<[String; 4]> {
+        requirements(text, &["Must have".into(), "Should have".into()])
+    }
+
+    fn item(id: &str, title: &str, tier: &str, line: &str) -> [String; 4] {
+        [id, title, tier, line].map(String::from)
+    }
+
+    /// The only item of a list with this text below the heading.
+    fn line_of(items: &str) -> String {
+        let all = listed(&format!("## Must have\n{items}"));
+        assert_eq!(all.len(), 1, "{all:?}");
+        all[0][3].clone()
+    }
+
+    #[test]
+    fn items_of_one_line_are_read_as_they_are() {
+        let text = "# List\n## Must have (2)\n\n- **SHOP-2 Pay**  by   invoice  \n\n- **SHOP-1 Ship** now\n\n## Later\n- **SHOP-3 No** no\n## Should have\n- **SHOP-4 Export**\n";
+        assert_eq!(
+            listed(text),
+            [
+                item(
+                    "SHOP-2",
+                    "Pay",
+                    "Must have",
+                    "**SHOP-2 Pay**  by   invoice  "
+                ),
+                item("SHOP-1", "Ship", "Must have", "**SHOP-1 Ship** now"),
+                item("SHOP-4", "Export", "Should have", "**SHOP-4 Export**"),
+            ]
+        );
+    }
+
+    #[test]
+    fn indented_lines_below_an_item_belong_to_it() {
+        for first in ["**SHOP-12 Pay** Later", "**SHOP-12 Pay**"] {
+            let items = format!("- {first}\n  - a  \n  - b\n  - c\n");
+            assert_eq!(line_of(&items), format!("{first}\n- a\n- b\n- c"));
+        }
+    }
+
+    #[test]
+    fn levels_and_paragraphs_are_kept() {
+        let text =
+            "## Must have\n- **SHOP-1 A**\n  - a\n    - below\n   \n  More.\n\n\n- **SHOP-2 B**\n";
+        assert_eq!(
+            listed(text),
+            [
+                item(
+                    "SHOP-1",
+                    "A",
+                    "Must have",
+                    "**SHOP-1 A**\n- a\n  - below\n\nMore."
+                ),
+                item("SHOP-2", "B", "Must have", "**SHOP-2 B**"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unindented_line_ends_an_item() {
+        for end in ["A paragraph", "- point", "### heading", "## Should have"] {
+            let items = format!("- **SHOP-1 A**\n  kept\n{end}\n  nobody's\n");
+            assert_eq!(line_of(&items), "**SHOP-1 A**\nkept", "{end}");
+        }
+    }
+
+    #[test]
+    fn indented_items_and_headings_are_text() {
+        let text = "## Must have\n- **SHOP-1 A**\n  - **SHOP-13 Title**\n  ## Should have\n- **SHOP-2 B**\n";
+        assert_eq!(
+            listed(text),
+            [
+                item(
+                    "SHOP-1",
+                    "A",
+                    "Must have",
+                    "**SHOP-1 A**\n- **SHOP-13 Title**\n## Should have"
+                ),
+                item("SHOP-2", "B", "Must have", "**SHOP-2 B**"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_below_an_item_of_an_unknown_tier_are_ignored() {
+        let text = "## Later\n- **SHOP-1 A**\n  - a\n## Must have\n- **SHOP-2 B**\n";
+        assert_eq!(
+            listed(text),
+            [item("SHOP-2", "B", "Must have", "**SHOP-2 B**")]
+        );
+    }
+
+    #[test]
+    fn a_number_twice_keeps_its_own_lines() {
+        let text = "## Must have\n- **SHOP-1 A**\n  one\n- **SHOP-1 B**\n  two\n";
+        assert_eq!(
+            listed(text),
+            [
+                item("SHOP-1", "A", "Must have", "**SHOP-1 A**\none"),
+                item("SHOP-1", "B", "Must have", "**SHOP-1 B**\ntwo"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tabs_windows_line_ends_and_no_last_line_end_work() {
+        for (items, want) in [
+            ("- **SHOP-1 A**\n\ta\n\t\tb", "**SHOP-1 A**\na\n\tb"),
+            ("- **SHOP-1 A**\n\ta\n  b", "**SHOP-1 A**\n\ta\n  b"),
+            (
+                "- **SHOP-1 A**\r\n  a\r\n\r\n  b\r\n",
+                "**SHOP-1 A**\na\n\nb",
+            ),
+            ("- **SHOP-1 A**\n  a", "**SHOP-1 A**\na"),
+        ] {
+            assert_eq!(line_of(items), want, "{items:?}");
         }
     }
 }

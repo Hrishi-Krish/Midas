@@ -46,11 +46,57 @@ fn end() -> ! {
     exit(0)
 }
 
+/// Claude cannot be reached: the file `down-<agent>` holds how the next calls fail, one word each. `none`: no
+/// connection. A number: that status. `crash`: no result at all.
+fn down(sc: &Path, name: &str) {
+    let file = sc.join(format!("down-{name}"));
+    let Ok(text) = fs::read_to_string(&file) else {
+        return;
+    };
+    let mut words = text.split_whitespace();
+    let Some(how) = words.next() else {
+        return;
+    };
+    let rest: Vec<&str> = words.collect();
+    if rest.is_empty() {
+        fs::remove_file(&file).unwrap();
+    } else {
+        fs::write(&file, rest.join(" ")).unwrap();
+    }
+    if how == "crash" {
+        exit(3);
+    }
+    let (said, error, status) = how.parse::<u16>().map_or_else(
+        |_| {
+            (
+                "API Error: Connection refused (ECONNREFUSED)".to_string(),
+                json!("connection_failed"),
+                Value::Null,
+            )
+        },
+        |x| {
+            (
+                format!("API Error: {x} it did not work"),
+                Value::Null,
+                json!(x),
+            )
+        },
+    );
+    emit(
+        json!({"type": "assistant", "is_api_error_message": true, "message": {"model": "<synthetic>", "content": [{"type": "text", "text": said}]}}),
+    );
+    emit(
+        json!({"type": "result", "subtype": "success", "is_error": true, "result": said, "api_error": error, "api_error_status": status, "total_cost_usd": 0, "modelUsage": {}}),
+    );
+    exit(1);
+}
+
 /// Settles a merge conflict: the n-th answer writes the files in `settle-n` and says what `settle-say` holds.
 fn settle(sc: &Path, args: &str, msg: &str) -> ! {
     let log = sc.join("settles.log");
     let n = fs::read_to_string(&log).map_or(0, |x| x.lines().count()) + 1;
     note(log, json!({"args": args, "msg": msg}));
+    down(sc, "settle");
     if fs::remove_file(sc.join("settle-slow")).is_ok() {
         std::thread::sleep(std::time::Duration::from_secs(20));
     }
@@ -161,7 +207,7 @@ fn main() {
         .collect();
     note(
         sc.join("calls.log"),
-        json!({"f": task, "name": name, "n": st["n"], "resume": has("--resume"), "model": after("--model"), "msg": tail,
+        json!({"f": task, "name": name, "n": st["n"], "sid": sid, "resume": has("--resume"), "model": after("--model"), "msg": tail,
             "settings": after("--settings"), "mode": after("--permission-mode"), "budget": after("--max-budget-usd"),
             // the task's own words, which come early in a long message
             "line": requirement(&msg)}),
@@ -170,6 +216,7 @@ fn main() {
 
     // A flag is a file; it works once.
     let flag = |x: &str| fs::remove_file(sc.join(format!("{x}-{name}"))).is_ok();
+    down(&sc, &name);
     if flag("limit") {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

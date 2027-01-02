@@ -1120,6 +1120,98 @@ fn add_delete_restore() {
     assert_eq!(w.st("ADD-001"), "built");
 }
 
+/// Adds a task that waits for these.
+fn add_waiting(w: &World, to: &str, waits: &Value) -> Option<String> {
+    act(
+        &w.r,
+        json!({"action": "add", "title": "Later", "to": to, "depends_on": waits}),
+    )
+}
+
+#[test]
+fn a_task_added_with_a_wait_starts_after_the_merge() {
+    let mut w = World::new();
+    w.ctx.set(|c| c.local_commits = false);
+    w.quiet();
+    leave(&w, false, &[(A, "built", &[])]);
+    assert_eq!(add_waiting(&w, "queue", &json!([A])), None);
+    let held = |w: &World| {
+        assert_eq!(w.st("ADD-001"), "ready");
+        assert!(w.r.lock().f("ADD-001").queued);
+        let view = w.r.view();
+        let shown = view["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "ADD-001")
+            .unwrap();
+        assert_eq!(shown["waits"], json!([A]));
+    };
+    looks(&mut w);
+    held(&w);
+    w.again(false);
+    looks(&mut w);
+    held(&w);
+
+    assert_eq!(w.on("approve", A, json!({})), None);
+    assert_eq!(w.on("merged", A, json!({})), None);
+    w.to("ADD-001", "built");
+}
+
+#[test]
+fn start_now_with_an_open_wait_adds_nothing() {
+    let w = World::planned();
+    w.ctx.set(|c| c.local_commits = false);
+    w.edit(|f| f.status = "building".into());
+    let counts = |w: &World| {
+        let c = w.r.lock();
+        (c.s.features.len(), c.s.order.clone(), c.s.events.len())
+    };
+    let before = counts(&w);
+    assert_eq!(
+        add_waiting(&w, "start", &json!([F])).as_deref(),
+        Some(
+            "A task that waits for others cannot start now. Choose the queue or the backlog, or remove the waits."
+        )
+    );
+    assert_eq!(counts(&w), before);
+    assert_eq!((w.st(F), w.f().skip), ("building".into(), None));
+
+    w.edit(|f| f.status = "merged".into());
+    assert_eq!(add_waiting(&w, "start", &json!([F])), None);
+    assert_eq!(w.st("ADD-001"), "ready");
+    assert_eq!(w.st("ADD-002"), "");
+}
+
+#[test]
+fn start_now_may_build_on_one_finished_task() {
+    let w = World::planned();
+    w.ctx.set(|c| c.local_commits = true);
+    w.edit(|f| f.status = "built".into());
+    assert_eq!(add_waiting(&w, "start", &json!([F])), None);
+    assert_eq!(w.r.lock().f("ADD-001").depends_on, [F]);
+}
+
+#[test]
+fn waits_of_a_new_task_are_cleaned() {
+    let w = World::planned();
+    let waits = |id: &str| w.r.lock().f(id).depends_on.clone();
+    assert_eq!(add_waiting(&w, "backlog", &json!([C, "nope", C])), None);
+    assert_eq!(waits("ADD-001"), [C]);
+    assert!(!w.r.lock().f("ADD-001").queued);
+
+    assert_eq!(add_waiting(&w, "queue", &json!(C)), None);
+    assert!(waits("ADD-002").is_empty(), "not a list");
+    let plain = json!({"action": "add", "title": "Plain"});
+    assert_eq!(act(&w.r, plain), None);
+    assert!(waits("ADD-003").is_empty(), "no field");
+    let several = json!({"action": "add", "tasks": [{"title": "One"}], "depends_on": [C]});
+    assert_eq!(act(&w.r, several), None);
+    assert!(waits("ADD-004").is_empty(), "several at once");
+
+    assert_eq!(w.r.view()["add_waits"], json!(true));
+}
+
 fn three() -> Value {
     json!([{"title": "First"}, {"title": "The *second*", "text": "in  blue"}, {"title": "Third"}])
 }
@@ -1342,7 +1434,7 @@ fn existing_and_deleted_tasks_are_left_alone() {
     let text = fs::read_to_string(&file).unwrap();
     fs::write(
         &file,
-        text.replace("Two thing** does two", "Changed** other"),
+        text.replace("Two thing** does two", "Changed** other\n  - a point"),
     )
     .unwrap();
     w.on("delete", "MV2-003", json!({}));
@@ -1352,12 +1444,80 @@ fn existing_and_deleted_tasks_are_left_alone() {
     let f = w.f();
     assert_eq!(
         (f.title, f.line, f.tier, f.status),
-        (before.title, before.line, before.tier, before.status)
+        (
+            before.title.clone(),
+            before.line.clone(),
+            before.tier,
+            before.status
+        )
     );
     assert_eq!(w.r.lock().s.order[..order.len()], order[..]);
     assert_eq!(w.st("MV2-003"), "deleted");
     w.on("restore", "MV2-003", json!({}));
     assert_eq!(w.st("MV2-003"), "ready");
+    w.again(true);
+    let f = w.f();
+    assert_eq!((f.title, f.line), (before.title, before.line));
+}
+
+/// The task's text on its page and in *Edit*.
+fn shown_text(w: &World, id: &str) -> (Value, Value) {
+    let view = w.r.view();
+    let all = view["features"].as_array().unwrap();
+    let f = all.iter().find(|f| f["id"] == id).unwrap();
+    (w.r.task(id)["about"].clone(), f["text"].clone())
+}
+
+#[track_caller]
+fn brainstorm_gets(w: &mut World, line: &str) {
+    w.go("the brainstorm", |w| {
+        w.calls()
+            .iter()
+            .any(|x| x["name"] == "brainstorm" && x["line"] == line)
+    });
+}
+
+#[test]
+fn points_below_an_item_reach_its_page_and_the_brainstorm() {
+    let mut w = World::new();
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    let item = "- **MV2-002 Two thing** does two";
+    let with_points = format!("{item}\n  - a\n  - b\n  - c");
+    fs::write(&file, text.replace(item, &with_points)).unwrap();
+    w.quiet();
+    let line = "**MV2-002 Two thing** does two\n- a\n- b\n- c";
+    assert_eq!(w.f().line, line);
+    let words = "does two\n- a\n- b\n- c";
+    assert_eq!(shown_text(&w, F), (json!(words), json!(words)));
+    let unchanged = json!({"title": "Two thing", "text": words});
+    assert_eq!(w.on("edit", F, unchanged), None);
+    assert_eq!(w.f().line, line);
+    let events = w.r.lock().s.events.clone();
+    assert!(
+        !events.iter().any(|e| e.contains("edited by you")),
+        "{events:?}"
+    );
+    assert_eq!(w.on("start", F, json!({})), None);
+    brainstorm_gets(&mut w, line);
+}
+
+#[test]
+fn a_new_item_is_added_with_the_lines_below_it() {
+    let mut w = World::new();
+    w.quiet();
+    write_items(
+        &w,
+        "- **MV2-020 Pay** later\n  - by card\n  - by invoice\n\n  Only for members.",
+    );
+    assert_eq!(offers(&w), ["MV2-020"]);
+    assert_eq!(include(&w, &["MV2-020"]), None);
+    let words = "later\n- by card\n- by invoice\n\nOnly for members.";
+    let line = format!("**MV2-020 Pay** {words}");
+    assert_eq!(w.r.lock().f("MV2-020").line, line);
+    assert_eq!(shown_text(&w, "MV2-020"), (json!(words), json!(words)));
+    assert_eq!(w.on("start", "MV2-020", json!({})), None);
+    brainstorm_gets(&mut w, &line);
 }
 
 #[test]
@@ -4213,4 +4373,201 @@ fn a_state_without_the_stand_still_loads() {
     fs::write(&file, s.to_string()).unwrap();
     w.again(true);
     assert!(!w.r.lock().s.stood_still);
+}
+
+/// The next calls to this agent fail in these ways: see `down` in the stand-in for Claude.
+fn down(w: &World, agent: &str, how: &str) {
+    fs::write(w.d.join(format!("down-{agent}")), how).unwrap();
+}
+
+fn away(w: &World) -> bool {
+    w.r.lock().s.away.is_some()
+}
+
+/// A world with short waits.
+fn fast() -> World {
+    let w = World::with(|c| c.pace = 0.001);
+    w.only(1);
+    w
+}
+
+/// A world with waits of the usual length, held at the brainstorm that cannot reach Claude.
+fn waiting() -> World {
+    let mut w = World::new();
+    w.only(1);
+    down(&w, "brainstorm", "none");
+    w.go("the wait", away);
+    w
+}
+
+fn events(w: &World, part: &str) -> usize {
+    let c = w.r.lock();
+    c.s.events.iter().filter(|x| x.contains(part)).count()
+}
+
+fn until_of(w: &World) -> f64 {
+    w.r.lock().s.away.as_ref().unwrap().until
+}
+
+fn calls_of(w: &World, agent: &str) -> Vec<Value> {
+    w.calls()
+        .into_iter()
+        .filter(|x| x["name"] == agent)
+        .collect()
+}
+
+#[test]
+fn a_task_waits_through_an_outage_in_one_conversation() {
+    let mut w = fast();
+    down(&w, "brainstorm", "none none none none none none");
+    w.to(F, "built");
+    let calls = calls_of(&w, "brainstorm");
+    assert_eq!(calls.len(), 7, "{calls:?}");
+    for x in &calls[1..] {
+        assert_eq!((&x["sid"], &x["resume"]), (&calls[0]["sid"], &json!(true)));
+        assert!(x["msg"].as_str().unwrap().contains("You were interrupted"));
+    }
+    assert_eq!(events(&w, "cannot be reached"), 1);
+    assert_eq!(events(&w, "answers again"), 1);
+    assert_eq!((events(&w, "failed"), events(&w, "could not run")), (0, 0));
+    assert_eq!(ended(&w, "brainstorm"), ["unreachable"; 6]);
+}
+
+#[test]
+fn an_overloaded_or_broken_service_is_waited_for_too() {
+    let mut w = fast();
+    down(&w, "brainstorm", "529 503");
+    w.to(F, "built");
+    assert_eq!(w.count("brainstorm"), 3);
+}
+
+#[test]
+fn other_errors_still_fail_the_task_at_the_fourth() {
+    for how in ["400 400 400 400", "crash crash crash crash"] {
+        let mut w = fast();
+        down(&w, "brainstorm", how);
+        w.to(F, "failed");
+        assert_eq!(w.count("brainstorm"), 4, "{how}");
+    }
+}
+
+#[test]
+fn an_outage_between_errors_neither_counts_nor_starts_over() {
+    let mut w = fast();
+    down(&w, "brainstorm", "400 none 400 none 400");
+    w.to(F, "built");
+    assert_eq!(w.count("brainstorm"), 6);
+    let mut w = fast();
+    down(&w, "brainstorm", "400 none 400 none 400 400");
+    w.to(F, "failed");
+    assert_eq!(w.count("brainstorm"), 6);
+}
+
+#[test]
+fn try_now_goes_on_at_once() {
+    let mut w = waiting();
+    let shown = w.r.view()["away"].clone();
+    assert!(
+        shown["why"].as_str().unwrap().contains("ECONNREFUSED"),
+        "{shown}"
+    );
+    assert!(shown["until"].as_f64().unwrap() > now() + 10.0, "{shown}");
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.to(F, "built");
+    assert_eq!(w.r.view()["away"], Value::Null);
+    assert_eq!(events(&w, "Resumed"), 0);
+}
+
+#[test]
+fn pause_skip_delete_and_stop_work_during_the_wait() {
+    for action in ["hold", "skip", "delete"] {
+        let mut w = waiting();
+        w.ok(action, json!({}));
+        w.go(action, |w| w.r.lock().current.as_deref() != Some(F));
+        assert_eq!(w.count("brainstorm"), 1, "{action}");
+    }
+    let mut w = waiting();
+    assert_eq!(act(&w.r, json!({"action": "pause"})), None);
+    assert!(w.r.lock().s.paused.is_some());
+    let asked = now();
+    w.end();
+    assert!(now() - asked < 15.0, "stopping waited for the next try");
+}
+
+#[test]
+fn no_other_task_starts_during_the_wait() {
+    let mut w = World::new();
+    w.only(2);
+    down(&w, "brainstorm", "none");
+    w.go("the wait", away);
+    let first = w.r.lock().current.clone();
+    assert_eq!(first.as_deref(), Some(F));
+    assert_eq!(w.st("MV2-003"), "ready");
+    assert_eq!(w.r.lock().s.paused, None);
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.to(F, "built");
+    w.to("MV2-003", "built");
+}
+
+#[test]
+fn builders_that_fail_together_make_one_wait() {
+    let mut w = World::new();
+    w.only(1);
+    down(&w, "BE-1", "none");
+    down(&w, "FE-1", "none");
+    w.go("both builders", |w| {
+        away(w)
+            && w.r.lock().s.features[F].agents.contains_key("FE-1")
+            && ["BE-1", "FE-1"].iter().all(|x| {
+                w.f().work().join(format!("logs/{x}.jsonl")).exists() && ended(w, x).len() == 1
+            })
+    });
+    assert_eq!(events(&w, "cannot be reached"), 1);
+    assert!(until_of(&w) < now() + 31.0);
+}
+
+#[test]
+fn a_restart_during_the_wait_goes_on_in_the_same_conversation() {
+    let mut w = waiting();
+    w.again(false);
+    assert!(!away(&w));
+    w.to(F, "built");
+    let calls = calls_of(&w, "brainstorm");
+    assert_eq!(
+        (&calls[1]["sid"], &calls[1]["resume"]),
+        (&calls[0]["sid"], &json!(true))
+    );
+}
+
+#[test]
+fn a_step_stands_still_while_claude_cannot_be_reached() {
+    let mut w = waiting();
+    let ms_of = |w: &World| w.step("brainstorm")["ms"].as_i64().unwrap();
+    w.go("the hold", |w| w.f().trail.iter().any(|t| t.held.is_some()));
+    let before = ms_of(&w);
+    ms(2500);
+    let after = ms_of(&w);
+    assert!(after - before < 1500, "{before} became {after}");
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.to(F, "built");
+}
+
+#[test]
+fn an_outage_after_a_usage_limit_is_waited_out_too() {
+    let mut w = fast();
+    w.flag("limit-brainstorm");
+    down(&w, "planner", "none");
+    w.to(F, "built");
+    assert_eq!(ended(&w, "brainstorm"), ["limit"]);
+    assert_eq!(ended(&w, "planner"), ["unreachable"]);
+}
+
+#[test]
+fn no_wait_stays_behind_when_there_is_nothing_left_to_do() {
+    let mut w = waiting();
+    w.r.lock().s.auto = false;
+    w.ok("delete", json!({}));
+    w.go("the task to be left", |w| w.r.lock().current.is_none());
+    assert_eq!(act(&w.r, json!({"action": "resume"})), None);
+    w.go("no wait", |w| !away(w));
 }

@@ -44,15 +44,22 @@ impl Runner {
             ("pause", _) => c.pause("you pressed Pause", true),
             ("resume", _) => {
                 let was = c.s.paused.take();
-                if truthy(d.get("force")) {
+                let force = truthy(d.get("force"));
+                if force {
                     c.s.limit.ignore_until = Some(c.s.limit.until());
                     c.s.limit.until = Some(0.0);
                 }
-                c.event(if was.as_deref() == Some(IDLE) {
-                    "Building started by you"
-                } else {
-                    "Resumed"
-                });
+                if let Some(a) = &mut c.s.away {
+                    a.try_now();
+                }
+                // *Try now* while nothing is paused resumes nothing
+                if was.is_some() || force {
+                    c.event(if was.as_deref() == Some(IDLE) {
+                        "Building started by you"
+                    } else {
+                        "Resumed"
+                    });
+                }
             }
             ("stop" | "quit", _) => {
                 c.resume = false;

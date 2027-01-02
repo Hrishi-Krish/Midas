@@ -22,6 +22,7 @@ pub enum Ended {
     Error,
     PushStopped,
     Late,
+    Unreachable,
 }
 
 /// Whether Claude ended because the usage is used up.
@@ -29,8 +30,19 @@ pub fn limit_said(text: &str) -> bool {
     re!(r"(?i)usage limit|rate limit|hit your .*limit|limit reached").is_match(text)
 }
 
+/// Whether an older Claude Code, which has no field for it, says that it could not reach Claude.
+fn unreachable_said(text: &str) -> bool {
+    re!(r"(?i)^\s*(API Error|Unable to connect|Request timed out)").is_match(text)
+        && re!(r"(?i)unable to connect|request timed out|connection (error|refused|reset|closed|timed out)|\bE(CONN\w+|NOTFOUND|TIMEDOUT|AI_AGAIN)\b|fetch failed|overloaded|^\s*API Error:?\s*\(?5\d\d\b").is_match(text)
+}
+
+/// Whether this is an `assistant` line that Claude Code wrote itself to report an error.
+pub fn from_claude_code(line: &Value) -> bool {
+    truthy(line.get("is_api_error_message")) || line["message"]["model"] == "<synthetic>"
+}
+
 impl Ended {
-    /// What Claude's `result` line says: only `Budget`, `Limit`, `Auth` or `Error`. None: it went well.
+    /// What Claude's `result` line says: only `Budget`, `Unreachable`, `Limit`, `Auth` or `Error`. None: it went well.
     pub fn of(result: &Value) -> Option<Ended> {
         if field(result, "subtype").contains("budget") {
             return Some(Ended::Budget);
@@ -39,8 +51,17 @@ impl Ended {
             return None;
         }
         let said = first(result, &["result", "errors"]);
-        Some(if limit_said(&said) {
+        let status = &result["api_error_status"];
+        let down = matches!(
+            result["api_error"].as_str(),
+            Some("connection_failed" | "request_timeout")
+        ) || status.as_u64().is_some_and(|x| x >= 500);
+        Some(if down {
+            Ended::Unreachable
+        } else if limit_said(&said) {
             Ended::Limit
+        } else if status.is_null() && unreachable_said(&said) {
+            Ended::Unreachable
         } else if re!(r"(?i)log ?in|authenticat|oauth").is_match(&said) {
             Ended::Auth
         } else {
@@ -61,6 +82,7 @@ impl Ended {
             Ended::Error => "ended with an error",
             Ended::PushStopped => "ended by Stop the push",
             Ended::Late => "reached its time limit",
+            Ended::Unreachable => "could not reach Claude",
         }
     }
 
@@ -86,6 +108,9 @@ impl Ended {
             }
             Ended::Late => {
                 "Settling a conflict ends after an hour. Settle that one yourself, or tell the agent how when you try again."
+            }
+            Ended::Unreachable => {
+                "Nothing is lost when Claude cannot be reached: Midas waits and tries again by itself."
             }
         }
     }
@@ -118,6 +143,60 @@ mod tests {
     }
 
     #[test]
+    fn an_outage_is_told_from_other_errors() {
+        let status = |code: u16, said: &str| json!({"is_error": true, "result": said, "api_error": null, "api_error_status": code});
+        let old = |said: &str| json!({"is_error": true, "result": said});
+        for (line, want) in [
+            (
+                json!({"is_error": true, "result": "x", "api_error": "connection_failed", "api_error_status": null}),
+                Ended::Unreachable,
+            ),
+            (
+                json!({"is_error": true, "result": "x", "api_error": "request_timeout", "api_error_status": null}),
+                Ended::Unreachable,
+            ),
+            (status(529, "API Error: 529"), Ended::Unreachable),
+            (status(500, "API Error: 500"), Ended::Unreachable),
+            (status(503, "API Error: 503"), Ended::Unreachable),
+            (status(400, "API Error: 400 overloaded"), Ended::Error),
+            (status(401, "Please log in again"), Ended::Auth),
+            (status(429, "rate limit"), Ended::Limit),
+            (
+                old(
+                    "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)",
+                ),
+                Ended::Unreachable,
+            ),
+            (old("Unable to connect to API"), Ended::Unreachable),
+            (old("API Error: 529 overloaded"), Ended::Unreachable),
+            (
+                old("Request timed out. If the API is slow to answer, try again"),
+                Ended::Unreachable,
+            ),
+            (old("API Error: Request timed out."), Ended::Unreachable),
+            (old("The command said: Request timed out"), Ended::Error),
+            (old("API Error: 400 max 500 tokens"), Ended::Error),
+            (old("The page says ECONNREFUSED"), Ended::Error),
+        ] {
+            assert_eq!(Ended::of(&line), Some(want), "{line}");
+        }
+    }
+
+    #[test]
+    fn claude_codes_own_lines_are_known() {
+        for (line, want) in [
+            (json!({"is_api_error_message": true}), true),
+            (json!({"message": {"model": "<synthetic>"}}), true),
+            (
+                json!({"message": {"model": "claude-x", "content": []}}),
+                false,
+            ),
+        ] {
+            assert_eq!(from_claude_code(&line), want, "{line}");
+        }
+    }
+
+    #[test]
     fn every_reason_survives_the_log() {
         for x in [
             Ended::Stopped,
@@ -130,6 +209,7 @@ mod tests {
             Ended::Error,
             Ended::PushStopped,
             Ended::Late,
+            Ended::Unreachable,
         ] {
             let written = serde_json::to_string(&x).unwrap();
             assert_eq!(serde_json::from_str::<Ended>(&written).unwrap(), x);

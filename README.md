@@ -90,7 +90,7 @@ An example with two repositories in one folder:
 | Field | Says |
 |---|---|
 | `base` | the branch that new work starts from; a repo can have its own |
-| `requirements` | a Markdown list to build from. Headings are the tiers (`## Must have`), and each item starts like `- **SHOP-12 Title** text` |
+| `requirements` | a Markdown list to build from. Headings are the tiers (`## Must have`), and each item starts like `- **SHOP-12 Title** text`. Indented lines below an item, such as points or a second paragraph, belong to it |
 | `repos` | `key` is the folder (`path` if it differs, `"."` for the project itself), `id` the capital letters of its agents, `copy` what git ignores and a copy needs |
 | `checks` | `run` in the repo's folder. `pick` is a pattern for the lines worth showing, `when` runs it only if that file changed, `first` runs it before the others |
 | `prepare`, `remove`, `before_services` | commands for a new copy, before an unused copy is removed, and before its services start |
@@ -159,11 +159,11 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - **Start now** (or drag to *Working on*) pauses the running task and starts this one. A paused task keeps its code, finished steps and agents' conversations; *Continue now* carries on from there.
 - **User approved** means finished. The card shows the next step: *Commit*, *Push*, then *Mark merged*. Only the last one moves it to Merged, and tasks that wait for it can start then.
 - **Switch to this branch** runs your own services from that task's folder, Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
-- **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project. Line breaks in its description are kept, for you and for the agents.
-- **Add several** takes a pasted list, one task per line, as `Title: what it should do`. Bullets, numbers and checkboxes at the start are ignored, and a preview shows what will be added.
-- **New items in your requirements list**: items you write there after the first run are shown above the tasks. *Add to the end of the backlog* makes them tasks. Existing tasks are not changed, and deleted ones are not offered again.
+- **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project. Line breaks in its description are kept, for you and for the agents. Under *Wait until these are merged* you choose tasks that have to be merged before it starts. Such a task goes to the queue or the backlog; it cannot start at once.
+- **Add several** takes a pasted list, one task per line, as `Title: what it should do`. Bullets, numbers and checkboxes at the start are ignored, and a preview shows what will be added. If you close this window or *Add a task* before sending, or load the page again, your text and the priority are kept in this browser, for each project, until the tasks are added. *Start empty* throws them away.
+- **New items in your requirements list**: items you write there after the first run are shown above the tasks. *Add to the end of the backlog* makes them tasks, with the indented lines below them. Existing tasks are not changed, and deleted ones are not offered again.
 - **Edit** on a task's page changes its priority and what it waits for until the task is finished, and its title and text until agents have read them. Tasks that would wait for each other are refused. The requirements file is not changed.
-- **Duplicate** opens the *Add a task* window filled in from that task.
+- **Duplicate** opens the *Add a task* window filled in from that task, with the tasks it still waits for. What you type there is not kept if you close it.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.
 - The message after approving, marking as merged and deleting offers **Undo**. A deleted task that was in the queue goes back to its place there, also with *Restore*. A task deleted while it was being built comes back On hold. Marking a task as merged removes the dependencies copied into its folder. If you reopen it, they are copied again from your checkout before it is next worked on, tried or switched to.
 - *Try it* starts a finished build on ports of its own, so it does not disturb yours. The card and the task's page show *Starting* until it is ready. One task starts at a time. If it fails, the reason and the last lines of the service's log stand there, with *Try again*.
@@ -303,6 +303,7 @@ Only one Midas can run per project. Several projects can run at the same time; t
 - Agents leave their work uncommitted; you commit it. A task that needs an unmerged one waits for you to merge it. Set `local_commits` to `true` to let the program commit on its own branches and build on top of them. It pushes only when you ask: with *Push*, or with *Review and merge for me* on a task.
 - Your `.env` files are not copied, and agents may not read them. That covers `.env` and every `.env.*` in your checkout, in any folder, such as `.env.local` or `apps/web/.env`. Only `.env.example` can be read. A file you add while an agent is working is covered from its next turn. Programs that an agent runs, such as your tests, can still open these files. Give a copy what it needs with `env` or `prepare`.
 - When Claude usage reaches 90% of a limit, it waits for the reset and then carries on.
+- When Claude cannot be reached (no internet, or its service is down), building waits and tries again by itself, at first after 30 seconds and later every 10 minutes. No task fails because of it. *Try now* on the page tries at once.
 - Building pauses when less is free than *Free disk space to keep* under Settings.
 - If the task list cannot be saved (disk full, folder read-only), building waits and a card says what to do. It goes on by itself once saving works. Keep Midas open until then.
 - If the task list is damaged or missing when Midas starts, it goes on from the spare copy, and a card says from what time it is. A damaged file is kept. If the spare copy cannot be read either, Midas does not start and changes nothing. Both files are on the same disk, so this is no backup against losing the disk. To start with an empty list, close Midas and delete both `state.json` and `state.spare.json`.

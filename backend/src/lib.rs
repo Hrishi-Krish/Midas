@@ -1,6 +1,7 @@
 //! Midas: takes a project's tasks one at a time through brainstorm, plan, build, checks and testing, with a local web page to talk to the agents.
 pub mod accounts;
 pub mod app;
+pub mod away;
 pub mod config;
 pub mod conflict;
 pub mod demo;
