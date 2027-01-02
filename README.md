@@ -90,7 +90,7 @@ An example with two repositories in one folder:
 | Field | Says |
 |---|---|
 | `base` | the branch that new work starts from; a repo can have its own |
-| `requirements` | a Markdown list to build from. Headings are the tiers (`## Must have`), and each item starts like `- **SHOP-12 Title** text` |
+| `requirements` | a Markdown list to build from. Headings are the tiers (`## Must have`), and each item starts like `- **SHOP-12 Title** text`. Indented lines below an item, such as points or a second paragraph, belong to it |
 | `repos` | `key` is the folder (`path` if it differs, `"."` for the project itself), `id` the capital letters of its agents, `copy` what git ignores and a copy needs |
 | `checks` | `run` in the repo's folder. `pick` is a pattern for the lines worth showing, `when` runs it only if that file changed, `first` runs it before the others |
 | `prepare`, `remove`, `before_services` | commands for a new copy, before an unused copy is removed, and before its services start |
@@ -161,7 +161,7 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 - **Switch to this branch** runs your own services from that task's folder, Your checkouts and their uncommitted work are not touched. *Back to my checkout* returns. A task that agents are working on must be paused first.
 - **Add a task** creates an `ADD-001` style task. It lives in `state.json`, not in the project. Line breaks in its description are kept, for you and for the agents.
 - **Add several** takes a pasted list, one task per line, as `Title: what it should do`. Bullets, numbers and checkboxes at the start are ignored, and a preview shows what will be added.
-- **New items in your requirements list**: items you write there after the first run are shown above the tasks. *Add to the end of the backlog* makes them tasks. Existing tasks are not changed, and deleted ones are not offered again.
+- **New items in your requirements list**: items you write there after the first run are shown above the tasks. *Add to the end of the backlog* makes them tasks, with the indented lines below them. Existing tasks are not changed, and deleted ones are not offered again.
 - **Edit** on a task's page changes its priority and what it waits for until the task is finished, and its title and text until agents have read them. Tasks that would wait for each other are refused. The requirements file is not changed.
 - **Duplicate** opens the *Add a task* window filled in from that task.
 - **Delete** takes a task off the list. Nothing on disk is removed, and it can be restored from the *Deleted* group in the list.

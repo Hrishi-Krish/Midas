@@ -1215,10 +1215,11 @@ fn records(step: &str, r: usize) -> Vec<String> {
     }
 }
 
-/// The user's requirement list as tasks: id, title, tier and line.
+/// The user's requirement list as tasks: id, title, tier and line, with the indented lines below it.
 fn requirements(text: &str, tiers: &[String]) -> Vec<[String; 4]> {
     let (mut out, mut tier) = (vec![], None);
-    for line in text.lines() {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
         if line.starts_with("## ") {
             tier = re!(r"^## (.+?)(?: \(\d+\))?$")
                 .captures(line)
@@ -1228,15 +1229,41 @@ fn requirements(text: &str, tiers: &[String]) -> Vec<[String; 4]> {
             &tier,
             re!(r"^- \*\*([A-Z][A-Z0-9]*-\d+) (.+?)\*\*").captures(line),
         ) {
-            out.push([
-                m[1].into(),
-                m[2].into(),
-                t.clone(),
-                line.trim_start_matches("- ").into(),
-            ]);
+            let mut below = vec![];
+            while let Some(x) = lines.next_if(|x| x.starts_with([' ', '\t']) || x.trim().is_empty())
+            {
+                below.push(x.trim_end());
+            }
+            let mut whole = vec![line.trim_start_matches("- ")];
+            whole.extend(unindented(below));
+            out.push([m[1].into(), m[2].into(), t.clone(), whole.join("\n")]);
         }
     }
     out
+}
+
+/// The lines below an item without the indentation they share and without blank lines at the end.
+fn unindented(mut lines: Vec<&str>) -> Vec<&str> {
+    while lines.last().is_some_and(|x| x.is_empty()) {
+        lines.pop();
+    }
+    let shared = lines
+        .iter()
+        .filter(|x| !x.is_empty())
+        .map(|x| {
+            x.strip_suffix(x.trim_start_matches([' ', '\t']))
+                .unwrap_or_default()
+        })
+        .reduce(|a, b| {
+            // only spaces and tabs, so bytes are characters
+            let same = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+            a.get(..same).unwrap_or_default()
+        })
+        .unwrap_or_default();
+    lines
+        .iter()
+        .map(|x| x.strip_prefix(shared).unwrap_or(x))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1264,6 +1291,126 @@ mod tests {
             let r = Runner::new(ctx.clone(), Real::new(ctx), true).unwrap();
             let about = r.about();
             assert_eq!(about.get("demo").is_some(), marked, "{about}");
+        }
+    }
+
+    fn listed(text: &str) -> Vec<[String; 4]> {
+        requirements(text, &["Must have".into(), "Should have".into()])
+    }
+
+    fn item(id: &str, title: &str, tier: &str, line: &str) -> [String; 4] {
+        [id, title, tier, line].map(String::from)
+    }
+
+    /// The only item of a list with this text below the heading.
+    fn line_of(items: &str) -> String {
+        let all = listed(&format!("## Must have\n{items}"));
+        assert_eq!(all.len(), 1, "{all:?}");
+        all[0][3].clone()
+    }
+
+    #[test]
+    fn items_of_one_line_are_read_as_they_are() {
+        let text = "# List\n## Must have (2)\n\n- **SHOP-2 Pay**  by   invoice  \n\n- **SHOP-1 Ship** now\n\n## Later\n- **SHOP-3 No** no\n## Should have\n- **SHOP-4 Export**\n";
+        assert_eq!(
+            listed(text),
+            [
+                item(
+                    "SHOP-2",
+                    "Pay",
+                    "Must have",
+                    "**SHOP-2 Pay**  by   invoice  "
+                ),
+                item("SHOP-1", "Ship", "Must have", "**SHOP-1 Ship** now"),
+                item("SHOP-4", "Export", "Should have", "**SHOP-4 Export**"),
+            ]
+        );
+    }
+
+    #[test]
+    fn indented_lines_below_an_item_belong_to_it() {
+        for first in ["**SHOP-12 Pay** Later", "**SHOP-12 Pay**"] {
+            let items = format!("- {first}\n  - a  \n  - b\n  - c\n");
+            assert_eq!(line_of(&items), format!("{first}\n- a\n- b\n- c"));
+        }
+    }
+
+    #[test]
+    fn levels_and_paragraphs_are_kept() {
+        let text =
+            "## Must have\n- **SHOP-1 A**\n  - a\n    - below\n   \n  More.\n\n\n- **SHOP-2 B**\n";
+        assert_eq!(
+            listed(text),
+            [
+                item(
+                    "SHOP-1",
+                    "A",
+                    "Must have",
+                    "**SHOP-1 A**\n- a\n  - below\n\nMore."
+                ),
+                item("SHOP-2", "B", "Must have", "**SHOP-2 B**"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unindented_line_ends_an_item() {
+        for end in ["A paragraph", "- point", "### heading", "## Should have"] {
+            let items = format!("- **SHOP-1 A**\n  kept\n{end}\n  nobody's\n");
+            assert_eq!(line_of(&items), "**SHOP-1 A**\nkept", "{end}");
+        }
+    }
+
+    #[test]
+    fn indented_items_and_headings_are_text() {
+        let text = "## Must have\n- **SHOP-1 A**\n  - **SHOP-13 Title**\n  ## Should have\n- **SHOP-2 B**\n";
+        assert_eq!(
+            listed(text),
+            [
+                item(
+                    "SHOP-1",
+                    "A",
+                    "Must have",
+                    "**SHOP-1 A**\n- **SHOP-13 Title**\n## Should have"
+                ),
+                item("SHOP-2", "B", "Must have", "**SHOP-2 B**"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_below_an_item_of_an_unknown_tier_are_ignored() {
+        let text = "## Later\n- **SHOP-1 A**\n  - a\n## Must have\n- **SHOP-2 B**\n";
+        assert_eq!(
+            listed(text),
+            [item("SHOP-2", "B", "Must have", "**SHOP-2 B**")]
+        );
+    }
+
+    #[test]
+    fn a_number_twice_keeps_its_own_lines() {
+        let text = "## Must have\n- **SHOP-1 A**\n  one\n- **SHOP-1 B**\n  two\n";
+        assert_eq!(
+            listed(text),
+            [
+                item("SHOP-1", "A", "Must have", "**SHOP-1 A**\none"),
+                item("SHOP-1", "B", "Must have", "**SHOP-1 B**\ntwo"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tabs_windows_line_ends_and_no_last_line_end_work() {
+        for (items, want) in [
+            ("- **SHOP-1 A**\n\ta\n\t\tb", "**SHOP-1 A**\na\n\tb"),
+            ("- **SHOP-1 A**\n\ta\n  b", "**SHOP-1 A**\n\ta\n  b"),
+            (
+                "- **SHOP-1 A**\r\n  a\r\n\r\n  b\r\n",
+                "**SHOP-1 A**\na\n\nb",
+            ),
+            ("- **SHOP-1 A**\n  a", "**SHOP-1 A**\na"),
+        ] {
+            assert_eq!(line_of(items), want, "{items:?}");
         }
     }
 }
