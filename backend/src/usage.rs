@@ -219,6 +219,9 @@ pub struct Row {
     pub part: bool,
     pub live: bool,
     pub back: bool,
+    /// It could not reach Claude.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
     /// For the findings only: the rule and an example of each blocked try.
     #[serde(skip)]
     pub hits: Vec<(&'static str, String)>,
@@ -644,7 +647,9 @@ impl Log {
         let why = Ended::of(d);
         if r.ok {
             r.ended = None;
-        } else if !(why == Some(Ended::Error) && r.ended == Some(Ended::Limit)) {
+        } else if !(matches!(why, Some(Ended::Error | Ended::Unreachable))
+            && r.ended == Some(Ended::Limit))
+        {
             r.ended = why;
         }
         r.helpers = r.helpers.max(new.helpers - old.helpers);
@@ -695,6 +700,7 @@ impl Log {
                     part: !r.ok && r.ms == 0,
                     live: self.open && i == last,
                     back: BACK.contains(&r.step.as_str()),
+                    away: !r.ok && r.ended == Some(Ended::Unreachable),
                     hits: r.hits.clone(),
                     failed: r.failed.clone(),
                     ended: r.ended,
@@ -1088,7 +1094,11 @@ impl Usage {
                 );
             }
         }
-        let cut: Vec<&&Row> = runs.iter().filter(|x| !x.ok && !x.live).collect();
+        // an outage is nothing to mend in the project
+        let cut: Vec<&&Row> = runs
+            .iter()
+            .filter(|x| !x.ok && !x.live && x.ended != Some(Ended::Unreachable))
+            .collect();
         if !cut.is_empty() {
             let mut reasons: IndexMap<Option<Ended>, (i64, BTreeSet<String>)> = IndexMap::new();
             for x in &cut {

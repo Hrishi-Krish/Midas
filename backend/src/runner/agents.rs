@@ -28,6 +28,8 @@ enum Outcome {
     Budget,
     Auth,
     Limit,
+    /// With what Claude Code said.
+    Unreachable(String),
     Error,
 }
 
@@ -39,6 +41,7 @@ impl Outcome {
             Outcome::Budget => Some(Ended::Budget),
             Outcome::Auth => Some(Ended::Auth),
             Outcome::Limit => Some(Ended::Limit),
+            Outcome::Unreachable(_) => Some(Ended::Unreachable),
             Outcome::Error => Some(Ended::Error),
         }
     }
@@ -315,7 +318,7 @@ impl Runner {
                     "Claude is signed out. Run `claude auth login`, then press Resume.",
                     false,
                 ),
-                Outcome::Limit => {}
+                Outcome::Limit | Outcome::Unreachable(_) => {}
                 Outcome::Error => {
                     errors += 1;
                     if errors >= 4 {
@@ -325,7 +328,7 @@ impl Runner {
                             .unwrap_or_else(|| "unknown error".into());
                         return Err(Halt::Failed(format!("{name} could not run: {why}")));
                     }
-                    let end = now() + 30.0 * f64::from(errors);
+                    let end = now() + 30.0 * f64::from(errors) * self.ctx.pace;
                     while now() < end && c.halted_now(Some(fid)).is_ok() {
                         c = self.nap(c, Duration::from_secs_f64((end - now()).max(0.01)));
                     }
@@ -406,6 +409,7 @@ impl Runner {
             cmd.env("MIDAS_CHROME", chrome);
         }
         let mut raw = self.open_log(fid, name, json!({"step": step}))?;
+        let began = now();
         let (p, pipe) = Proc::piped(cmd)?;
         let key: Key = (fid.into(), name.into());
         let stopped = {
@@ -424,7 +428,7 @@ impl Runner {
         self.lock().send(&key, msg);
         let mut outcome = Outcome::Error;
         let rest = follow(pipe, &mut raw, |d| {
-            self.hear(&key, step, d, &p, &mut outcome);
+            self.hear(&key, step, d, &p, &mut outcome, began);
         });
         p.wait();
         let mut c = self.lock();
@@ -443,6 +447,11 @@ impl Runner {
             c.stopping,
             c.f(fid).skip.as_deref(),
         );
+        if let Outcome::Unreachable(said) = &outcome
+            && c.halted_now(Some(fid)).is_ok()
+        {
+            c.unreachable(began, said);
+        }
         c.save();
         drop(c);
         if let Some(why) = why {
@@ -470,12 +479,13 @@ impl Runner {
     }
 
     /// One line of an agent's output.
-    fn hear(&self, key: &Key, step: &str, d: &Value, p: &Proc, outcome: &mut Outcome) {
+    fn hear(&self, key: &Key, step: &str, d: &Value, p: &Proc, outcome: &mut Outcome, began: f64) {
         let mut c = self.lock();
         if let Some(at) = c.heard.get_mut(key) {
             *at = now();
         }
         let (fid, name) = (&key.0, &key.1);
+        c.reached(began, d);
         match d["type"].as_str().unwrap_or("") {
             "system" if d["subtype"] == "init" => {
                 if let Some(a) = c.fm(fid).agents.get_mut(name) {
@@ -518,6 +528,9 @@ impl Runner {
                     }
                     Some(Ended::Auth) => Outcome::Auth,
                     Some(_) if matches!(outcome, Outcome::Limit) => Outcome::Limit,
+                    Some(Ended::Unreachable) => Outcome::Unreachable(
+                        head(&first(d, &["result", "errors"]), 300).to_string(),
+                    ),
                     Some(
                         Ended::Stopped
                         | Ended::Paused
@@ -879,7 +892,7 @@ mod tests {
 
     #[test]
     fn what_the_program_or_the_user_did_comes_before_claudes_words() {
-        use Outcome::{Auth, Budget, Error, Limit, Ok};
+        use Outcome::{Auth, Budget, Error, Limit, Ok, Unreachable};
         let silent = Some(Ended::Silent);
         let late = Some(Ended::Late);
         let push = Some(super::super::PUSH);
@@ -899,6 +912,20 @@ mod tests {
             (Auth, None, false, None, Some(Ended::Auth)),
             (Limit, None, false, None, Some(Ended::Limit)),
             (Error, None, false, None, Some(Ended::Error)),
+            (
+                Unreachable(String::new()),
+                None,
+                false,
+                None,
+                Some(Ended::Unreachable),
+            ),
+            (
+                Unreachable(String::new()),
+                None,
+                false,
+                Some("hold"),
+                Some(Ended::Paused),
+            ),
         ] {
             assert_eq!(why_ended(outcome.ended(), cut, stopping, skip), want);
         }
