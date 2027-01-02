@@ -458,6 +458,16 @@ pub fn needs(s: &State) -> Vec<Value> {
         let more = json!({"file": file, "fix": u.fix});
         add("unsaved", true, None, &u.reason, None, more); // before all others
     }
+    if let Some(x) = &s.recovered {
+        let was = if x.file.is_some() {
+            "damaged"
+        } else {
+            "missing"
+        };
+        let text = format!("The task list was {was}, so Midas went on from its spare copy.");
+        let more = json!({"copy": x.copy, "file": x.file});
+        add("spare", false, None, &text, Some(x.at), more);
+    }
     if let Some(p) = s
         .paused
         .as_deref()
@@ -807,6 +817,29 @@ mod tests {
                 [&json!("program"), &Value::Null, &Value::Null]
             ]
         );
+    }
+
+    #[test]
+    fn going_on_from_the_spare_copy_is_told_without_holding_up_work() {
+        for (file, was) in [
+            (Some("/x/state.damaged.json"), "damaged"),
+            (None, "missing"),
+        ] {
+            let mut s = State::empty();
+            s.recovered = Some(crate::state::Recovered {
+                copy: 5.0,
+                file: file.map(String::from),
+                at: 9.0,
+            });
+            let text = format!("The task list was {was}, so Midas went on from its spare copy.");
+            assert_eq!(
+                needs(&s),
+                [
+                    json!({"kind": "spare", "now": false, "feature": null, "title": "", "text": text,
+                    "since": 9.0, "copy": 5.0, "file": file})
+                ]
+            );
+        }
     }
 
     #[test]

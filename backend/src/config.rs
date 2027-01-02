@@ -740,6 +740,24 @@ impl Ctx {
     pub fn state_tmp(&self) -> PathBuf {
         self.data.join("state.tmp")
     }
+    /// The spare copy of `state.json`.
+    pub fn state_spare(&self) -> PathBuf {
+        self.data.join("state.spare.json")
+    }
+    /// Where a new spare copy is written before it takes the old one's place.
+    pub fn state_spare_tmp(&self) -> PathBuf {
+        self.data.join("state.spare.tmp")
+    }
+    /// A name for a damaged `state.json` that is set aside. `n` counts from 1, for a name that is taken.
+    pub fn state_damaged(&self, n: usize) -> PathBuf {
+        let time = chrono::Local::now().format("%Y-%m-%d-%H%M%S");
+        let more = if n > 1 {
+            format!("-{n}")
+        } else {
+            String::new()
+        };
+        self.data.join(format!("state.damaged-{time}{more}.json"))
+    }
     pub fn report(&self) -> PathBuf {
         self.data.join("REPORT.md")
     }

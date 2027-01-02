@@ -44,6 +44,9 @@ pub struct State {
     /// The skill or plugin that Claude wrote and the user has not applied yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub craft: Option<Craft>,
+    /// There until the user has read that Midas went on from the spare copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered: Option<Recovered>,
     /// The project these tasks belong to. Not kept here; its own file says what it is.
     #[serde(skip)]
     pub project: Arc<Project>,
@@ -59,6 +62,18 @@ pub struct State {
 
 fn yes() -> bool {
     true
+}
+
+/// Midas went on from the spare copy, and the user has not read that yet.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Recovered {
+    /// When the spare copy was made.
+    pub copy: f64,
+    /// Where the damaged file is now. None: `state.json` was missing.
+    pub file: Option<String>,
+    /// When Midas went on from it.
+    pub at: f64,
 }
 
 /// Why the last save failed. Only in memory: it is about this run, not about the tasks.
@@ -731,6 +746,7 @@ impl State {
             active: None,
             triage: None,
             craft: None,
+            recovered: None,
             project: Arc::default(),
             unsaved: None,
             away: None,
@@ -740,8 +756,23 @@ impl State {
 
     pub fn read(raw: &str, cfg: &Config) -> Result<State, String> {
         let mut v: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        check_shape(&v)?;
         bring_up_to_date(&mut v, cfg);
         serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+}
+
+/// What `bring_up_to_date` relies on: it would end the program on anything else.
+fn check_shape(v: &Value) -> Result<(), String> {
+    let Some(features) = v.get("features").and_then(Value::as_object) else {
+        return Err("it is not a task list".into());
+    };
+    // Every version has written these for each task.
+    let needed = ["id", "status", "steps", "round", "pending"];
+    let whole = |f: &Value| needed.iter().all(|k| f.get(k).is_some());
+    match features.iter().find(|(_, f)| !whole(f)) {
+        Some((key, _)) => Err(format!("the task {key} is incomplete")),
+        None => Ok(()),
     }
 }
 
@@ -846,7 +877,9 @@ fn bring_up_to_date(s: &mut Value, cfg: &Config) {
                 );
             }
             // An earlier version opened merge requests itself.
-            if let Some(mr) = f.remove("mr").filter(|x| !x.is_null()) {
+            if let Some(mr) = f.remove("mr").filter(|x| !x.is_null())
+                && let Some(git) = f.get_mut("git").and_then(Value::as_object_mut)
+            {
                 let open = mr["repos"]
                     .as_object()
                     .into_iter()
@@ -854,8 +887,8 @@ fn bring_up_to_date(s: &mut Value, cfg: &Config) {
                     .filter(|(_, x)| {
                         x["open"] == true && x["url"].as_str().is_some_and(|u| !u.is_empty())
                     });
-                f["git"]["links"] =
-                    Value::Object(open.map(|(r, x)| (r.clone(), x["url"].clone())).collect());
+                let links = open.map(|(r, x)| (r.clone(), x["url"].clone()));
+                git.insert("links".into(), Value::Object(links.collect()));
             }
         }
     }
@@ -964,6 +997,33 @@ mod tests {
             told(Error::other("odd")),
             ("odd".into(), "Check the folder and its disk.")
         );
+    }
+
+    #[test]
+    fn content_that_is_no_task_list_is_an_error() {
+        let cfg: Config = serde_json::from_str(crate::config::SETTINGS).unwrap();
+        for raw in [
+            "[]",
+            "5",
+            "null",
+            r#""x""#,
+            "{}",
+            r#"{"features": []}"#,
+            r#"{"features": {"A": 1}}"#,
+            r#"{"features": {"A": {}}}"#,
+            r#"{"features": {"A": {"id": "A", "status": "built", "steps": {}, "round": 0,
+                "pending": {}, "git": 1, "mr": {"repos": {}}}}}"#,
+        ] {
+            assert!(State::read(raw, &cfg).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_empty_list_has_nothing_to_tell_about_a_spare_copy() {
+        let cfg: Config = serde_json::from_str(crate::config::SETTINGS).unwrap();
+        let raw = serde_json::to_string(&State::empty()).unwrap();
+        assert!(!raw.contains("recovered"), "{raw}");
+        assert!(State::read(&raw, &cfg).unwrap().recovered.is_none());
     }
 
     #[test]

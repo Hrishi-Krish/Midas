@@ -170,6 +170,7 @@ impl Runner {
                 }
             }
             ("alerts", _) => c.s.alerts = truthy(d.get("on")),
+            ("spare-seen", _) => c.s.recovered = None,
             ("settings", _) => match self.ctx.change(&d["values"]) {
                 Err(why) => return Ok(Some(why)),
                 Ok(names) if names.is_empty() => {}

@@ -22,7 +22,7 @@ mod sleep;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tracing::{error, warn};
@@ -35,6 +35,7 @@ use crate::envs::{Files, Services};
 use crate::panel;
 use crate::process::{EnvError, Proc, hold};
 use crate::re;
+use crate::spare;
 use crate::state::{
     Feature, Question, State, Stop, Trail, Unsaved, event_task, keep_newest, stage_step,
 };
@@ -52,6 +53,8 @@ const STOPS: [&str; 4] = ["brainstorm", "plan", "build", "checks"];
 const NO_LANES: &str = "the plan has no lanes to build";
 /// How long after a failed save it is tried again: quick enough to seem automatic, rare enough to cost nothing.
 const RETRY: Duration = Duration::from_secs(10);
+/// How often the spare copy of the task list is renewed. Shorter loses less, and reads the list more often.
+const SPARE: Duration = Duration::from_secs(300);
 
 /// Why a task did not go on.
 #[derive(Debug)]
@@ -169,13 +172,7 @@ impl std::fmt::Debug for Runner {
 
 impl Runner {
     pub fn new(ctx: Arc<Ctx>, ws: Arc<dyn Workspace>, idle: bool) -> Result<Arc<Runner>, String> {
-        let file = ctx.state();
-        let s = match std::fs::read_to_string(&file) {
-            Ok(raw) => State::read(&raw, &ctx.cfg())
-                .map_err(|e| format!("{} cannot be read: {e}", file.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::empty(),
-            Err(e) => return Err(format!("{}: {e}", file.display())),
-        };
+        let (s, recovered) = spare::open(&ctx)?;
         let wake = Arc::new(Condvar::new());
         let mut core = Core {
             ctx: ctx.clone(),
@@ -213,6 +210,19 @@ impl Runner {
         }
         core.s.paused = idle.then(|| IDLE.into());
         core.recover();
+        if let Some(x) = recovered {
+            let made = util::local(x.copy).format("%Y-%m-%d %H:%M");
+            let why = x.file.as_ref().map_or_else(
+                || "The task list was missing.".to_string(),
+                |file| format!("The damaged file is {file}."),
+            );
+            // "Program" first, so that History labels the line as the program's
+            core.note(&format!(
+                "Program went on from the spare copy of the task list, made on {made}. {why}"
+            ));
+            core.s.recovered = Some(x);
+            core.save();
+        }
         // Stop starts the program again; open windows keep working with the same token.
         let token = ctx
             .token
@@ -662,11 +672,36 @@ impl Runner {
         }
     }
 
+    /// Renew the spare copy of the task list. False: a merge is being checked, so try again soon.
+    ///
+    /// # Errors
+    /// `state.json` cannot be read, or the spare copy cannot be written.
+    pub fn renew_spare(&self) -> Result<bool, String> {
+        if self
+            .lock()
+            .s
+            .features
+            .values()
+            .any(|f| f.git.back.is_some())
+        {
+            return Ok(false);
+        }
+        spare::renew(&self.ctx) // without the lock: it reads and waits for the disk
+    }
+
     /// Keeps the counters and the git figures fresh. Runs in a thread of its own.
     pub fn watch(&self) {
         let mut looked = 0.0;
+        let mut renewed: Option<Instant> = None;
         while !self.lock().stopping {
             self.lock().save_again();
+            if renewed.is_none_or(|at| at.elapsed() >= SPARE) {
+                let done = self.renew_spare().unwrap_or_else(|e| {
+                    warn!(error = %e, "the spare copy of the task list was not renewed");
+                    true // tried; the next time is soon enough
+                });
+                renewed = done.then(Instant::now);
+            }
             if now() > looked + 60.0 {
                 looked = now(); // the user may also commit in an editor or a terminal
                 let ids: Vec<String> = self
@@ -895,9 +930,8 @@ impl Core {
     }
 
     fn write(&self) -> std::io::Result<()> {
-        let tmp = self.ctx.state_tmp();
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.s)?)?;
-        std::fs::rename(&tmp, self.ctx.state())
+        let content = serde_json::to_vec_pretty(&self.s)?;
+        spare::replace(&self.ctx.state_tmp(), &self.ctx.state(), &content)
     }
 
     /// Keep why, for the card and the gate. The user is told once, not at every try.
