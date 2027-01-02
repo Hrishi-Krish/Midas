@@ -434,6 +434,35 @@ fn install_windows(name: &str, program: &Path, args: &[String]) -> io::Result<Pa
     }
 }
 
+/// What a system answers when a disk cannot confirm a write, as some network and USB disks do.
+#[cfg(unix)]
+const CANNOT_CONFIRM: [i32; 5] = [
+    libc::ENOTSUP,
+    libc::EOPNOTSUPP,
+    libc::ENOTTY,
+    libc::EINVAL,
+    libc::ENOSYS,
+];
+#[cfg(windows)]
+const CANNOT_CONFIRM: [i32; 2] = [1, 50]; // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED
+
+/// Waits until the file's content is on the disk. A disk that cannot confirm it is no error.
+///
+/// # Errors
+/// Anything else the disk answers.
+pub fn on_disk(file: &fs::File) -> io::Result<()> {
+    match file.sync_all() {
+        Err(e) if !cannot_confirm(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// By number: Rust has no usable kind for most of these.
+fn cannot_confirm(e: &io::Error) -> bool {
+    e.raw_os_error()
+        .is_some_and(|n| CANNOT_CONFIRM.contains(&n))
+}
+
 /// Copies a folder with its links, permissions and times.
 pub fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
@@ -840,5 +869,28 @@ mod tests {
             "a b"
         );
         assert!(which("git").is_some() && which("no-such-program").is_none());
+    }
+
+    #[test]
+    fn a_file_is_waited_for_until_it_is_on_the_disk() {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"x").unwrap();
+        on_disk(&file).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_cannot_confirm_is_no_error() {
+        for n in CANNOT_CONFIRM {
+            assert!(cannot_confirm(&io::Error::from_raw_os_error(n)), "{n}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_fault_and_a_full_disk_stay_errors() {
+        for n in [libc::EIO, libc::ENOSPC] {
+            assert!(!cannot_confirm(&io::Error::from_raw_os_error(n)), "{n}");
+        }
     }
 }

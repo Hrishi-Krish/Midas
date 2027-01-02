@@ -147,7 +147,7 @@ The **sidebar** leads to every page and shows the crew and the task that is bein
 
 **A task's own page** (click any task) shows its steps with time, tokens and cost. Between steps you can add input and choose *Wait here for my OK*. You can skip the checks or the test, and do a finished step again. *Mark as done* is for steps you did yourself: unfinished steps before it are marked too, nothing starts by itself, and the agents go on from the next step when you continue the task. They are told what you did if you write it down. If nothing is left, the task is ready for your review, and its results say *done by you*. *Undo* takes it back until something has run since. Pause a running task first. Its documents, changed files, agents and history are there too. A document opens in a reader with its reading time, an outline if it is long, a list to switch to the task's other documents, and *Copy* for its Markdown. Once two other tasks are finished, the page also shows how long each step took beside what the last ten usually took and, while the task is being built, about how much work is left.
 
-**Your notes**, on the same page, are for you alone and are saved while you type. Midas never puts them in a prompt or in a file made for agents, and agents are denied reading the file that holds them (`state.json`). That is not a locked safe: a program that an agent runs has the same rights on this computer as you, so keep passwords out of it.
+**Your notes**, on the same page, are for you alone and are saved while you type. Midas never puts them in a prompt or in a file made for agents, and agents are denied reading the file that holds them (`state.json`), its spare copy and damaged files set aside. That is not a locked safe: a program that an agent runs has the same rights on this computer as you, so keep passwords out of it.
 
 **Tasks**, as a board (the default), a list, or a map of what waits for what
 - Press a **column's name** on the board to fold it to a narrow strip, and again to unfold it. A folded column still takes a dropped card, and your browser remembers which ones are folded.
@@ -272,6 +272,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 | `backend/src/server.rs` | the web server between the page and the runner |
 | `backend/src/envs.rs`, `workspace.rs` | a task's folder, branch, checks and test services |
 | `backend/src/state.rs` | what is kept in `state.json`, also from earlier versions |
+| `backend/src/spare.rs` | the spare copy of the task list, and how the list is read and written safely |
 | `backend/src/panel.rs`, `usage.rs` | what the page shows; costs and findings |
 | `backend/src/saving.rs` | commit, undo, push and merge |
 | `backend/src/skills.rs`, `runner/craft.rs` | skills and plugins; the drafts Claude writes |
@@ -290,6 +291,7 @@ Never `cp` straight onto a program that is running; copy it beside and `mv` it o
 Each project has a folder of its own for Midas: `~/Library/Application Support/Midas/projects/` on macOS, `~/.local/share/midas/projects/` on Linux, `%LOCALAPPDATA%\Midas\projects\` on Windows. `data` in `config.json` puts it elsewhere for the project named there.
 
 - `REPORT.md`: what was built, what was decided without you, what needs you.
+- `state.json`: the task list. `state.spare.json` is its spare copy, at most about 5 minutes older, more while a merge is being checked. A `state.damaged-….json` is a damaged list that was set aside; delete it when you no longer need it.
 - `features/<ID>/`: the code, on its own `feat/...` branch. Your own checkouts are not touched. Do not move this folder: git remembers where each copy is.
 - `work/`: documents, test cases and agent logs, unless the project has a `work_item` command.
 - `config.json`, in Midas's own folder: folders, models, priorities, and what Settings on the page changes. Without that file the built-in settings are used, and saving on the page creates it. Changes made in the file apply at the next start.
@@ -303,6 +305,7 @@ Only one Midas can run per project. Several projects can run at the same time; t
 - When Claude usage reaches 90% of a limit, it waits for the reset and then carries on.
 - Building pauses when less is free than *Free disk space to keep* under Settings.
 - If the task list cannot be saved (disk full, folder read-only), building waits and a card says what to do. It goes on by itself once saving works. Keep Midas open until then.
+- If the task list is damaged or missing when Midas starts, it goes on from the spare copy, and a card says from what time it is. A damaged file is kept. If the spare copy cannot be read either, Midas does not start and changes nothing. Both files are on the same disk, so this is no backup against losing the disk. To start with an empty list, close Midas and delete both `state.json` and `state.spare.json`.
 - The $2 testing cap covers a task in total, including later change rounds.
 - *Tasks from the backlog per run* under Settings limits what the program picks from the backlog. Tasks you queue or start yourself are not counted.
 - Test the program itself, free: `cargo test --manifest-path backend/Cargo.toml`

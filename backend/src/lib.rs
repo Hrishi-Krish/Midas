@@ -17,6 +17,7 @@ pub mod saving;
 pub mod server;
 pub mod services;
 pub mod skills;
+pub mod spare;
 pub mod state;
 pub mod times;
 pub mod usage;

@@ -2679,6 +2679,175 @@ fn a_new_reason_gives_no_second_alert() {
     assert_eq!(act(&w.r, json!({"action": "retry"})), None);
 }
 
+/// Tasks with notes and an answer, saved, copied to the spare, and the program ended.
+fn with_a_spare() -> World {
+    let mut w = World::new();
+    w.only(1);
+    w.flag("ask-brainstorm");
+    let id = w.question();
+    w.ok("answer", json!({"id": id, "text": "B"}));
+    w.done("built");
+    w.ok("memo", json!({"text": "café notes"}));
+    assert_eq!(w.r.renew_spare(), Ok(true));
+    w.end();
+    w
+}
+
+/// What must come back from the spare copy.
+fn kept(w: &World) -> (Vec<String>, String, Vec<Option<String>>) {
+    let c = w.r.lock();
+    (
+        c.s.features.keys().cloned().collect(),
+        c.f(F).memo.clone(),
+        c.s.questions.iter().map(|q| q.answer.clone()).collect(),
+    )
+}
+
+fn spare_card(w: &World) -> Option<Value> {
+    let needs = w.r.view()["needs"].clone();
+    needs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "spare")
+        .cloned()
+}
+
+/// Set files aside by an earlier turn of a test are not looked at again.
+fn set_aside(w: &World) -> PathBuf {
+    let card = spare_card(w).unwrap();
+    PathBuf::from(card["file"].as_str().unwrap())
+}
+
+#[test]
+fn a_damaged_task_list_comes_back_from_the_spare_copy() {
+    let mut w = with_a_spare();
+    let good = fs::read(w.ctx.state()).unwrap();
+    let before = kept(&w);
+    assert_eq!(before.1, "café notes");
+    assert_eq!(before.2, [Some("B".to_string())]);
+    let accent = good.windows(2).position(|x| x == "é".as_bytes()).unwrap();
+    for damaged in [
+        &good[..good.len() / 2],
+        b"",
+        &[0; 64],
+        &good[..=accent],
+        b"[]",
+    ] {
+        w.end();
+        fs::write(w.ctx.state(), damaged).unwrap();
+        w.again(true);
+        assert_eq!(kept(&w), before);
+        assert_eq!(fs::read(set_aside(&w)).unwrap(), damaged);
+    }
+}
+
+#[test]
+fn the_card_about_the_spare_copy_stays_until_it_is_read() {
+    let mut w = with_a_spare();
+    let made = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let spare = fs::File::options()
+        .write(true)
+        .open(w.ctx.state_spare())
+        .unwrap();
+    spare.set_modified(made).unwrap();
+    fs::write(w.ctx.state(), "{").unwrap();
+    w.again(true);
+    let card = spare_card(&w).unwrap();
+    assert_eq!(card["copy"], 1_000_000.0);
+    assert!(set_aside(&w).starts_with(&w.ctx.data), "{card}");
+    assert!(w.needs().contains(&("spare".into(), false)));
+    let lines = w.r.lock().s.events.clone();
+    let told = lines.iter().filter(|x| x.contains("from the spare copy"));
+    assert_eq!(told.count(), 1, "{lines:?}");
+
+    w.again(true);
+    assert_eq!(spare_card(&w), Some(card));
+    w.ok("spare-seen", json!({}));
+    w.ok("spare-seen", json!({}));
+    assert_eq!(spare_card(&w), None);
+    w.again(true);
+    assert_eq!(spare_card(&w), None);
+}
+
+#[test]
+fn a_missing_task_list_comes_back_from_the_spare_copy() {
+    let mut w = with_a_spare();
+    fs::remove_file(w.ctx.state()).unwrap();
+    w.again(true);
+    assert_eq!(spare_card(&w).unwrap()["file"], Value::Null);
+    assert_eq!(kept(&w).1, "café notes");
+}
+
+#[test]
+fn with_both_files_damaged_the_program_does_not_start() {
+    let w = with_a_spare();
+    fs::write(w.ctx.state(), "{").unwrap();
+    fs::write(w.ctx.state_spare(), "[").unwrap();
+    let why = Runner::new(w.ctx.clone(), w.ws.clone(), false).unwrap_err();
+    for file in [w.ctx.state(), w.ctx.state_spare()] {
+        assert!(why.contains(&file.display().to_string()), "{why}");
+    }
+}
+
+#[test]
+fn building_goes_on_after_the_spare_copy_without_a_click() {
+    let mut w = World::new();
+    w.only(1);
+    w.quiet();
+    {
+        let mut c = w.r.lock();
+        c.s.auto = true;
+        c.save();
+    }
+    assert_eq!(w.r.renew_spare(), Ok(true));
+    w.end();
+    fs::write(w.ctx.state(), "{").unwrap();
+    w.again(false);
+    w.done("built");
+}
+
+#[test]
+fn damage_while_the_program_runs_leaves_the_spare_copy() {
+    let w = World::new();
+    w.r.lock().save();
+    assert_eq!(w.r.renew_spare(), Ok(true));
+    let spare = fs::read(w.ctx.state_spare()).unwrap();
+    fs::write(w.ctx.state(), "{").unwrap();
+    says(w.r.renew_spare().err(), "cannot be read");
+    assert_eq!(fs::read(w.ctx.state_spare()).unwrap(), spare);
+}
+
+#[test]
+fn the_spare_copy_is_not_renewed_while_a_merge_is_checked() {
+    let w = shop();
+    let back = |on: bool| {
+        let mut c = w.r.lock();
+        c.s.features.get_mut("SHOP-1").unwrap().git.back = on.then(|| midas::state::Move {
+            repo: "mimir-backend".into(),
+            from: "a".into(),
+            to: "b".into(),
+        });
+        c.save();
+    };
+    back(true);
+    assert_eq!(w.r.renew_spare(), Ok(false));
+    assert!(!w.ctx.state_spare().exists());
+    back(false);
+    assert_eq!(w.r.renew_spare(), Ok(true));
+}
+
+#[test]
+fn the_spare_copy_appears_by_itself() {
+    let mut w = World::planned();
+    let old = fs::read_to_string(w.ctx.state()).unwrap();
+    assert!(!old.contains("recovered"), "{old}");
+    w.watch();
+    let spare = w.ctx.state_spare();
+    until(&w.r, "the spare copy", 20, || spare.exists());
+    assert_eq!(spare_card(&w), None);
+}
+
 /// Two tasks whose numbers start alike.
 fn shop() -> World {
     let w = World::new();
@@ -2977,10 +3146,13 @@ fn notes_never_reach_an_agent() {
     w.go("the draft", |w| {
         w.f().git.draft.is_some_and(|d| d.state != "working")
     });
+    assert_eq!(w.r.renew_spare(), Ok(true));
     w.end();
 
+    let lists = [w.ctx.state(), w.ctx.state_spare()];
     let mut found = holding(&w.d, private);
-    found.retain(|x| *x != w.ctx.state());
+    assert!(found.contains(&lists[1]), "{found:?}");
+    found.retain(|x| !lists.contains(x));
     assert_eq!(found, Vec::<PathBuf>::new());
 
     // the search is not blind
@@ -2988,7 +3160,7 @@ fn notes_never_reach_an_agent() {
     let found = holding(&w.d, control);
     assert!(found.contains(&told_log), "{found:?}");
     assert!(
-        found.iter().any(|x| *x != told_log && *x != w.ctx.state()),
+        found.iter().any(|x| *x != told_log && !lists.contains(x)),
         "{found:?}"
     );
     let told = lines(&told_log);
@@ -3015,7 +3187,15 @@ fn agents_may_not_read_the_task_list() {
     w.go("the answer", |w| {
         w.f().asks.len() == 1 && w.r.lock().asking.is_empty()
     });
-    let rules = [w.ctx.state(), w.ctx.state_tmp()].map(|x| format!("Read(/{})", x.display()));
+    let damaged = w.ctx.data.join("state.damaged-*.json");
+    let rules = [
+        w.ctx.state(),
+        w.ctx.state_tmp(),
+        w.ctx.state_spare(),
+        w.ctx.state_spare_tmp(),
+        damaged,
+    ]
+    .map(|x| format!("Read(/{})", x.display()));
     assert!(rules.iter().all(|x| x.starts_with("Read(//")), "{rules:?}");
     let (mut readers, mut builders) = (0, 0);
     for call in lines(&w.d.join("told.log")) {
