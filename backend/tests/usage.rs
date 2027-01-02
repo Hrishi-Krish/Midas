@@ -270,6 +270,33 @@ fn each_reason_is_named_and_gets_its_own_advice() {
 }
 
 #[test]
+fn runs_that_could_not_reach_claude_are_nothing_to_improve() {
+    let outage = || json!({"type": "result", "is_error": true, "result": "x", "api_error": "connection_failed"});
+    let found = tips(&[(
+        "planner",
+        vec![init(), outage(), init(), ended("unreachable")],
+    )]);
+    assert!(finding(&found, "cut off").is_none(), "{found:?}");
+    let found = tips(&[("planner", vec![init(), outage(), init(), ended("error")])]);
+    assert!(finding(&found, "1 agent run").is_some(), "{found:?}");
+
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir(d.path().join("logs")).unwrap();
+    add_lines(
+        &d.path().join("logs/planner.jsonl"),
+        &[init(), outage(), init(), good()],
+    );
+    let tasks = [("T".to_string(), d.path().to_path_buf(), vec![])];
+    let rows = Usage::default().refresh(&tasks).unwrap().runs;
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|x| serde_json::to_value(x).unwrap())
+        .collect();
+    assert_eq!(rows[0]["away"], true, "{rows:?}");
+    assert_eq!(rows[1].get("away"), None, "{rows:?}");
+}
+
+#[test]
 fn the_advice_for_runs_the_user_ended_is_given_once() {
     let found = tips(&[(
         "planner",

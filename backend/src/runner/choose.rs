@@ -69,14 +69,14 @@ impl Core {
 
     /// Features that must land before this one, and are not usable yet.
     pub fn unmet(&self, f: &Feature) -> Vec<String> {
-        let open: Vec<String> = f
-            .depends_on
-            .iter()
-            .filter(|d| !self.landed(d))
-            .cloned()
-            .collect();
+        self.open_waits(&f.depends_on, f.landing())
+    }
+
+    /// Which of these waits still hold a task up. `landing`: it is to be merged by itself.
+    fn open_waits(&self, waits: &[String], landing: bool) -> Vec<String> {
+        let open: Vec<String> = waits.iter().filter(|d| !self.landed(d)).cloned().collect();
         // a task to be merged by itself must not take another's unmerged work along
-        if !f.landing()
+        if !landing
             && self.ctx.cfg().local_commits
             && open.len() == 1
             && self.s.features[&open[0]].is(&["built", "approved"])
@@ -488,7 +488,16 @@ impl Core {
         None
     }
 
+    /// The tasks to wait for, as the page sent them: each once, and only those that exist.
+    fn waits_in(&self, d: &Value) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut ids = strings(d, "depends_on");
+        ids.retain(|i| self.s.features.contains_key(i) && seen.insert(i.clone()));
+        ids
+    }
+
     /// One task, or a list of them in `tasks`: all are added in their order, or none.
+    /// A single task can come with `depends_on`.
     pub(super) fn add(&mut self, d: &Value) -> Refused {
         let list = d.get("tasks");
         let tasks = list.map_or(std::slice::from_ref(d), |t| {
@@ -510,12 +519,26 @@ impl Core {
             "start" if list.is_none() => "start",
             _ => "queue",
         };
+        let waits = if list.is_none() {
+            self.waits_in(d)
+        } else {
+            vec![]
+        };
+        // before anything is created: a refused start must not leave a task behind
+        if to == "start" && !self.open_waits(&waits, false).is_empty() {
+            return no(
+                "A task that waits for others cannot start now. Choose the queue or the backlog, or remove the waits.",
+            );
+        }
         let tier = field(d, "tier");
         let ids: Vec<String> = tasks
             .iter()
             .zip(&titles)
             .map(|(t, title)| self.create(title, &field(t, "text"), &tier))
             .collect();
+        if !waits.is_empty() {
+            self.fm(&ids[0]).depends_on = waits;
+        }
         // one event for a list: only the last 200 are kept
         self.event(&match ids.as_slice() {
             [first, .., end] => format!("{} tasks added by you: {first} to {end}", ids.len()),
@@ -602,12 +625,10 @@ impl Core {
             return no("That priority does not exist.");
         }
 
-        let waits = d.get("depends_on").filter(|x| x.is_array()).map(|_| {
-            let mut seen = HashSet::new();
-            let mut ids = strings(d, "depends_on");
-            ids.retain(|i| self.s.features.contains_key(i) && seen.insert(i.clone()));
-            ids
-        });
+        let waits = d
+            .get("depends_on")
+            .filter(|x| x.is_array())
+            .map(|_| self.waits_in(d));
         let old: HashSet<&String> = f.depends_on.iter().collect();
         let waits = waits.filter(|w| w.iter().collect::<HashSet<_>>() != old);
         // only a new wait can close a circle, so removing one always works

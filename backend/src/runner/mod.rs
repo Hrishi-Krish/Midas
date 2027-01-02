@@ -27,8 +27,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tracing::{error, warn};
 
+use crate::away::Away;
 use crate::config::{Ctx, TRY};
 use crate::conflict;
+use crate::ended::{Ended, from_claude_code};
 use crate::envs::{Files, Services};
 use crate::panel;
 use crate::process::{EnvError, Proc, hold};
@@ -252,8 +254,8 @@ impl Runner {
         c
     }
 
-    /// Every agent turn passes here: stop, skip, pause, usage limits, the user's daily spending limit and a task list
-    /// that cannot be saved.
+    /// Every agent turn passes here: stop, skip, pause, usage limits, the user's daily spending limit, a task list
+    /// that cannot be saved and Claude out of reach.
     fn gate(&self, fid: Option<&str>) -> Go<()> {
         self.wait_until_open(fid, true)
     }
@@ -275,7 +277,10 @@ impl Runner {
             }
             c.halted_now(fid)?;
             let open = c.s.unsaved.is_none()
-                && (!ai || c.s.paused.is_none() && now() >= c.s.limit.until());
+                && (!ai
+                    || c.s.paused.is_none()
+                        && now() >= c.s.limit.until()
+                        && !c.s.away.as_ref().is_some_and(Away::waits));
             if open {
                 if ai && !counted && c.s.limit.daily.is_some() {
                     drop(c); // reading the logs must not hold up the page
@@ -367,6 +372,7 @@ impl Runner {
             } else {
                 "waiting: nothing can be built until you review, merge or answer something".into()
             };
+            c.s.away = None; // nothing is left that would try again
             c.stand_still(auto && !full);
             c.report();
             drop(self.nap(c, Duration::from_secs(10)));
@@ -563,8 +569,8 @@ impl Runner {
             .into_iter()
             .map(|[id, title, tier, _]| json!({"id": id, "title": title, "tier": tier}))
             .collect();
-        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "features": fs,
-            "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
+        json!({"dev": dev, "idle": c.s.paused.as_deref() == Some(IDLE), "cap": cap, "auto": c.s.auto, "auto_mode": c.s.auto_mode, "tiers": tiers, "phase": c.phase, "paused": c.s.paused, "limit": c.s.limit, "away": c.s.away.as_ref().map(|a| json!({"why": a.why, "until": a.until})), "features": fs,
+            "agents": cur.map_or(vec![], |f| panel::agents(f, &c.s, &c.logs)), "now": now(), "v": 8, "add_waits": true, "days": found.days(), "needs": panel::needs(&c.s), "alerts": c.s.alerts, "craft": c.s.craft.as_ref().map(|x| json!({"name": x.name, "kind": x.kind, "state": x.state, "n": x.wishes.len()})),
             "current": cur.filter(|f| f.id != "QUEUE").map(panel::progress), "eta": cur.filter(|f| f.id != "QUEUE").and_then(|f| times::eta(f, &c.s)).map(util::whole), "events": c.s.events[c.s.events.len().saturating_sub(200)..], "try": c.trying.as_ref().map(|t| &t.0), "starting": c.starting.as_ref().map(|x| &x.0), "try_port": ctx.project.front().and_then(|s| s.port_in(TRY)), "project": self.about(), "offers": offers})
     }
 
@@ -969,6 +975,34 @@ impl Core {
         self.event(&format!("Paused: {why}"));
         if !mine {
             self.alert(why);
+        }
+    }
+
+    /// A run that began at `began` could not reach Claude: everything waits, and tries again later.
+    fn unreachable(&mut self, began: f64, why: &str) {
+        let (first, pace) = (self.s.away.is_none(), self.ctx.pace);
+        self.s
+            .away
+            .get_or_insert_default()
+            .failed(began, now(), why, pace);
+        if first {
+            self.event(&format!(
+                "Claude cannot be reached: {}. Midas waits and tries again by itself.",
+                why.trim_end_matches('.')
+            ));
+        }
+    }
+
+    /// Ends the wait if this line of a run that began at `began` shows that Claude answered.
+    fn reached(&mut self, began: f64, line: &Value) {
+        let answered = match line["type"].as_str() {
+            Some("assistant") => !from_claude_code(line),
+            Some("result") => Ended::of(line) != Some(Ended::Unreachable),
+            _ => false,
+        };
+        if answered && self.s.away.as_ref().is_some_and(|a| a.ended_by(began)) {
+            self.s.away = None;
+            self.event("Claude answers again.");
         }
     }
 
