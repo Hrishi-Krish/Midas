@@ -1434,7 +1434,7 @@ fn existing_and_deleted_tasks_are_left_alone() {
     let text = fs::read_to_string(&file).unwrap();
     fs::write(
         &file,
-        text.replace("Two thing** does two", "Changed** other"),
+        text.replace("Two thing** does two", "Changed** other\n  - a point"),
     )
     .unwrap();
     w.on("delete", "MV2-003", json!({}));
@@ -1444,12 +1444,80 @@ fn existing_and_deleted_tasks_are_left_alone() {
     let f = w.f();
     assert_eq!(
         (f.title, f.line, f.tier, f.status),
-        (before.title, before.line, before.tier, before.status)
+        (
+            before.title.clone(),
+            before.line.clone(),
+            before.tier,
+            before.status
+        )
     );
     assert_eq!(w.r.lock().s.order[..order.len()], order[..]);
     assert_eq!(w.st("MV2-003"), "deleted");
     w.on("restore", "MV2-003", json!({}));
     assert_eq!(w.st("MV2-003"), "ready");
+    w.again(true);
+    let f = w.f();
+    assert_eq!((f.title, f.line), (before.title, before.line));
+}
+
+/// The task's text on its page and in *Edit*.
+fn shown_text(w: &World, id: &str) -> (Value, Value) {
+    let view = w.r.view();
+    let all = view["features"].as_array().unwrap();
+    let f = all.iter().find(|f| f["id"] == id).unwrap();
+    (w.r.task(id)["about"].clone(), f["text"].clone())
+}
+
+#[track_caller]
+fn brainstorm_gets(w: &mut World, line: &str) {
+    w.go("the brainstorm", |w| {
+        w.calls()
+            .iter()
+            .any(|x| x["name"] == "brainstorm" && x["line"] == line)
+    });
+}
+
+#[test]
+fn points_below_an_item_reach_its_page_and_the_brainstorm() {
+    let mut w = World::new();
+    let file = w.ctx.requirements();
+    let text = fs::read_to_string(&file).unwrap();
+    let item = "- **MV2-002 Two thing** does two";
+    let with_points = format!("{item}\n  - a\n  - b\n  - c");
+    fs::write(&file, text.replace(item, &with_points)).unwrap();
+    w.quiet();
+    let line = "**MV2-002 Two thing** does two\n- a\n- b\n- c";
+    assert_eq!(w.f().line, line);
+    let words = "does two\n- a\n- b\n- c";
+    assert_eq!(shown_text(&w, F), (json!(words), json!(words)));
+    let unchanged = json!({"title": "Two thing", "text": words});
+    assert_eq!(w.on("edit", F, unchanged), None);
+    assert_eq!(w.f().line, line);
+    let events = w.r.lock().s.events.clone();
+    assert!(
+        !events.iter().any(|e| e.contains("edited by you")),
+        "{events:?}"
+    );
+    assert_eq!(w.on("start", F, json!({})), None);
+    brainstorm_gets(&mut w, line);
+}
+
+#[test]
+fn a_new_item_is_added_with_the_lines_below_it() {
+    let mut w = World::new();
+    w.quiet();
+    write_items(
+        &w,
+        "- **MV2-020 Pay** later\n  - by card\n  - by invoice\n\n  Only for members.",
+    );
+    assert_eq!(offers(&w), ["MV2-020"]);
+    assert_eq!(include(&w, &["MV2-020"]), None);
+    let words = "later\n- by card\n- by invoice\n\nOnly for members.";
+    let line = format!("**MV2-020 Pay** {words}");
+    assert_eq!(w.r.lock().f("MV2-020").line, line);
+    assert_eq!(shown_text(&w, "MV2-020"), (json!(words), json!(words)));
+    assert_eq!(w.on("start", "MV2-020", json!({})), None);
+    brainstorm_gets(&mut w, &line);
 }
 
 #[test]
